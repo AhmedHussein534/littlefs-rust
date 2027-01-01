@@ -21,6 +21,7 @@ pub mod allocator;
 pub mod commit;
 pub mod ctz;
 pub mod file;
+pub mod lifecycle;
 pub mod metadata;
 
 /// Sentinel for an inline-file program cache, matching littlefs.

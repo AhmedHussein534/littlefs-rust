@@ -1,0 +1,325 @@
+use littlefs_rust::{
+    BlockDevice, Config, Error, MemoryBlockDevice,
+    c_port::{
+        BlockIo, Cache, Geometry,
+        commit::{Commit, Source},
+        lifecycle::{self, ATTR_MAX, DISK_VERSION, FILE_MAX, Limits, NAME_MAX, Options},
+    },
+};
+
+const CFG: Config = Config {
+    block_size: 512,
+    block_count: 16,
+};
+fn options() -> Options {
+    Options {
+        geometry: Geometry {
+            read_size: 16,
+            prog_size: 16,
+            cache_size: 64,
+        },
+        disk_version: DISK_VERSION,
+        limits: Limits::default(),
+    }
+}
+
+fn mount_result(device: &mut MemoryBlockDevice, options: Options) -> Result<(), Error> {
+    lifecycle::mount(device, options, &mut [0; 64], &mut [0; 64]).map(|_| ())
+}
+
+#[test]
+fn mounts_c_2_9_3_filesystem_with_directories() {
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.superblock.version, DISK_VERSION);
+    assert_eq!(mounted.superblock.block_count, 16);
+    assert_eq!(
+        mounted.limits,
+        Limits {
+            name_max: NAME_MAX,
+            file_max: FILE_MAX,
+            attr_max: ATTR_MAX,
+        }
+    );
+    assert_eq!(mounted.global_state.tag, 0);
+    let device = mounted.unmount();
+    assert!(mount_result(device, options()).is_ok());
+}
+
+#[test]
+fn formats_remounts_and_recovers_one_damaged_half() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.root.pair, [0, 1]);
+    mounted.unmount();
+
+    let mut bytes = device.as_bytes().to_vec();
+    bytes[8] ^= 1;
+    let mut damaged = MemoryBlockDevice::from_bytes(CFG, &bytes).unwrap();
+    let mounted = lifecycle::mount(&mut damaged, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.root.pair, [1, 0]);
+    mounted.unmount();
+    bytes[CFG.block_size + 8] ^= 1;
+    let mut damaged = MemoryBlockDevice::from_bytes(CFG, &bytes).unwrap();
+    assert_eq!(mount_result(&mut damaged, options()), Err(Error::Corrupt));
+}
+
+#[test]
+fn validates_versions_geometry_limits_and_reformat() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    assert_eq!(mount_result(&mut device, options()), Err(Error::Corrupt));
+    let mut old = options();
+    old.disk_version = 0x0002_0000;
+    old.limits.name_max = 42;
+    lifecycle::format(&mut device, old, &mut [0; 64], &mut [0; 64]).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert!(mounted.needs_superblock_upgrade);
+    assert_eq!(mounted.limits.name_max, 42);
+    mounted.unmount();
+    let mut too_small = options();
+    too_small.limits.name_max = 41;
+    assert_eq!(
+        mount_result(&mut device, too_small),
+        Err(Error::InvalidConfig)
+    );
+    let mut invalid = options();
+    invalid.disk_version = 0x0002_0002;
+    assert_eq!(
+        lifecycle::format(&mut device, invalid, &mut [0; 64], &mut [0; 64]),
+        Err(Error::InvalidConfig)
+    );
+    invalid = options();
+    invalid.geometry.read_size = 3;
+    assert_eq!(
+        mount_result(&mut device, invalid),
+        Err(Error::InvalidConfig)
+    );
+    assert_eq!(
+        lifecycle::format(&mut device, options(), &mut [0; 32], &mut [0; 64]),
+        Err(Error::InvalidConfig)
+    );
+    // Reformat replaces both old copies, including the older version.
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert!(!mounted.needs_superblock_upgrade);
+    assert_eq!(mounted.limits.name_max, NAME_MAX);
+    mounted.unmount();
+    assert_eq!(mount_result(&mut device, old), Err(Error::InvalidConfig));
+}
+
+fn write_metadata(device: &mut MemoryBlockDevice, block: u32, attrs: &[(u32, &[u8])]) {
+    let mut rb = [0; 64];
+    let mut pb = [0; 64];
+    let mut rc = Cache::new(&mut rb);
+    let mut pc = Cache::new(&mut pb);
+    let mut io = BlockIo::new(device, options().geometry).unwrap();
+    let mut commit = Commit::new_block(&mut io, &mut pc, &mut rc, block, 10, None).unwrap();
+    for (tag, data) in attrs {
+        commit
+            .attr(&mut io, &mut pc, &mut rc, *tag, Source::Memory(data))
+            .unwrap();
+    }
+    commit
+        .finish(&mut io, &mut pc, &mut rc, DISK_VERSION)
+        .unwrap();
+}
+
+#[test]
+fn detects_missing_superblock_and_tail_cycles() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    write_metadata(&mut device, 0, &[]);
+    assert_eq!(mount_result(&mut device, options()), Err(Error::Corrupt));
+    let mut tail = [0u8; 8];
+    tail[4..].copy_from_slice(&1u32.to_le_bytes());
+    write_metadata(
+        &mut device,
+        0,
+        &[((0x600 << 20) | (0x3ff << 10) | 8, &tail)],
+    );
+    assert_eq!(mount_result(&mut device, options()), Err(Error::Corrupt));
+}
+
+#[test]
+fn format_replaces_preexisting_high_revision_metadata() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    write_metadata(&mut device, 0, &[]);
+    write_metadata(&mut device, 1, &[]);
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.root.revision, 2);
+}
+
+#[test]
+fn c_oracle_accepts_rust_formatted_image_when_available() {
+    let Some(oracle) = std::env::var_os("LITTLEFS_C_ORACLE") else {
+        return;
+    };
+    for version in [0x0002_0000, DISK_VERSION] {
+        let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+        let mut opts = options();
+        opts.disk_version = version;
+        lifecycle::format(&mut device, opts, &mut [0; 64], &mut [0; 64]).unwrap();
+        use std::io::Write;
+        let path = format!("lifecycle-oracle-test-{}.img", std::process::id());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(device.as_bytes()).unwrap();
+        drop(file);
+        let status = std::process::Command::new(&oracle)
+            .arg("check")
+            .arg(&path)
+            .status()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(status.success(), "C oracle exited with {status}");
+    }
+}
+
+#[test]
+fn rejects_mismatched_on_disk_geometry() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let different_count = Config {
+        block_count: 17,
+        ..CFG
+    };
+    let mut data = device.as_bytes().to_vec();
+    data.extend_from_slice(&[0xff; 512]);
+    let mut device = MemoryBlockDevice::from_bytes(different_count, &data).unwrap();
+    assert_eq!(
+        mount_result(&mut device, options()),
+        Err(Error::InvalidConfig)
+    );
+}
+
+#[test]
+fn rejects_unsupported_superblocks() {
+    let make_superblock = |version: u32, name_max: u32| {
+        [version, 512, 16, name_max, FILE_MAX, ATTR_MAX]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (version, name_max) in [
+        (0x0003_0000, NAME_MAX),
+        (0x0002_0002, NAME_MAX),
+        (DISK_VERSION, NAME_MAX + 1),
+    ] {
+        let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+        let sb = make_superblock(version, name_max);
+        write_metadata(
+            &mut device,
+            0,
+            &[
+                ((0x401 << 20), &[]),
+                ((0x0ff << 20) | 8, b"littlefs"),
+                ((0x201 << 20) | 24, &sb),
+            ],
+        );
+        assert_eq!(
+            mount_result(&mut device, options()),
+            Err(Error::InvalidConfig)
+        );
+    }
+}
+
+#[test]
+fn mount_reports_pending_global_state() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut rb = [0; 64];
+    let mut pb = [0; 64];
+    let mut rc = Cache::new(&mut rb);
+    let mut pc = Cache::new(&mut pb);
+    let mut io = BlockIo::new(&mut device, options().geometry).unwrap();
+    let dir =
+        littlefs_rust::c_port::metadata::fetch(&mut io, &mut rc, [0, 1], DISK_VERSION, &mut 0)
+            .unwrap();
+    let state = [1u32.to_le_bytes(), 3u32.to_le_bytes(), 4u32.to_le_bytes()].concat();
+    let mut commit = Commit::append(&io, &pc, &dir, None).unwrap();
+    commit
+        .attr(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            (0x7ff << 20) | (0x3ff << 10) | 12,
+            Source::Memory(&state),
+        )
+        .unwrap();
+    commit
+        .finish(&mut io, &mut pc, &mut rc, DISK_VERSION)
+        .unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.global_state.tag, 1);
+    assert_eq!(mounted.global_state.pair, [3, 4]);
+}
+
+#[test]
+fn propagates_device_errors() {
+    struct Faulty;
+    impl BlockDevice for Faulty {
+        fn config(&self) -> Config {
+            CFG
+        }
+        fn read(&self, _: u32, _: usize, _: &mut [u8]) -> Result<(), Error> {
+            Err(Error::Io)
+        }
+        fn prog(&mut self, _: u32, _: usize, _: &[u8]) -> Result<(), Error> {
+            Err(Error::Io)
+        }
+        fn erase(&mut self, _: u32) -> Result<(), Error> {
+            Err(Error::Io)
+        }
+    }
+    assert_eq!(
+        lifecycle::mount(&mut Faulty, options(), &mut [0; 64], &mut [0; 64]).err(),
+        Some(Error::Io)
+    );
+    assert_eq!(
+        lifecycle::format(&mut Faulty, options(), &mut [0; 64], &mut [0; 64]),
+        Err(Error::Io)
+    );
+}
+
+#[test]
+fn respects_device_alignment_and_unmount_does_not_sync() {
+    struct Aligned {
+        device: MemoryBlockDevice,
+        syncs: usize,
+    }
+    impl BlockDevice for Aligned {
+        fn config(&self) -> Config {
+            self.device.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<(), Error> {
+            assert_eq!(off % 16, 0);
+            assert_eq!(out.len() % 16, 0);
+            self.device.read(block, off, out)
+        }
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<(), Error> {
+            assert_eq!(off % 16, 0);
+            assert_eq!(data.len() % 16, 0);
+            self.device.prog(block, off, data)
+        }
+        fn erase(&mut self, block: u32) -> Result<(), Error> {
+            self.device.erase(block)
+        }
+        fn sync(&mut self) -> Result<(), Error> {
+            self.syncs += 1;
+            Ok(())
+        }
+    }
+    let mut device = Aligned {
+        device: MemoryBlockDevice::new_erased(CFG).unwrap(),
+        syncs: 0,
+    };
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert!(device.syncs >= 2);
+    let before = device.syncs;
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.unmount().syncs, before);
+}
