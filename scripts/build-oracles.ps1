@@ -27,6 +27,8 @@ $modes = '/DLFS_READONLY', '/DLFS_NO_MALLOC', '/DLFS_MULTIVERSION'
 $oracles = @(
     @{ Name = 'compat'; Var = 'LFS_C_ORACLE'; Flags = @()
        Sources = "tests\c_oracle\oracle.c", "$lib\lfs_util.c" }
+    @{ Name = 'validation'; Var = 'LFS_C_VALIDATION_ORACLE'; Flags = @()
+       Sources = 'tests\c_validation_oracle.c', "$lib\lfs.c", "$lib\lfs_util.c" }
     @{ Name = 'differential'; Var = 'LFS_C_ORACLE'; Flags = @()
        Sources = "tests\oracle\oracle.c", "$lib\lfs.c", "$lib\lfs_util.c" }
     @{ Name = 'lifecycle'; Var = 'LITTLEFS_C_ORACLE'; Flags = @()
