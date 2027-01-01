@@ -103,7 +103,13 @@ automatically split every metadata mutation or bypass unsupported topology.
 wear-due containing pair before removal, update registered identities, and
 fail closed for unsupported expanded-root or predecessor relocation. C and
 Rust recover every tested interrupted removal for co-located and distinct
-parent/predecessor topologies. Registry snapshots are limited to 64 chains.
+parent/predecessor topologies. `TrackedManaged::mkdir_path` and
+`mutation::mkdir_automatically` split a full destination segment and apply
+registered identity changes before directory creation, and perform supported
+wear relocation or root expansion first. C and Rust recovery exercise head and
+tail insertions at every observed interruption. Predecessor commits and
+unsupported topologies still fail closed. Registry snapshots are limited to
+64 chains.
 
 ## Managed lifecycle boundary
 
