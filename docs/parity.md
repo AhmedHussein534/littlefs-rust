@@ -92,6 +92,11 @@ scratch and applies all registry identity changes; it currently bounds snapshots
 to 64 live CTZ chain records. C remounts every tested write/sync cut and Rust
 recovery handles combined relocation/split interruptions. This does not yet
 automatically split every metadata mutation or bypass unsupported topology.
+`TrackedManaged::remove_path` and `mutation::remove_automatically` relocate a
+wear-due containing pair before removal, update registered identities, and
+fail closed for unsupported expanded-root or predecessor relocation. C and
+Rust recover every tested interrupted removal for co-located and distinct
+parent/predecessor topologies. Registry snapshots are limited to 64 chains.
 
 ## Managed lifecycle boundary
 
