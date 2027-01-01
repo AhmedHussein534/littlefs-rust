@@ -15,5 +15,5 @@ pub mod types;
 pub use block_device::FileBlockDevice;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub use block_device::MemoryBlockDevice;
-pub use block_device::{BlockDevice, ReadOnly};
-pub use types::{Config, Error, Result};
+pub use block_device::{BlockDevice, ReadOnly, SliceBlockDevice};
+pub use types::{CError, Config, Error, Result};

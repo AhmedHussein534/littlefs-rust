@@ -11,7 +11,17 @@ default `std` feature also provides a file-backed block device. Disable default
 features and enable `no-alloc` for a core-only build without an allocator.
 The memory device, filesystem-wide traversal and namespace APIs require
 allocation and are unavailable in that configuration. `std` takes precedence
-over `no-alloc`.
+over `no-alloc`. `SliceBlockDevice` instead borrows an existing image and is
+available without allocation; formatting and read-only mounting work with
+caller-owned caches. It preserves the supplied bytes at construction and
+programs with NOR bitwise-AND semantics.
+
+`CError` represents the published v2.9 error numbers and retains unknown
+integers on failed conversion. Conversion to or from Rust errors is explicitly
+partial: Rust-specific errors are not assigned invented C codes. Fallible
+filesystem-traversal reservations return `Error::NoMemory`, distinct from
+device exhaustion (`Error::NoSpace`). This mapping alone does not imply
+matching operation errors.
 
 ## Current surface
 

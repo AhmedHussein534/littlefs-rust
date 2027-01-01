@@ -192,7 +192,7 @@ fn queue_pair(nodes: &mut Vec<PairNode>, pair: [u32; 2], count: usize) -> Result
             };
         }
     }
-    nodes.try_reserve(1).map_err(|_| Error::NoSpace)?;
+    nodes.try_reserve(1).map_err(|_| Error::NoMemory)?;
     nodes.push(PairNode { pair, tail: None });
     Ok(nodes.len() - 1)
 }
@@ -211,7 +211,7 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
         let mut visited = Vec::new();
         visited
             .try_reserve_exact(bitmap_len)
-            .map_err(|_| Error::NoSpace)?;
+            .map_err(|_| Error::NoMemory)?;
         visited.resize(bitmap_len, 0u8);
         let mut visit_once = |block: u32| -> Result<()> {
             let block_index = block as usize;

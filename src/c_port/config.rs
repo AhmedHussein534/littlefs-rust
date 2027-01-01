@@ -294,4 +294,33 @@ mod tests {
         assert_eq!(program, [0xff; 128]);
         assert!(resolved.file_cache(&mut [0; 127]).is_err());
     }
+
+    #[test]
+    fn c_limit_boundaries_and_local_restrictions() {
+        let mut opts = options();
+        opts.name_max = NAME_MAX;
+        opts.file_max = FILE_MAX;
+        opts.attr_max = ATTR_MAX;
+        opts.compact_thresh = 256;
+        opts.inline_max = 64;
+        opts.disk_version = 0x0002_0000;
+        assert!(opts.resolve(device()).is_ok());
+        opts.compact_thresh = 512;
+        assert!(opts.resolve(device()).is_ok());
+        opts.compact_thresh = 513;
+        assert!(opts.resolve(device()).is_err());
+        opts.compact_thresh = 0;
+        opts.inline_max = 65;
+        assert!(opts.resolve(device()).is_err());
+        opts.inline_max = DISABLED;
+        opts.disk_version = 0x0001_ffff;
+        assert!(opts.resolve(device()).is_err());
+        opts.disk_version = DISK_VERSION;
+        opts.metadata_max = 127;
+        // C asserts only an upper bound; our commit primitives need >=128.
+        assert!(opts.resolve(device()).is_err());
+        opts.metadata_max = 129;
+        // C does not assert alignment; our commit primitives require it.
+        assert!(opts.resolve(device()).is_err());
+    }
 }
