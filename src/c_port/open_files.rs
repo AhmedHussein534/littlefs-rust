@@ -48,6 +48,12 @@ pub enum MetadataChange {
         from: [u32; 2],
         to: [u32; 2],
     },
+    /// Atomic rename, with destination ID before the mutation.
+    Rename {
+        source: Identity,
+        destination: Identity,
+        replace: bool,
+    },
 }
 
 fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
@@ -81,6 +87,18 @@ fn validate_metadata_changes(changes: &[MetadataChange], block_count: u32) -> Re
                     && overlaps(from, to)
                     && !same_pair(from, to)
             }
+            MetadataChange::Rename {
+                source,
+                destination,
+                ..
+            } => {
+                valid_pair(source.pair, block_count)
+                    && source.id < 0x3ff
+                    && valid_pair(destination.pair, block_count)
+                    && destination.id < 0x3ff
+                    && (!overlaps(source.pair, destination.pair)
+                        || same_pair(source.pair, destination.pair))
+            }
         };
         if !valid {
             return Err(Error::Invalid);
@@ -95,12 +113,61 @@ fn apply_metadata_changes(
 ) -> Result<Option<Identity>> {
     for &change in changes {
         let Some(mut current) = identity else { break };
+        if let MetadataChange::Rename {
+            source,
+            destination,
+            replace,
+        } = change
+        {
+            let is_source_pair = same_pair(current.pair, source.pair);
+            let is_destination_pair = same_pair(current.pair, destination.pair);
+            if (overlaps(current.pair, source.pair) && !is_source_pair)
+                || (overlaps(current.pair, destination.pair) && !is_destination_pair)
+            {
+                return Err(Error::Unsupported);
+            }
+            let same = same_pair(source.pair, destination.pair);
+            if same && source.id == destination.id && replace {
+                continue;
+            }
+            let final_id = destination.id - u16::from(same && source.id < destination.id);
+            if is_source_pair && current.id == source.id {
+                identity = Some(Identity {
+                    pair: destination.pair,
+                    id: final_id,
+                });
+                continue;
+            }
+            if replace && is_destination_pair && current.id == destination.id {
+                identity = None;
+                continue;
+            }
+            if is_source_pair && current.id > source.id {
+                current.id -= 1;
+            }
+            if replace
+                && is_destination_pair
+                && current.id > destination.id - u16::from(same && source.id < destination.id)
+            {
+                current.id -= 1;
+            }
+            if is_destination_pair && current.id >= final_id {
+                current.id = current
+                    .id
+                    .checked_add(1)
+                    .filter(|id| *id < 0x3ff)
+                    .ok_or(Error::Invalid)?;
+            }
+            identity = Some(current);
+            continue;
+        }
         let (source, target) = match change {
             MetadataChange::Insert { pair, .. } | MetadataChange::Remove { pair, .. } => {
                 (pair, None)
             }
             MetadataChange::Split { pair, tail, .. } => (pair, Some(tail)),
             MetadataChange::Relocate { from, to } => (from, Some(to)),
+            MetadataChange::Rename { .. } => unreachable!(),
         };
         if overlaps(current.pair, source) && !same_pair(current.pair, source) {
             return Err(Error::Unsupported);
@@ -134,6 +201,36 @@ fn apply_metadata_changes(
         identity = Some(current);
     }
     Ok(identity)
+}
+
+/// A mutation result together with its automatically derived identity change.
+#[derive(Debug)]
+pub struct TrackedMutation<T> {
+    pub value: T,
+    pub change: MetadataChange,
+}
+
+/// One or two ordered identity changes produced by a metadata mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomaticChanges {
+    One([MetadataChange; 1]),
+    Two([MetadataChange; 2]),
+}
+
+impl AsRef<[MetadataChange]> for AutomaticChanges {
+    fn as_ref(&self) -> &[MetadataChange] {
+        match self {
+            Self::One(changes) => changes,
+            Self::Two(changes) => changes,
+        }
+    }
+}
+
+/// A mutation result and its ordered automatically derived identity changes.
+#[derive(Debug)]
+pub struct TrackedMutations<T> {
+    pub value: T,
+    pub changes: AutomaticChanges,
 }
 
 /// A non-inline CTZ chain. Empty or inline files have no chain.
@@ -371,8 +468,8 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
     /// `changes` must describe every splice, split and relocation in commit
     /// order, including all changes hidden inside the callback. The callback
     /// may reserve allocations but must not register, detach, or directly
-    /// change file identities. This does not derive events from mutations or
-    /// handle cross-pair renames. All existing mutation safety requirements,
+    /// change file identities. This method does not derive events from
+    /// mutations. All existing mutation safety requirements,
     /// including inline-cache and handle exclusion rules, remain in force.
     ///
     /// Invalid plans fail before the callback. Once the callback starts, any
@@ -392,6 +489,22 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         for file in self.files.iter().filter_map(|slot| slot.file.as_ref()) {
             apply_metadata_changes(file.identity, changes)?;
         }
+        self.metadata_reported_transaction(|registry| {
+            commit(registry).map(|result| (result, changes))
+        })
+        .map(|(result, _)| result)
+    }
+
+    // The changes may only become known after allocation. If reporting or
+    // preflight fails after the callback, the guard poisons the registry.
+    pub(crate) fn metadata_reported_transaction<T, S: AsRef<[MetadataChange]>>(
+        &mut self,
+        commit: impl FnOnce(&mut Self) -> Result<(T, S)>,
+    ) -> Result<(T, S)> {
+        self.check()?;
+        if self.metadata_active {
+            return Err(Error::Unsupported);
+        }
         struct Guard<'a, 'slots, 'cache> {
             registry: &'a mut Registry<'slots, 'cache>,
             completed: bool,
@@ -409,7 +522,9 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             registry: self,
             completed: false,
         };
-        let result = commit(guard.registry)?;
+        let (result, changes) = commit(guard.registry)?;
+        let changes_slice = changes.as_ref();
+        validate_metadata_changes(changes_slice, guard.registry.block_count)?;
         guard.registry.check()?;
         for file in guard
             .registry
@@ -417,16 +532,16 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .iter()
             .filter_map(|slot| slot.file.as_ref())
         {
-            apply_metadata_changes(file.identity, changes)?;
+            apply_metadata_changes(file.identity, changes_slice)?;
         }
         guard.registry.bump()?;
         for slot in guard.registry.files.iter_mut() {
             if let Some(file) = &mut slot.file {
-                file.identity = apply_metadata_changes(file.identity, changes)?;
+                file.identity = apply_metadata_changes(file.identity, changes_slice)?;
             }
         }
         guard.completed = true;
-        Ok(result)
+        Ok((result, changes))
     }
 
     /// Update the dirty and writing CTZ roots. The caller must retain every
@@ -605,6 +720,82 @@ mod tests {
     }
 
     #[test]
+    fn rename_identity_mapping_matches_sequence_for_every_small_position() {
+        for same in [false, true] {
+            for replace in [false, true] {
+                for src in 0..4u16 {
+                    for dest in 0..if replace { 4u16 } else { 5u16 } {
+                        let source = Identity {
+                            pair: [0, 1],
+                            id: src,
+                        };
+                        let destination = Identity {
+                            pair: if same { [1, 0] } else { [2, 3] },
+                            id: dest,
+                        };
+                        let change = MetadataChange::Rename {
+                            source,
+                            destination,
+                            replace,
+                        };
+                        let mut a: Vec<usize> = (0..4).collect();
+                        let mut b: Vec<usize> = (100..104).collect();
+                        if !(same && replace && src == dest) {
+                            let item = a.remove(src as usize);
+                            let final_id = dest as usize - usize::from(same && src < dest);
+                            let target = if same { &mut a } else { &mut b };
+                            if replace {
+                                target.remove(final_id);
+                            }
+                            target.insert(final_id, item);
+                        }
+                        for (pair, base) in [([0, 1], 0), ([2, 3], 100)] {
+                            if same && base == 100 {
+                                continue;
+                            }
+                            for id in 0..4u16 {
+                                let label = base + id as usize;
+                                let expected = a
+                                    .iter()
+                                    .position(|&x| x == label)
+                                    .map(|i| Identity {
+                                        pair: [0, 1],
+                                        id: i as u16,
+                                    })
+                                    .or_else(|| {
+                                        b.iter().position(|&x| x == label).map(|i| Identity {
+                                            pair: [2, 3],
+                                            id: i as u16,
+                                        })
+                                    });
+                                let actual =
+                                    apply_metadata_changes(Some(Identity { pair, id }), &[change])
+                                        .unwrap();
+                                match (actual, expected) {
+                                    (Some(actual), Some(expected)) => {
+                                        assert!(
+                                            same_pair(actual.pair, expected.pair),
+                                            "{same} {replace} {src} {dest} {label}"
+                                        );
+                                        assert_eq!(
+                                            actual.id, expected.id,
+                                            "{same} {replace} {src} {dest} {label}"
+                                        );
+                                    }
+                                    (None, None) => {}
+                                    other => {
+                                        panic!("{same} {replace} {src} {dest} {label}: {other:?}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn metadata_transaction_preflights_and_poisons_uncertain_commits() {
         let mut files = [FileSlot::empty()];
         let mut reservations = [ReservationSlot::empty()];
@@ -650,6 +841,45 @@ mod tests {
         );
         assert!(registry.is_poisoned());
         assert_eq!(registry.identity(id), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn reported_transaction_poisoned_when_postcommit_preflight_fails() {
+        for (change, error) in [
+            (
+                MetadataChange::Insert {
+                    pair: [0, 1],
+                    id: 0x3ff,
+                },
+                Error::Invalid,
+            ),
+            (
+                MetadataChange::Remove {
+                    pair: [1, 2],
+                    id: 0,
+                },
+                Error::Unsupported,
+            ),
+        ] {
+            let mut files = [FileSlot::empty()];
+            let mut reservations = [ReservationSlot::empty()];
+            let mut buffer = [0; 16];
+            let mut registry = Registry::new(&mut files, &mut reservations, 16, 1).unwrap();
+            let handle = registry
+                .register(identity(1), Cache::new(&mut buffer))
+                .unwrap();
+            let mut committed = false;
+            assert_eq!(
+                registry.metadata_reported_transaction(|_| {
+                    committed = true;
+                    Ok(((), [change]))
+                }),
+                Err(error)
+            );
+            assert!(committed);
+            assert!(registry.is_poisoned());
+            assert_eq!(registry.identity(handle), Err(Error::Unsupported));
+        }
     }
 
     #[cfg(feature = "std")]

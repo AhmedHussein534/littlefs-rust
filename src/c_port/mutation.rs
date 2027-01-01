@@ -12,6 +12,7 @@ use super::{
     file::{self, File, FileConfig},
     metadata::{self, Directory, GlobalState, LocatedTag, Query},
     namespace::Namespace,
+    open_files::{Identity, MetadataChange, Registry, TrackedMutation},
 };
 use crate::{
     BlockDevice,
@@ -613,4 +614,149 @@ pub fn rename<D: BlockDevice>(
         allocator.failed();
     }
     result
+}
+
+fn tracked_lookup<D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: u32,
+) -> Result<metadata::NameLookup> {
+    check(ns, config)?;
+    let mut probe = seed;
+    let (head, name) = parent(ns, io, cache, path, &mut probe)?;
+    metadata::lookup_name_chain(
+        io,
+        cache,
+        &head,
+        ns.global,
+        name,
+        config.disk_version,
+        &mut probe,
+    )
+}
+
+/// Create and automatically apply the insertion fixup. This does not relax the
+/// underlying operation's handle, cache, allocator or serialization rules.
+pub fn create_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    path: &[u8],
+    data: &[u8],
+    scratch: &mut [u8],
+    config: FileConfig,
+    seed: &mut u32,
+    allocator: impl BlockAllocator<D>,
+) -> Result<TrackedMutation<(Directory, File)>> {
+    let lookup = tracked_lookup(ns, io, cache, path, config, *seed)?;
+    if lookup.entry_type.is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    let change = MetadataChange::Insert {
+        pair: lookup.directory.pair,
+        id: lookup.id,
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        create(
+            ns, io, pcache, cache, path, data, scratch, config, seed, allocator,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Create a directory and automatically apply the insertion fixup. Existing
+/// mutation safety requirements remain in force.
+pub fn mkdir_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    allocator: impl BlockAllocator<D>,
+) -> Result<TrackedMutation<Directory>> {
+    let lookup = tracked_lookup(ns, io, cache, path, config, *seed)?;
+    if lookup.entry_type.is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    let change = MetadataChange::Insert {
+        pair: lookup.directory.pair,
+        id: lookup.id,
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        mkdir(ns, io, pcache, cache, path, config, seed, allocator)
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Remove and automatically apply the deletion fixup. Existing mutation
+/// safety requirements remain in force; detached files retain reservations.
+pub fn remove_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    allocator: impl BlockAllocator<D>,
+) -> Result<TrackedMutation<Directory>> {
+    let lookup = tracked_lookup(ns, io, cache, path, config, *seed)?;
+    if lookup.entry_type.is_none() {
+        return Err(Error::NotFound);
+    }
+    let change = MetadataChange::Remove {
+        pair: lookup.directory.pair,
+        id: lookup.id,
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        remove(ns, io, pcache, cache, path, config, seed, allocator)
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Rename and automatically apply source, replacement and splice fixups,
+/// including cross-pair moves. A failed operation poisons the registry because
+/// either metadata commit may have become durable. Existing mutation safety
+/// requirements remain in force.
+pub fn rename_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    old: &[u8],
+    new: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    allocator: impl BlockAllocator<D>,
+) -> Result<TrackedMutation<Directory>> {
+    let source = tracked_lookup(ns, io, cache, old, config, *seed)?;
+    if source.entry_type.is_none() {
+        return Err(Error::NotFound);
+    }
+    let destination = tracked_lookup(ns, io, cache, new, config, *seed)?;
+    let change = MetadataChange::Rename {
+        source: Identity {
+            pair: source.directory.pair,
+            id: source.id,
+        },
+        destination: Identity {
+            pair: destination.directory.pair,
+            id: destination.id,
+        },
+        replace: destination.entry_type.is_some(),
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        rename(ns, io, pcache, cache, old, new, config, seed, allocator)
+    })?;
+    Ok(TrackedMutation { value, change })
 }
