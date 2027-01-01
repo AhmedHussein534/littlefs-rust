@@ -380,6 +380,21 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.index(id).is_ok()
     }
 
+    // Only the mounted data-write rollback path may call this, after verifying
+    // that no metadata transaction ran and a bounded remount is unchanged.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn resume_data_write(&mut self, id: FileId) -> Result<()> {
+        if !self.poisoned || self.metadata_active {
+            return Err(Error::Unsupported);
+        }
+        let index = self.index(id)?;
+        let revision = self.revision.checked_add(1).ok_or(Error::Unsupported)?;
+        self.files[index].file.as_mut().unwrap().cache.zero();
+        self.revision = revision;
+        self.poisoned = false;
+        Ok(())
+    }
+
     fn valid_identity(&self, identity: Identity) -> bool {
         identity.pair[0] < self.block_count
             && identity.pair[1] < self.block_count

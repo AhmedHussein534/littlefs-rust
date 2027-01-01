@@ -1617,6 +1617,7 @@ pub struct AppendManagedFile<'data, 'attrs> {
     flags: super::file_handle::OpenFlags,
     dirty: bool,
     erred: bool,
+    retry_data: bool,
     closed: bool,
 }
 
@@ -1790,6 +1791,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             flags,
             dirty,
             erred: false,
+            retry_data: false,
             closed: false,
         })
     }
@@ -1903,6 +1905,49 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })
     }
 
+    fn recover_append_data_write(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
+        if !file.retry_data || !self.registry.contains_file(file.id) {
+            return Err(Error::Unsupported);
+        }
+        let previous_root = self.managed.mounted.root;
+        let previous_superblock = self.managed.mounted.superblock;
+        let previous_global = self.managed.mounted.global_state;
+        let options = Options {
+            geometry: self.managed.config.geometry(),
+            disk_version: self.managed.config.file.disk_version,
+            limits: Limits {
+                name_max: self.managed.config.file.name_max,
+                file_max: self.managed.config.file.file_max,
+                attr_max: self.managed.config.attr_max,
+            },
+        };
+        self.managed.read.zero();
+        self.managed._program.zero();
+        let mounted = mount_with_block_count(
+            &mut *self.managed.mounted.device,
+            options,
+            self.managed.mounted.validated_block_count,
+            self.managed.read.buffer_mut(),
+            self.managed._program.buffer_mut(),
+        )?;
+        if mounted.root != previous_root
+            || mounted.superblock != previous_superblock
+            || mounted.global_state != previous_global
+            || mounted.needs_superblock_upgrade
+            || mounted.global_state.require_no_pending_state().is_err()
+        {
+            return Err(Error::Unsupported);
+        }
+        self.managed.mounted.seed = mounted.seed;
+        mounted.unmount();
+        self.registry.resume_data_write(file.id)?;
+        self.managed._lookahead.drop_window();
+        self.managed.read.zero();
+        self.managed._program.zero();
+        file.retry_data = false;
+        Ok(())
+    }
+
     /// Write at the current position, preserving a CTZ prefix and copying the
     /// untouched suffix with bounded scratch. APPEND follows C's seek rule.
     pub fn write_append_file<const N: usize>(
@@ -1913,6 +1958,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     ) -> Result<usize> {
         if file.closed {
             return Err(Error::BadFile);
+        }
+        if file.erred && self.registry.is_poisoned() {
+            self.recover_append_data_write(file)?;
         }
         self.registry.identity(file.id)?;
         if !file.flags.writable() {
@@ -1931,6 +1979,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             .ok_or(Error::FileTooLarge)?;
         if data.is_empty() && start <= old_size {
             file.position = start;
+            file.erred = false;
             return Ok(0);
         }
         let original = file.chain;
@@ -1945,6 +1994,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     })
                     .map_err(|error| {
                         file.erred = true;
+                        file.retry_data = true;
                         self.registry.poison();
                         error
                     })?;
@@ -1966,6 +2016,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             .map_err(|_| Error::NoMemory)?;
         chunk.resize(chunk_size, 0);
         let inline = core::mem::take(&mut file.inline);
+        let was_dirty = file.dirty;
         file.chain = prefix;
         let result = (|| {
             if original.is_none() {
@@ -1992,10 +2043,18 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             Ok(())
         })();
         if let Err(error) = result {
+            file.retry_data = file.chain == prefix;
+            if file.retry_data {
+                file.chain = original;
+                file.inline = inline;
+                file.dirty = was_dirty;
+            }
             self.registry.poison();
             file.erred = true;
             return Err(error);
         }
+        file.erred = false;
+        file.retry_data = false;
         file.position = end;
         Ok(data.len())
     }
