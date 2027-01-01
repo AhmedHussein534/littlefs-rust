@@ -6,6 +6,9 @@ use littlefs_rust::{
         BlockIo, Cache, Geometry, attributes,
         commit::{Commit, Source},
         file::{File, FileConfig},
+        file_handle::{
+            DirectFileHandle, FileHandle, HandleTracker, OpenFlags, ReadFileHandle, SeekFrom,
+        },
         lifecycle::{self, Limits, Options},
         metadata::{self, GlobalState},
         mutation,
@@ -51,6 +54,490 @@ fn setup() -> (MemoryBlockDevice, Namespace) {
             global: Some(GlobalState::default()),
         },
     )
+}
+
+#[test]
+fn path_handles_open_nested_files_and_bound_memory() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut scratch = [0; 32];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    mutation::mkdir(
+        &ns, &mut io, &mut pc, &mut rc, b"/dir", FC, &mut seed, &mut alloc,
+    )
+    .unwrap();
+    let mut dir = metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+    let mut tracker = HandleTracker::new();
+    let mut handle = DirectFileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &ns,
+        &mut dir,
+        b"/dir/large",
+        OpenFlags::RDWR | OpenFlags::CREATE,
+        &mut scratch,
+        FC,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    let data = [0x53; 1400];
+    assert_eq!(
+        handle.write(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &data,
+            &mut scratch,
+            seed,
+            &mut alloc
+        ),
+        Ok(data.len())
+    );
+    assert_eq!(handle.seek(510, SeekFrom::Start), Ok(510));
+    assert_eq!(
+        handle.write(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            b"abc",
+            &mut scratch,
+            seed,
+            &mut alloc
+        ),
+        Ok(3)
+    );
+    assert_eq!(handle.seek(1403, SeekFrom::Start), Ok(1403));
+    assert_eq!(
+        handle.write(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            b"z",
+            &mut scratch,
+            seed,
+            &mut alloc
+        ),
+        Ok(1)
+    );
+    handle.rewind();
+    let mut actual = [0; 1404];
+    assert_eq!(handle.read(&mut io, &mut rc, &mut actual), Ok(actual.len()));
+    assert_eq!(&actual[..510], &data[..510]);
+    assert_eq!(&actual[510..513], b"abc");
+    assert_eq!(&actual[513..1400], &data[513..]);
+    assert_eq!(&actual[1400..], b"\0\0\0z");
+    handle
+        .truncate(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            600,
+            &mut scratch,
+            seed,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(handle.tell(), 1404);
+    assert_eq!(handle.size(), 600);
+    handle.close().unwrap();
+
+    let mut buffer = [0; 600];
+    let mut buffered = FileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &ns,
+        &mut dir,
+        b"/dir/./large",
+        OpenFlags::RDONLY,
+        &mut buffer,
+        &mut scratch,
+        FC,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    let mut result = [0; 600];
+    assert_eq!(buffered.read(&mut result), Ok(600));
+    assert_eq!(&result[..], &actual[..600]);
+    buffered
+        .close(&mut io, &mut pc, &mut rc, &mut scratch, seed, &mut alloc)
+        .unwrap();
+    assert!(!tracker.is_poisoned());
+}
+
+#[test]
+fn path_handles_reject_unsafe_mount_state_and_split_parents() {
+    let (mut device, mut ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    for name in [&b"a"[..], &b"b"[..]] {
+        mutation::create(
+            &ns,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            name,
+            b"",
+            &mut scratch,
+            FC,
+            &mut seed,
+            &mut alloc,
+        )
+        .unwrap();
+    }
+    let mut dir = metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+    let mut tracker = HandleTracker::new();
+    ns.global = None;
+    assert!(matches!(
+        DirectFileHandle::open_path(
+            &mut tracker,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &ns,
+            &mut dir,
+            b"a",
+            OpenFlags::RDONLY,
+            &mut scratch,
+            FC,
+            &mut seed,
+            &mut alloc
+        ),
+        Err(Error::Unsupported)
+    ));
+    ns.global = Some(GlobalState::default());
+    assert!(matches!(
+        DirectFileHandle::open_path(
+            &mut tracker,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &ns,
+            &mut dir,
+            b"/missing/file",
+            OpenFlags::RDWR | OpenFlags::CREATE,
+            &mut scratch,
+            FC,
+            &mut seed,
+            &mut alloc
+        ),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        DirectFileHandle::open_path(
+            &mut tracker,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &ns,
+            &mut dir,
+            b"a/",
+            OpenFlags::RDONLY,
+            &mut scratch,
+            FC,
+            &mut seed,
+            &mut alloc
+        ),
+        Err(Error::Unsupported)
+    ));
+    let pair = [next, next + 1];
+    littlefs_rust::c_port::file::split_directory(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &dir,
+        GlobalState::default(),
+        1,
+        pair,
+        FC,
+        seed,
+    )
+    .unwrap();
+    assert!(matches!(
+        DirectFileHandle::open_path(
+            &mut tracker,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &ns,
+            &mut dir,
+            b"b",
+            OpenFlags::RDONLY,
+            &mut scratch,
+            FC,
+            &mut seed,
+            || Err(Error::NoSpace)
+        ),
+        Err(Error::Unsupported)
+    ));
+}
+
+#[test]
+fn direct_handle_failure_poisoning_and_flag_guards() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut scratch = [0; 32];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    let mut dir = metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+    let mut tracker = HandleTracker::new();
+    let mut handle = DirectFileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &ns,
+        &mut dir,
+        b"file",
+        OpenFlags::RDWR | OpenFlags::CREATE,
+        &mut scratch,
+        FC,
+        &mut seed,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    assert_eq!(
+        handle.write(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &[7; 256],
+            &mut scratch,
+            seed,
+            || Err(Error::NoSpace)
+        ),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(
+        handle.write(&mut io, &mut pc, &mut rc, b"x", &mut scratch, seed, || Ok(
+            2
+        )),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(handle.close(), Err(Error::Unsupported));
+    assert!(tracker.is_poisoned());
+    assert!(matches!(
+        DirectFileHandle::open_path(
+            &mut tracker,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &ns,
+            &mut dir,
+            b"file",
+            OpenFlags::RDONLY,
+            &mut scratch,
+            FC,
+            &mut seed,
+            || Ok(2),
+        ),
+        Err(Error::Unsupported)
+    ));
+}
+
+#[test]
+fn shared_read_handles_have_independent_positions() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"file",
+        b"abcdef",
+        &mut scratch,
+        FC,
+        &mut seed,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    let mut first_dir =
+        metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+    let mut second_dir = first_dir;
+    let mut tracker = HandleTracker::new();
+    let mut first = ReadFileHandle::open_path(
+        &tracker,
+        &mut io,
+        &mut rc,
+        &ns,
+        &mut first_dir,
+        b"/file",
+        FC,
+        &mut seed,
+    )
+    .unwrap();
+    let mut second = ReadFileHandle::open_path(
+        &tracker,
+        &mut io,
+        &mut rc,
+        &ns,
+        &mut second_dir,
+        b"file",
+        FC,
+        &mut seed,
+    )
+    .unwrap();
+    let mut out = [0; 3];
+    assert_eq!(first.read(&mut io, &mut rc, &mut out), Ok(3));
+    assert_eq!(&out, b"abc");
+    second.seek(-3, SeekFrom::End).unwrap();
+    assert_eq!(second.read(&mut io, &mut rc, &mut out), Ok(3));
+    assert_eq!(&out, b"def");
+    assert_eq!(first.tell(), 3);
+    assert_eq!(first.read(&mut io, &mut rc, &mut out), Ok(3));
+    assert_eq!(&out, b"def");
+    drop((first, second));
+    let writer = DirectFileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &ns,
+        &mut first_dir,
+        b"file",
+        OpenFlags::WRONLY,
+        &mut scratch,
+        FC,
+        &mut seed,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    writer.close().unwrap();
+}
+
+#[test]
+fn direct_open_flags_append_and_truncate() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"file",
+        b"abc",
+        &mut scratch,
+        FC,
+        &mut seed,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    let mut dir = metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+    let mut tracker = HandleTracker::new();
+    assert!(matches!(
+        DirectFileHandle::open_path(
+            &mut tracker,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &ns,
+            &mut dir,
+            b"file",
+            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::EXCL,
+            &mut scratch,
+            FC,
+            &mut seed,
+            || Err(Error::NoSpace)
+        ),
+        Err(Error::AlreadyExists)
+    ));
+    let mut handle = DirectFileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &ns,
+        &mut dir,
+        b"file",
+        OpenFlags::RDWR | OpenFlags::APPEND,
+        &mut scratch,
+        FC,
+        &mut seed,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    handle
+        .write(&mut io, &mut pc, &mut rc, b"d", &mut scratch, seed, || {
+            Err(Error::NoSpace)
+        })
+        .unwrap();
+    handle.rewind();
+    let mut out = [0; 4];
+    assert_eq!(handle.read(&mut io, &mut rc, &mut out), Ok(4));
+    assert_eq!(&out, b"abcd");
+    handle.close().unwrap();
+    let handle = DirectFileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &ns,
+        &mut dir,
+        b"file",
+        OpenFlags::WRONLY | OpenFlags::TRUNC,
+        &mut scratch,
+        FC,
+        &mut seed,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    assert_eq!(handle.size(), 0);
+    handle.close().unwrap();
+    let entry = ns.resolve(&mut io, &mut rc, b"file", &mut seed).unwrap();
+    assert_eq!(
+        File::open(
+            &mut io,
+            &mut rc,
+            &entry.parent.unwrap(),
+            ns.global,
+            entry.id
+        )
+        .unwrap()
+        .size(),
+        0
+    );
 }
 
 #[test]

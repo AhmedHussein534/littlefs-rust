@@ -33,7 +33,8 @@ matching operation errors.
 - Decoding and XOR aggregation of committed global-state shares, with
   conservative pending-state detection and limited pending-move recovery.
 - File open, read, create, replace, append, write-at, truncate, and remove.
-- Serialized, caller-buffered stateful file handles for one unsplit directory.
+- Serialized stateful file handles, including restricted path opens and a
+  bounded-memory write-through alternative.
 - Regular-file stat into caller-owned name storage, and live-block counting
   when supplied a complete filesystem traversal.
 - Same-pair metadata compaction, explicit segment splitting, and sorted
@@ -139,12 +140,24 @@ failed publication; discard caches and allocator state and remount/recover
 before constructing a new tracker. Successful sync updates the borrowed
 directory.
 
+`DirectFileHandle` instead reads from the device and publishes each nonempty
+write and truncate immediately, using caller-provided bounded scratch rather
+than whole-file storage. Truncation on open is also immediate. Each mutation
+rebuilds the CTZ chain; this is not C's incremental writer or deferred-sync
+visibility. A failed mutation poisons the tracker and requires recovery.
+`ReadFileHandle` supports multiple simultaneous readers sharing one tracker,
+with independent cursors and bounded-memory reads. The shared tracker borrow
+excludes writers through these handle APIs while readers exist.
+All three handle types provide `open_path` with allocation-enabled namespace support,
+complete normalized state, current v2.1 disk version and an unsplit parent.
+The path API rejects unsupported final components and split parents.
+
 Use one `HandleTracker` for the whole filesystem and do not mutate it through
 other APIs or directory snapshots while a handle is open. The tracker allows
-only one handle at a time; it does not track arbitrary low-level operations,
+multiple `ReadFileHandle`s or one exclusive writer/buffered handle; it does not track arbitrary low-level operations,
 other trackers or external writers. The caller must guarantee the pair is not
 any segment of a split directory, including its final segment. Full C
-concurrent-handle tracking, path opens, incremental CTZ caching, automatic
+concurrent-handle tracking, incremental CTZ caching, automatic
 close on drop, writable attributes on `FileHandle`, and mounted recovery remain
 missing. `attributes::WritableOpen` is a separate, limited API.
 
