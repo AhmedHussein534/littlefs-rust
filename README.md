@@ -44,6 +44,8 @@ matching operation errors.
   mount/unmount with metadata-tail scanning and global-state reporting. The
   optional `lifecycle::mount_managed` retains caller-owned read/program caches
   and lookahead storage, with C-style configuration and disk limit resolution.
+- Caller-buffered, read-only inspection of v1 superblocks and individual
+  metadata-pair entries, pending-move visibility, and CTZ file data; this is not v1 path access or migration.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
 - Restricted path-based mutations, including file creation and removal in
@@ -102,11 +104,12 @@ Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
 moves reject operations that would empty a split segment. Directory creation
-requires an unsplit parent. Empty directory removal is supported only when its
+supports an unsplit parent or the last segment of a split parent; earlier
+segments remain guarded. Empty directory removal is supported only when its
 parent directly precedes it in the metadata tail and the child has no global
 state share, so unlink and tail update fit in one atomic commit. Directory
-replacement and cross-pair directory moves remain guarded. Cross-pair file
-rename returns the modified destination segment and uses littlefs move state;
+replacement and cross-pair directory moves are supported with restrictions.
+Cross-pair rename returns the modified destination segment and uses littlefs move state;
 after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
@@ -125,6 +128,15 @@ cache between calls; it does not expose the program cache or allocator. It
 reports pending global state and older superblocks rather than repairing them.
 External aliases and interior mutability must not change the underlying device
 while mounted. Unmount releases resources without a device sync, matching C.
+`mount_with_block_count` and `mount_managed_with_block_count` accept a separate
+filesystem count; zero detects it from the superblock. The device must report
+its actual physical capacity, which bounds the detected count. Managed reads
+and traversal are bounded by the filesystem count even on a larger device.
+The original mount functions still require the filesystem and device counts to
+match. `Mounted::unmount_bounded` returns an exclusive device view enforcing
+the discovered count for low-level reads and writes; plain `unmount` returns the
+unrestricted device. Drop the bounded view and remount after growing. Other
+low-level mutation safety requirements still apply.
 
 The `c_port::mutation` operations are low-level building blocks, not a writable
 mount. They require a complete normalized **zero** global state, a current

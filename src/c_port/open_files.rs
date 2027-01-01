@@ -722,6 +722,16 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .count())
     }
 
+    /// Check that a block is reserved by this open file.
+    pub fn is_reserved(&self, id: FileId, block: u32) -> Result<bool> {
+        self.check()?;
+        self.index(id)?;
+        Ok(self.reservations.iter().any(|slot| {
+            slot.reservation
+                .is_some_and(|(owner, reserved)| owner == id && reserved == block)
+        }))
+    }
+
     /// Record a fresh allocation before it can become visible to any rescan.
     /// A failed reservation poisons the registry because the block may already
     /// have been allocated and cannot safely be forgotten.
