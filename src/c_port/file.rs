@@ -13,6 +13,7 @@ use super::{
     commit::{Commit, Source},
     ctz,
     metadata::{self, Directory, GlobalState, Query},
+    open_files::{AutomaticChanges, MetadataChange, Registry, TrackedMutation, TrackedMutations},
 };
 use crate::{
     block_device::BlockDevice,
@@ -308,6 +309,41 @@ impl File {
         )
     }
 
+    /// Create in an unsplit directory and apply the derived insertion fixup.
+    /// All safety restrictions of `create` remain in force.
+    pub fn create_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<(Directory, Self)>> {
+        validate_name(name, config.name_max)?;
+        if directory.split {
+            return Err(Error::Unsupported);
+        }
+        let lookup = metadata::lookup_name(io, rcache, directory, None, name)?;
+        if lookup.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let change = MetadataChange::Insert {
+            pair: directory.pair,
+            id: lookup.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            Self::create(
+                io, pcache, rcache, directory, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutation { value, change })
+    }
+
     /// Creates a file in the appropriate segment of a sorted hard-tail chain.
     ///
     /// `directory` must be the freshly fetched chain head, and `global` must be
@@ -367,6 +403,49 @@ impl File {
         )
     }
 
+    /// Create in a chain and apply the selected segment's insertion fixup.
+    /// All safety restrictions of `create_in_chain` remain in force.
+    pub fn create_in_chain_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<(Directory, Self)>> {
+        validate_name(name, config.name_max)?;
+        global.require_no_pending_state()?;
+        let mut lookup_seed = seed;
+        let lookup = metadata::lookup_name_chain(
+            io,
+            rcache,
+            directory,
+            Some(global),
+            name,
+            config.disk_version,
+            &mut lookup_seed,
+        )?;
+        if lookup.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let change = MetadataChange::Insert {
+            pair: lookup.directory.pair,
+            id: lookup.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            Self::create_in_chain(
+                io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutation { value, change })
+    }
+
     /// Create in a chain, splitting the selected segment when compaction alone
     /// cannot fit the new entry. The root superblock remains in the head.
     ///
@@ -387,8 +466,51 @@ impl File {
         scratch: &mut [u8],
         config: FileConfig,
         seed: u32,
-        mut allocate: impl BlockAllocator<D>,
+        allocate: impl BlockAllocator<D>,
     ) -> Result<(Directory, Self)> {
+        Self::create_in_chain_with_split_reported(
+            io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+        )
+        .map(|(value, _)| value)
+    }
+
+    /// Create with an automatically applied insert and, if needed, split plan.
+    /// All safety restrictions of `create_in_chain_with_split` still apply.
+    pub fn create_in_chain_with_split_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutations<(Directory, Self)>> {
+        let (value, changes) = registry.metadata_reported_transaction(|_| {
+            Self::create_in_chain_with_split_reported(
+                io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutations { value, changes })
+    }
+
+    fn create_in_chain_with_split_reported<D: BlockDevice>(
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<((Directory, Self), AutomaticChanges)> {
         validate_name(name, config.name_max)?;
         global.require_no_pending_state()?;
         if data.len() > config.file_max as usize {
@@ -483,7 +605,16 @@ impl File {
                     Ok(())
                 },
                 &mut allocate,
-            );
+            )
+            .map(|value| {
+                (
+                    value,
+                    AutomaticChanges::One([MetadataChange::Insert {
+                        pair: current.pair,
+                        id: found.id,
+                    }]),
+                )
+            });
         }
 
         let mut choice: Option<(usize, u16)> = None;
@@ -557,6 +688,22 @@ impl File {
                 },
                 &mut allocate,
             )
+            .map(|value| {
+                (
+                    value,
+                    AutomaticChanges::Two([
+                        MetadataChange::Split {
+                            pair: current.pair,
+                            tail: tail.pair,
+                            at: split,
+                        },
+                        MetadataChange::Insert {
+                            pair: selected.pair,
+                            id,
+                        },
+                    ]),
+                )
+            })
         })();
         if result.is_err() {
             allocate.failed();
@@ -798,6 +945,29 @@ impl File {
             allocate.failed();
         }
         result
+    }
+
+    /// Remove a file and apply the deletion fixup. Detached registry entries
+    /// retain their reservations; `remove`'s safety restrictions still apply.
+    pub fn remove_tracked<D: BlockDevice>(
+        self,
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<Directory>> {
+        let change = MetadataChange::Remove {
+            pair: directory.pair,
+            id: self.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            self.remove(io, pcache, rcache, directory, config, seed, allocate)
+        })?;
+        Ok(TrackedMutation { value, change })
     }
 
     pub(super) fn rewrite<D: BlockDevice>(
@@ -1109,8 +1279,9 @@ pub fn commit_tail_and_state<D: BlockDevice>(
 /// The caller must establish that `successor` is referenced only by
 /// `predecessor`'s hard tail (in particular, it is not a directory head), the
 /// complete normalized global state is clean, all metadata is supported, and
-/// there are no active handles or concurrent writers. `replacement` must be
-/// unreachable and reserved throughout the operation and any remount. This
+/// there are no active handles or concurrent writers, except for fully buffered
+/// registered files operated through the tracked wrapper. `replacement` must
+/// be unreachable and reserved throughout the operation and any remount. This
 /// function does not discover references, fix handles, retry bad blocks, or
 /// relocate a parent or the root.
 ///
@@ -1466,6 +1637,147 @@ pub fn relocate_child_with_predecessor<D: BlockDevice>(
     Ok((parent, predecessor, relocated))
 }
 
+/// Split a directory and automatically apply its open-file identity change.
+/// All handles must be fully buffered, registered, and re-resolved through
+/// their updated identities before accessing metadata; no directory cursors,
+/// other handles or writers may exist. All reservation and serialization
+/// restrictions of [`split_directory`] remain in force.
+pub fn split_directory_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: GlobalState,
+    split_id: u16,
+    new_pair: [u32; 2],
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Split {
+        pair: directory.pair,
+        tail: new_pair,
+        at: split_id,
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        split_directory(
+            io, pcache, rcache, directory, global, split_id, new_pair, config, seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a hard-tail successor and automatically apply its identity change.
+/// Registered files may remain open only when fully buffered and re-resolved
+/// through their updated identities before metadata access. No directory
+/// cursors, other handles or writers may exist. All other restrictions of
+/// [`relocate_hard_tail`] remain in force.
+pub fn relocate_hard_tail_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    predecessor: &Directory,
+    successor: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: successor.pair,
+        to: [replacement, successor.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_hard_tail(
+            io,
+            pcache,
+            rcache,
+            predecessor,
+            successor,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a child with co-located references and apply its identity change.
+/// The same restrictions as [`relocate_child_in_parent_tail`] remain in force.
+pub fn relocate_child_in_parent_tail_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: child.pair,
+        to: [replacement, child.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_child_in_parent_tail(
+            io,
+            pcache,
+            rcache,
+            parent,
+            child_id,
+            child,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a child with distinct references and apply its identity change.
+/// The same restrictions as [`relocate_child_with_predecessor`] remain in force.
+pub fn relocate_child_with_predecessor_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    predecessor: &Directory,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: child.pair,
+        to: [replacement, child.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_child_with_predecessor(
+            io,
+            pcache,
+            rcache,
+            parent,
+            child_id,
+            predecessor,
+            child,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
 /// Splits an existing segment at `split_id`, publishing the new tail before
 /// replacing the old segment. IDs in the tail are rebased to zero; the old
 /// pair's raw global-state share remains in the head.
@@ -1474,7 +1786,8 @@ pub fn relocate_child_with_predecessor<D: BlockDevice>(
 /// unreachable blocks in `new_pair` throughout this operation and any
 /// subsequent remount/traversal, supply complete normalized global state, and
 /// ensure the filesystem is consistent, contains only supported v2.9
-/// metadata, and has no active handles or other writers. A failed operation may
+/// metadata, and has no active handles or other writers, except for fully
+/// buffered registered files operated through the tracked wrapper. A failed operation may
 /// have published the split; discard caches, remount and rebuild allocation
 /// state before reusing either block. This does not retry bad blocks, relocate,
 /// recover or automatically select a split point.

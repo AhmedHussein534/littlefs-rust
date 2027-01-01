@@ -14,7 +14,9 @@ use super::{
 use super::{
     ctz,
     metadata::{self, Query},
-    open_files::{FileId, Registry},
+    open_files::{
+        AutomaticChanges, FileId, MetadataChange, Registry, TrackedMutation, TrackedMutations,
+    },
 };
 use crate::format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag};
 use crate::{
@@ -436,10 +438,10 @@ impl<D: BlockDevice, const N: usize> BlockAllocator<D>
 
 /// Allocate and perform a triggered hard-tail relocation transactionally.
 ///
-/// This supports only a hard-tail successor that satisfies
-/// [`file::relocate_hard_tail`]'s reference-safety preconditions. Other due
-/// metadata relocations, including compaction and split paths, remain
-/// fail-closed until their parent-reference fixups are implemented.
+/// This low-level helper only relocates a hard-tail successor with verified
+/// references; it does not apply registered handle identity fixups. Use the
+/// relocation-aware compaction/split wrappers when tracked identities must
+/// be updated.
 pub fn relocate_hard_tail_if_due<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -476,6 +478,451 @@ pub fn relocate_hard_tail_if_due<D: BlockDevice>(
         }
         Err(error) => {
             allocator.failed();
+            Err(error)
+        }
+    }
+}
+
+/// The verified references required for one of the supported metadata
+/// relocation transactions. Callers must establish there are no other refs.
+#[derive(Clone, Copy)]
+pub enum RelocationTopology<'a> {
+    HardTail {
+        predecessor: &'a Directory,
+    },
+    ChildInParentTail {
+        parent: &'a Directory,
+        child_id: u16,
+    },
+    ChildWithPredecessor {
+        parent: &'a Directory,
+        child_id: u16,
+        predecessor: &'a Directory,
+    },
+}
+
+/// Updated reference-pair snapshots returned after metadata relocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatedRelocationTopology {
+    HardTail {
+        predecessor: Directory,
+    },
+    ChildInParentTail {
+        parent: Directory,
+    },
+    ChildWithPredecessor {
+        parent: Directory,
+        predecessor: Directory,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelocatedDirectory {
+    pub directory: Directory,
+    pub topology: UpdatedRelocationTopology,
+}
+
+fn allocate_from_registry_snapshot<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    disk_version: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<u32> {
+    let count = registry.block_count();
+    if io.device.config().block_count != count as usize {
+        lookahead.failed = true;
+        return Err(Error::InvalidConfig);
+    }
+    if let Err(error) = lookahead.validate(count) {
+        lookahead.failed = true;
+        return Err(error);
+    }
+    registry.with_snapshot::<N, _>(scratch.reserved, |snapshot| {
+        let traversal = BufferedFilesystemTraversal {
+            disk_version,
+            in_flight: snapshot.chains,
+            reserved: snapshot.reserved,
+            bitmap: scratch.bitmap,
+            pairs: scratch.pairs,
+        };
+        LookaheadAllocator::new(lookahead, traversal).allocate(io, rcache, directory)
+    })
+}
+
+fn commit_lookahead(lookahead: &mut Lookahead<'_>) {
+    if !lookahead.failed {
+        lookahead.start = ((lookahead.start as u64 + lookahead.next as u64)
+            % lookahead.block_count as u64) as u32;
+        lookahead.drop_window();
+    }
+}
+
+fn relocate_directory<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    topology: RelocationTopology<'_>,
+    global: metadata::GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<RelocatedDirectory> {
+    match topology {
+        RelocationTopology::HardTail { predecessor } => {
+            let (predecessor, directory) = file::relocate_hard_tail(
+                io,
+                pcache,
+                rcache,
+                predecessor,
+                directory,
+                global,
+                replacement,
+                config,
+                seed,
+            )?;
+            Ok(RelocatedDirectory {
+                directory,
+                topology: UpdatedRelocationTopology::HardTail { predecessor },
+            })
+        }
+        RelocationTopology::ChildInParentTail { parent, child_id } => {
+            let (parent, directory) = file::relocate_child_in_parent_tail(
+                io,
+                pcache,
+                rcache,
+                parent,
+                child_id,
+                directory,
+                global,
+                replacement,
+                config,
+                seed,
+            )?;
+            Ok(RelocatedDirectory {
+                directory,
+                topology: UpdatedRelocationTopology::ChildInParentTail { parent },
+            })
+        }
+        RelocationTopology::ChildWithPredecessor {
+            parent,
+            child_id,
+            predecessor,
+        } => {
+            let (parent, predecessor, directory) = file::relocate_child_with_predecessor(
+                io,
+                pcache,
+                rcache,
+                parent,
+                child_id,
+                predecessor,
+                directory,
+                global,
+                replacement,
+                config,
+                seed,
+            )?;
+            Ok(RelocatedDirectory {
+                directory,
+                topology: UpdatedRelocationTopology::ChildWithPredecessor {
+                    parent,
+                    predecessor,
+                },
+            })
+        }
+    }
+}
+
+/// Relocate a due directory pair and apply its registry identity fixup.
+///
+/// Allocation uses the registry snapshot plus the persistent lookahead
+/// checkpoint. The allocated block is not entered as a file reservation: the
+/// same serialized lookahead must be used throughout this transaction, and a
+/// failure poisons both the lookahead and registry. The supplied topology must
+/// describe every reference to the pair; unsupported topologies fail closed.
+pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    topology: RelocationTopology<'_>,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<Option<TrackedMutation<RelocatedDirectory>>> {
+    if !config.metadata_relocation_due(directory)? {
+        return Ok(None);
+    }
+    let replacement = match allocate_from_registry_snapshot::<N, D>(
+        io,
+        rcache,
+        directory,
+        config.disk_version,
+        lookahead,
+        registry,
+        scratch,
+    ) {
+        Ok(block) => block,
+        Err(error) => {
+            if lookahead.failed {
+                registry.poison();
+            }
+            return Err(error);
+        }
+    };
+    let target = [replacement, directory.pair[0]];
+    let change = MetadataChange::Relocate {
+        from: directory.pair,
+        to: target,
+    };
+    let result = registry.metadata_transaction(&[change], |_| {
+        relocate_directory(
+            io,
+            pcache,
+            rcache,
+            directory,
+            topology,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    });
+    match result {
+        Ok(relocated) => {
+            commit_lookahead(lookahead);
+            Ok(Some(TrackedMutation {
+                value: relocated,
+                change,
+            }))
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
+}
+
+/// Compact a directory, relocating it first when its configured revision
+/// trigger is due. Identity fixups and the metadata commits share one registry
+/// transaction; unsupported reference topologies remain fail-closed. When due,
+/// relocation itself publishes the compact metadata copy.
+pub fn compact_directory_with_relocation<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    topology: RelocationTopology<'_>,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<(
+    Directory,
+    Option<TrackedMutation<UpdatedRelocationTopology>>,
+)> {
+    let due = config.metadata_relocation_due(directory)?;
+    if !due {
+        return registry.metadata_transaction(&[], |_| {
+            file::compact_directory(io, pcache, rcache, directory, Some(global), config, seed)
+                .map(|compacted| (compacted, None))
+        });
+    }
+
+    let replacement = match allocate_from_registry_snapshot::<N, D>(
+        io,
+        rcache,
+        directory,
+        config.disk_version,
+        lookahead,
+        registry,
+        scratch,
+    ) {
+        Ok(block) => block,
+        Err(error) => {
+            if lookahead.failed {
+                registry.poison();
+            }
+            return Err(error);
+        }
+    };
+    let change = MetadataChange::Relocate {
+        from: directory.pair,
+        to: [replacement, directory.pair[0]],
+    };
+    let result = registry.metadata_transaction(&[change], |_| {
+        let relocated = relocate_directory(
+            io,
+            pcache,
+            rcache,
+            directory,
+            topology,
+            global,
+            replacement,
+            config,
+            seed,
+        )?;
+        Ok((
+            relocated.directory,
+            Some(TrackedMutation {
+                value: relocated.topology,
+                change,
+            }),
+        ))
+    });
+    match result {
+        Ok(result) => {
+            commit_lookahead(lookahead);
+            Ok(result)
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
+}
+
+/// Split a directory using lookahead-allocated pairs and registry fixups. If
+/// the source pair is due for wear relocation, relocation and splitting are
+/// performed in one identity transaction and the required parent/predecessor
+/// metadata is updated first.
+pub fn split_directory_with_relocation<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    topology: RelocationTopology<'_>,
+    global: metadata::GlobalState,
+    split_id: u16,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<TrackedMutations<(Directory, Directory, Option<UpdatedRelocationTopology>)>> {
+    let due = config.metadata_relocation_due(directory)?;
+    let replacement = if due {
+        match allocate_from_registry_snapshot::<N, D>(
+            io,
+            rcache,
+            directory,
+            config.disk_version,
+            lookahead,
+            registry,
+            scratch,
+        ) {
+            Ok(block) => Some(block),
+            Err(error) => {
+                if lookahead.failed {
+                    registry.poison();
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    let first = match allocate_from_registry_snapshot::<N, D>(
+        io,
+        rcache,
+        directory,
+        config.disk_version,
+        lookahead,
+        registry,
+        scratch,
+    ) {
+        Ok(block) => block,
+        Err(error) => {
+            if replacement.is_some() || lookahead.failed {
+                lookahead.failed = true;
+                registry.poison();
+            }
+            return Err(error);
+        }
+    };
+    let second = match allocate_from_registry_snapshot::<N, D>(
+        io,
+        rcache,
+        directory,
+        config.disk_version,
+        lookahead,
+        registry,
+        scratch,
+    ) {
+        Ok(block) => block,
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            return Err(error);
+        }
+    };
+    let new_pair = [first, second];
+    let split_pair = replacement
+        .map(|block| [block, directory.pair[0]])
+        .unwrap_or(directory.pair);
+    let split_change = MetadataChange::Split {
+        pair: split_pair,
+        tail: new_pair,
+        at: split_id,
+    };
+    let operation = |_: &mut Registry<'_, '_>| {
+        let (source, updated_topology) = if let Some(block) = replacement {
+            let relocated = relocate_directory(
+                io, pcache, rcache, directory, topology, global, block, config, seed,
+            )?;
+            (relocated.directory, Some(relocated.topology))
+        } else {
+            (*directory, None)
+        };
+        let (head, tail) = file::split_directory(
+            io, pcache, rcache, &source, global, split_id, new_pair, config, seed,
+        )?;
+        Ok((head, tail, updated_topology))
+    };
+    let result = if let Some(block) = replacement {
+        let changes = [
+            MetadataChange::Relocate {
+                from: directory.pair,
+                to: [block, directory.pair[0]],
+            },
+            split_change,
+        ];
+        registry.metadata_transaction(&changes, operation)
+    } else {
+        registry.metadata_transaction(&[split_change], operation)
+    };
+    match result {
+        Ok((head, tail, updated_topology)) => {
+            commit_lookahead(lookahead);
+            let changes = if let Some(block) = replacement {
+                AutomaticChanges::Two([
+                    MetadataChange::Relocate {
+                        from: directory.pair,
+                        to: [block, directory.pair[0]],
+                    },
+                    split_change,
+                ])
+            } else {
+                AutomaticChanges::One([split_change])
+            };
+            Ok(TrackedMutations {
+                value: (head, tail, updated_topology),
+                changes,
+            })
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
             Err(error)
         }
     }
@@ -865,7 +1312,10 @@ mod tests {
             commit::{Commit, Source},
             open_files::{Chain, FileSlot, Identity, ReservationSlot},
         },
-        format::{LFS_TYPE_DIR, LFS_TYPE_HARDTAIL, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL},
+        format::{
+            LFS_TYPE_CREATE, LFS_TYPE_DIR, LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_REG,
+            LFS_TYPE_SOFTTAIL,
+        },
         types::Config,
     };
 
@@ -1443,6 +1893,240 @@ mod tests {
         assert!(new_tail.pair.contains(&4));
         assert_eq!(new_tail.revision, 3);
         assert_eq!(registry.available_reservations(), Ok(3));
+    }
+    #[test]
+    fn triggered_compaction_relocates_and_fixes_registered_identity() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let tail_pair = pair_bytes([2, 3]);
+        write_metadata(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            0,
+            &[(LFS_TYPE_HARDTAIL, 0x3ff, &tail_pair)],
+        );
+        Commit::new_block(&mut io, &mut pcache, &mut rcache, 2, 2, None)
+            .unwrap()
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let root = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let tail = metadata::fetch(&mut io, &mut rcache, [2, 3], 0x0002_0001, &mut 0).unwrap();
+        let config = FileConfig {
+            disk_version: 0x0002_0001,
+            file_max: i32::MAX as u32,
+            name_max: 255,
+            inline_max: 64,
+            metadata_max: None,
+            block_cycles: 1,
+        };
+        let mut file_cache = [0; 128];
+        let mut slots = [FileSlot::empty()];
+        let mut reservations = [const { ReservationSlot::empty() }; 4];
+        let mut registry = Registry::new(&mut slots, &mut reservations, 16, 2).unwrap();
+        let file = registry
+            .register(
+                Identity {
+                    pair: tail.pair,
+                    id: 0,
+                },
+                Cache::new(&mut file_cache),
+            )
+            .unwrap();
+        let mut window = [0; 2];
+        let mut lookahead = Lookahead::new(16, 0, &mut window).unwrap();
+        let mut reserved = [0; 4];
+        let mut bitmap = [0; 2];
+        let mut pairs = [TraversalPair::default(); 2];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let (compacted, topology) = compact_directory_with_relocation::<2, _>(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &tail,
+            RelocationTopology::HardTail { predecessor: &root },
+            metadata::GlobalState::default(),
+            config,
+            0,
+            &mut lookahead,
+            &mut registry,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(config.metadata_relocation_due(&compacted), Ok(false));
+        assert!(compacted.pair.contains(&4));
+        let UpdatedRelocationTopology::HardTail { predecessor } = topology.unwrap().value else {
+            panic!("expected hard-tail fixup");
+        };
+        let mut predecessor_pair = predecessor.tail;
+        predecessor_pair.sort_unstable();
+        let mut compacted_pair = compacted.pair;
+        compacted_pair.sort_unstable();
+        assert_eq!(predecessor_pair, compacted_pair);
+        let mut registered_pair = registry.identity(file).unwrap().unwrap().pair;
+        registered_pair.sort_unstable();
+        assert_eq!(registered_pair, compacted_pair);
+        assert_eq!(registry.available_reservations(), Ok(4));
+    }
+    #[test]
+    fn triggered_split_relocates_before_splitting_and_fixes_file_ids() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 24,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let tail_pair = pair_bytes([2, 3]);
+        write_metadata(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            0,
+            &[(LFS_TYPE_HARDTAIL, 0x3ff, &tail_pair)],
+        );
+        let mut commit = Commit::new_block(&mut io, &mut pcache, &mut rcache, 2, 2, None).unwrap();
+        for (id, name) in [(0, b"a".as_slice()), (1, b"b".as_slice())] {
+            commit
+                .attr(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    Tag::new(LFS_TYPE_CREATE, id, 0).0,
+                    Source::Memory(&[]),
+                )
+                .unwrap();
+            commit
+                .attr(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    Tag::new(LFS_TYPE_REG, id, name.len() as u16).0,
+                    Source::Memory(name),
+                )
+                .unwrap();
+            commit
+                .attr(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    Tag::new(LFS_TYPE_INLINESTRUCT, id, 1).0,
+                    Source::Memory(b"x"),
+                )
+                .unwrap();
+        }
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let root = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let directory = metadata::fetch(&mut io, &mut rcache, [2, 3], 0x0002_0001, &mut 0).unwrap();
+        assert_eq!(directory.count, 2);
+        let config = FileConfig {
+            disk_version: 0x0002_0001,
+            file_max: i32::MAX as u32,
+            name_max: 255,
+            inline_max: 64,
+            metadata_max: None,
+            block_cycles: 1,
+        };
+        let mut file_cache_0 = [0; 128];
+        let mut file_cache_1 = [0; 128];
+        let mut slots = [const { FileSlot::empty() }; 2];
+        let mut reservations = [const { ReservationSlot::empty() }; 4];
+        let mut registry = Registry::new(&mut slots, &mut reservations, 24, 3).unwrap();
+        let file_0 = registry
+            .register(
+                Identity {
+                    pair: directory.pair,
+                    id: 0,
+                },
+                Cache::new(&mut file_cache_0),
+            )
+            .unwrap();
+        let file_1 = registry
+            .register(
+                Identity {
+                    pair: directory.pair,
+                    id: 1,
+                },
+                Cache::new(&mut file_cache_1),
+            )
+            .unwrap();
+        let mut window = [0; 3];
+        let mut lookahead = Lookahead::new(24, 0, &mut window).unwrap();
+        let mut reserved = [0; 4];
+        let mut bitmap = [0; 3];
+        let mut pairs = [TraversalPair::default(); 4];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let tracked = split_directory_with_relocation::<4, _>(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            RelocationTopology::HardTail { predecessor: &root },
+            metadata::GlobalState::default(),
+            1,
+            config,
+            0,
+            &mut lookahead,
+            &mut registry,
+            &mut scratch,
+        )
+        .unwrap();
+        let (head, tail, topology) = tracked.value;
+        match tracked.changes {
+            AutomaticChanges::Two(
+                [
+                    MetadataChange::Relocate { from, to },
+                    MetadataChange::Split {
+                        pair,
+                        tail: split_tail,
+                        at,
+                    },
+                ],
+            ) => {
+                assert_eq!(from, directory.pair);
+                assert_eq!(pair, to);
+                assert_eq!(split_tail, head.tail);
+                assert_eq!(at, 1);
+            }
+            _ => panic!("expected ordered relocation and split fixups"),
+        }
+        assert_eq!(head.count, 1);
+        assert_eq!(tail.count, 1);
+        assert_eq!(head.tail, tail.pair);
+        let UpdatedRelocationTopology::HardTail { predecessor } = topology.unwrap() else {
+            panic!("expected hard-tail fixup");
+        };
+        let same_pair =
+            |left: [u32; 2], right: [u32; 2]| left == right || left == [right[1], right[0]];
+        assert!(same_pair(predecessor.tail, head.pair));
+        let identity_0 = registry.identity(file_0).unwrap().unwrap();
+        let identity_1 = registry.identity(file_1).unwrap().unwrap();
+        assert_eq!(identity_0.id, 0);
+        assert!(same_pair(identity_0.pair, head.pair));
+        assert_eq!(identity_1.id, 0);
+        assert!(same_pair(identity_1.pair, tail.pair));
+        assert_eq!(registry.available_reservations(), Ok(4));
     }
     #[test]
     fn registered_allocator_adapter_confirms_only_reserved_retry_blocks() {
