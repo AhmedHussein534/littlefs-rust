@@ -59,6 +59,7 @@ fn exchange_images(block_size: usize, block_count: usize) {
         name_max: 255,
         inline_max: if block_size == 256 { 32 } else { 64 },
         metadata_max: None,
+        block_cycles: -1,
     };
     let mut read_buffer = [0; 128];
     let mut prog_buffer = [0; 128];

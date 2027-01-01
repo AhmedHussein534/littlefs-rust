@@ -93,6 +93,27 @@ The new half is committed before the predecessor is changed; after any error
 discard caches and remount before reclaiming blocks. It does not update parent
 references, track handles, retry bad blocks, or perform wear leveling.
 
+`file::relocate_child_in_parent_tail` handles the bounded case where a child
+has exactly two references: a parent entry and that same parent's soft tail.
+It commits the replacement first, then updates both references atomically in
+one parent append. The caller must validate uniqueness, reserve the replacement
+and exclude handles and writers; the operation fails closed if the parent
+needs compaction. After an error, remount before reclaiming blocks. Separate
+parent and predecessor pairs still require unsupported half-orphan recovery.
+
+`FileConfig::block_cycles` supplies the littlefs metadata wear interval;
+`metadata_relocation_due` reports the v2.9 revision trigger (excluding the
+fixed superblock pair). Same-pair compaction and split fail with `Unsupported`
+when relocation is due; automatic reference-safe relocation is not implemented.
+Negative intervals disable the trigger and zero is invalid. The lifecycle-only
+admin and recovery APIs do not expose this setting and currently disable it.
+
+`open_files::Registry::metadata_transaction` applies an explicit ordered
+insert/remove/split/relocate identity plan after a successful callback and
+poisons the registry on callback failure or panic. Callers must supply every
+effect; this does not derive plans, support cross-pair renames, or relax the
+underlying operations' existing handle and inline-cache safety restrictions.
+
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
