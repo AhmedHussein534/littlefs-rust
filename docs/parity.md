@@ -18,7 +18,7 @@ No row claims exhaustive behavioral equivalence.
 | Metadata tags, revision selection, CRC/FCRC commits: `lfs_dir_fetch`, `lfs_dir_getslice`, `lfs_dir_commit*` | **Partial:** `metadata::{fetch,find_tag,get_slice}`, `commit::Commit` | C-formatted root fetched and read; C mounts Rust commits. C and Rust replacement and compaction program/erase interruptions are remounted by both readers; the C compaction test also injects sync failures. `fetch` is the no-match case, not `lfs_dir_fetchmatch`; no exhaustive corrupted/torn commit or power-loss comparison. |
 | Directory search, splitting, compaction, relocation: `lfs_dir_find`, `lfs_dir_splittingcompact`, `lfs_dir_relocatingcommit` | **Partial:** chain lookup/create, opt-in automatic file-create splitting, explicit split and empty-successor unlink, same-pair compaction | C-tested creation, splitting, unlinking and selected interrupted writes. Splits require reserved unreachable blocks, zero normalized global state and no local MOVESTATE share; unlinking also requires that the empty successor has no other references. Root splitting keeps the superblock in the head. No C split policy, general root expansion, automatic unlink, general global-state delta transfer, handle fixups, wear-level relocation or orphan repair. Ordinary compaction rejects move state; recovery uses a separate guarded path. |
 | CTZ indexing, read, extension and traversal: `lfs_ctz_*` | **Partial:** `ctz::{find,write_new,write_new_from,traverse}` | Both implementations read selected inline, CTZ pointer and block boundaries through 8191 bytes. C and Rust each retry a corrupt fresh data block in separate replacement tests, and both readers accept the results. Rust rewrites a chain instead of C's stateful incremental extension. Standalone CTZ writes and default custom allocators do not retry. This is data-block retry, not metadata relocation parity. |
-| Allocation: `lfs_alloc_*`, `lfs_fs_traverse` | **Partial:** `Lookahead`, `LookaheadAllocator`, `FilesystemTraversal`, `BufferedFilesystemTraversal` | Both walkers visit reachable metadata and file chains; the buffered walker uses caller-owned bitmap and pair storage. Callers must supply in-flight chains and reserved blocks. Successful lookahead transactions resume scanning after their consumed window positions, and mismatched device block counts fail closed. Recovery, relocation and complete open-file tracking remain unimplemented. |
+| Allocation: `lfs_alloc_*`, `lfs_fs_traverse` | **Partial:** `Lookahead`, `LookaheadAllocator`, `FilesystemTraversal`, `BufferedFilesystemTraversal` | Both walkers visit reachable metadata and file chains; the buffered walker uses caller-owned bitmap and pair storage. Callers must supply in-flight chains and reserved blocks. `open_files::Registry` can snapshot caller-registered chains and reservations, but is not integrated into a mount. Successful lookahead transactions resume scanning after their consumed window positions, and mismatched device block counts fail closed. Recovery, relocation and complete open-file tracking remain unimplemented. |
 | File open/read/close/sync/seek/tell/size: `lfs_file_*` | **Partial:** `File`, `file_handle::{FileHandle,DirectFileHandle,ReadFileHandle}`, and `attributes::WritableOpen` | Restricted path opens resolve an unsplit parent. `FileHandle` buffers the entire file until sync and can atomically sync configured attributes; `DirectFileHandle` uses bounded scratch and publishes mutations immediately, unlike C. A shared tracker permits multiple read-only handles or one exclusive writer. External mutations must also be excluded. No concurrent C mlist tracking. |
 | Create, write, append, truncate, remove: `lfs_file_*`, `lfs_remove` | **Partial:** `File::{create,create_in_chain,create_in_chain_with_split,replace,write_at,append,truncate,remove}`, `FileHandle`, and `mutation::{create,remove}` | Caller supplies caches, scratch, limits and allocator. Handles buffer until sync/close, except creation of the empty entry on open. The opt-in chain creator can split segments containing at least two existing entries. Empty directories can be unlinked only when parent and tail updates are atomic; concurrent-handle semantics are absent. |
 | Write beyond EOF and truncate extension: `lfs_file_write_`, `lfs_file_truncate_` | **Partial:** `File::write_at`, `truncate`, `FileHandle`, `DirectFileHandle` | Extensions fill with zero; the differential baseline cross-reads the resulting images. The bounded direct handle and buffered handle both publish whole-file rewrites, not incremental CTZ writes. |
@@ -50,6 +50,22 @@ move/orphan recovery in all cases, upgrades with pending state, relocation and
 bad-block handling,
 open-file/in-flight block tracking, complete traversal guarantees, and
 uncertain-write recovery are prerequisites for mounted mutation.
+
+## Open-file tracking prerequisite
+
+`open_files::Registry` provides caller-buffered slots for file identities,
+per-file program caches, dirty and writing CTZ chains, and reserved blocks.
+Its snapshot supplies the existing traversal APIs with both chains and cache
+overlays. The owner must use a unique nonzero incarnation for each registry,
+register every live chain and reservation, and invalidate allocator windows
+without resetting the allocation checkpoint whenever the registry changes.
+Snapshots must be dropped before mutating the registry. Reservation failure,
+revision exhaustion, or an uncertain write requires poisoning and recovery.
+Publication and remount acknowledgments are caller obligations, not verified
+by the registry. Identity fixups are supplied by the metadata layer, which
+must account for every affected handle. The registry does not implement these
+fixups, manage directory handles, authorize mounted writes, or replace C's
+mlist and concurrent mutation semantics.
 
 ## Running the differential baseline
 
