@@ -83,6 +83,106 @@ fn oracle_args(command: &str, args: &[&str], image: &[u8], data: &[u8]) -> Vec<u
     result.stdout
 }
 
+#[test]
+fn c_reads_concurrent_buffered_mounted_file_and_attributes() {
+    let original = vec![0x34; 400];
+    let image = c_write(&c_format(), &original);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        112,
+    )
+    .unwrap();
+    let mut cache_a = [0; 128];
+    let mut cache_b = [0; 128];
+    let mut data_a = [0; 512];
+    let mut data_b = [0; 512];
+    let mut value = *b"two";
+    let mut attrs = [attributes::OpenAttribute {
+        kind: 7,
+        buffer: &mut value,
+    }];
+    let mut writer = mounted
+        .open_buffered_file(
+            b"/record",
+            OpenFlags::RDWR,
+            &mut data_a,
+            &mut cache_a,
+            &mut attrs,
+        )
+        .unwrap();
+    let mut reader = mounted
+        .open_buffered_file(
+            b"/record",
+            OpenFlags::RDONLY,
+            &mut data_b,
+            &mut cache_b,
+            &mut [],
+        )
+        .unwrap();
+    writer.seek(150, SeekFrom::Start).unwrap();
+    writer.write(b"patched").unwrap();
+    let mut expected = original.clone();
+    expected[150..157].copy_from_slice(b"patched");
+    let mut reserved = [0; 16];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    mounted
+        .close_buffered_file::<4>(
+            &mut writer,
+            &mut [0; 128],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    let mut snapshot = [0; 400];
+    assert_eq!(reader.read(&mut snapshot), Ok(400));
+    assert_eq!(snapshot.as_slice(), original);
+    mounted
+        .close_buffered_file::<4>(
+            &mut reader,
+            &mut [0; 128],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    let device = mounted.try_unmount().ok().unwrap();
+    assert_eq!(c_read(device.as_bytes()), expected);
+    assert_eq!(
+        oracle("getattr", Some("record"), device.as_bytes(), &[]),
+        b"two"
+    );
+}
+
 fn c_format() -> Vec<u8> {
     let image = oracle("format", None, &[], &[]);
     assert_eq!(image.len(), CONFIG.block_size * CONFIG.block_count);

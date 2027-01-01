@@ -348,6 +348,289 @@ fn writable_mount_gate_binds_registry_allocator_and_remounts_clean() {
 }
 
 #[test]
+fn buffered_mounted_handles_follow_rename_and_detach_on_remove() {
+    use littlefs_rust::c_port::{
+        allocator::{RegisteredTraversalScratch, TraversalPair},
+        attributes::OpenAttribute,
+        file_handle::{OpenFlags, SeekFrom},
+        mutation,
+        namespace::Namespace,
+        open_files::{FileSlot, ReservationSlot},
+    };
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 3];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        44,
+    )
+    .unwrap();
+    let mut cache_a = [0; 64];
+    let mut cache_b = [0; 64];
+    let mut data_a = [0; 512];
+    let mut data_b = [0; 512];
+    let mut attr = [9, 8, 7];
+    let mut attrs = [OpenAttribute {
+        kind: 42,
+        buffer: &mut attr,
+    }];
+    let mut a = mounted
+        .open_buffered_file(
+            b"/dir/data",
+            OpenFlags::RDWR,
+            &mut data_a,
+            &mut cache_a,
+            &mut attrs,
+        )
+        .unwrap();
+    let mut b = mounted
+        .open_buffered_file(
+            b"/dir/data",
+            OpenFlags::RDWR,
+            &mut data_b,
+            &mut cache_b,
+            &mut [],
+        )
+        .unwrap();
+    assert_eq!(mounted.open_file_count(), Ok(2));
+    a.rewind();
+    assert_eq!(a.write(&[0x5a; 300]), Ok(300));
+    assert_eq!(mounted.stat(b"/dir/data").unwrap().size, 6);
+    let mut reserved = [0; 16];
+    let mut bitmap = [0; 2];
+    let mut pairs = [TraversalPair::default(); 16];
+    mounted
+        .sync_buffered_file::<6>(
+            &mut a,
+            &mut [0; 64],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    assert_eq!(mounted.stat(b"/dir/data").unwrap().size, 300);
+    let mut read_attr = [0; 3];
+    let mut cache_reader = [0; 64];
+    {
+        let mut open_attrs = [OpenAttribute {
+            kind: 42,
+            buffer: &mut read_attr,
+        }];
+        let mut reader = mounted
+            .open_file_with_attributes(b"/dir/data", &mut cache_reader, &mut open_attrs)
+            .unwrap();
+        let mut bytes = [0; 4];
+        assert_eq!(reader.read(&mut bytes), Ok(4));
+        assert_eq!(bytes, [0x5a; 4]);
+    }
+    assert_eq!(read_attr, [9, 8, 7]);
+    let ns = Namespace {
+        root: mounted.managed().root().pair,
+        disk_version: DISK_VERSION,
+        global: Some(mounted.managed().global_state()),
+    };
+    let config = mounted.managed().config().file;
+    let mut seed = mounted.managed().seed();
+    mounted
+        .with_write(|io, rcache, pcache, _lookahead, registry| {
+            mutation::rename_tracked(
+                registry,
+                &ns,
+                io,
+                pcache,
+                rcache,
+                b"/dir/data",
+                b"/dir/renamed",
+                config,
+                &mut seed,
+                || Err(Error::NoSpace),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    b.seek(0, SeekFrom::Start).unwrap();
+    b.write(b"old").unwrap();
+    mounted
+        .sync_buffered_file::<6>(
+            &mut b,
+            &mut [0; 64],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    assert!(mounted.stat(b"/dir/data").is_err());
+    assert_eq!(mounted.stat(b"/dir/renamed").unwrap().size, 6);
+    let mut renamed_reader_cache = [0; 64];
+    {
+        let mut reader = mounted
+            .open_file(b"/dir/renamed", &mut renamed_reader_cache)
+            .unwrap();
+        let mut actual = [0; 6];
+        assert_eq!(reader.read(&mut actual), Ok(6));
+        assert_eq!(&actual, b"oldcle");
+    }
+    let ns = Namespace {
+        root: mounted.managed().root().pair,
+        disk_version: DISK_VERSION,
+        global: Some(mounted.managed().global_state()),
+    };
+    let mut seed = mounted.managed().seed();
+    mounted
+        .with_write(|io, rcache, pcache, _lookahead, registry| {
+            mutation::remove_tracked(
+                registry,
+                &ns,
+                io,
+                pcache,
+                rcache,
+                b"/dir/renamed",
+                config,
+                &mut seed,
+                || Err(Error::NoSpace),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    a.write(b"unlinked").unwrap();
+    mounted
+        .close_buffered_file::<6>(
+            &mut a,
+            &mut [0; 64],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    mounted
+        .close_buffered_file::<6>(
+            &mut b,
+            &mut [0; 64],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    assert_eq!(mounted.open_file_count(), Ok(0));
+    assert_eq!(a.write(b"closed"), Err(Error::BadFile));
+    assert!(mounted.stat(b"/dir/renamed").is_err());
+}
+
+#[test]
+fn buffered_mounted_create_updates_other_handles_and_close_publishes() {
+    use littlefs_rust::c_port::{
+        allocator::{RegisteredTraversalScratch, TraversalPair},
+        file_handle::{OpenFlags, SeekFrom},
+        open_files::{FileSlot, ReservationSlot},
+    };
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 3];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        45,
+    )
+    .unwrap();
+    let mut cache_a = [0; 64];
+    let mut cache_b = [0; 64];
+    let mut cache_c = [0; 64];
+    let mut data_a = [0; 128];
+    let mut data_b = [0; 128];
+    let mut data_c = [0; 128];
+    let mut a = mounted
+        .open_buffered_file(
+            b"/dir/data",
+            OpenFlags::RDWR,
+            &mut data_a,
+            &mut cache_a,
+            &mut [],
+        )
+        .unwrap();
+    let mut b = mounted
+        .open_buffered_file(
+            b"/dir/aaa",
+            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::EXCL | OpenFlags::APPEND,
+            &mut data_b,
+            &mut cache_b,
+            &mut [],
+        )
+        .unwrap();
+    assert!(matches!(
+        mounted.open_buffered_file(
+            b"/dir/aaa",
+            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::EXCL,
+            &mut data_c,
+            &mut cache_c,
+            &mut []
+        ),
+        Err(Error::AlreadyExists)
+    ));
+    b.write(b"a").unwrap();
+    b.seek(0, SeekFrom::Start).unwrap();
+    b.write(b"b").unwrap();
+    assert_eq!(mounted.stat(b"/dir/aaa").unwrap().size, 0);
+    a.rewind();
+    a.write(b"xyz").unwrap();
+    let mut reserved = [0; 16];
+    let mut bitmap = [0; 2];
+    let mut pairs = [TraversalPair::default(); 16];
+    mounted
+        .close_buffered_file::<6>(
+            &mut a,
+            &mut [0; 64],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    mounted
+        .close_buffered_file::<6>(
+            &mut b,
+            &mut [0; 64],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    assert_eq!(mounted.stat(b"/dir/aaa").unwrap().size, 2);
+    let mut reader_cache = [0; 64];
+    let mut reader = mounted.open_file(b"/dir/data", &mut reader_cache).unwrap();
+    let mut actual = [0; 6];
+    assert_eq!(reader.read(&mut actual), Ok(6));
+    assert_eq!(&actual, b"xyzcle");
+}
+
+#[test]
 fn managed_reads_keep_cursor_and_count_live_blocks_without_writes() {
     use littlefs_rust::c_port::{file_handle::SeekFrom, namespace::EntryKind};
 

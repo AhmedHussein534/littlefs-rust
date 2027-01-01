@@ -74,7 +74,14 @@ Rust's buffered `FileHandle` supports serialized sync/close visibility but
 does not participate in the registry or these concurrent fixups. Registry
 primitives and the tracked read-only mount do not yet provide a writable
 mount, shared file operation state, or automatic namespace integration.
-Do not use separate low-level mutation APIs concurrently with a handle.
+`TrackedManaged::open_buffered_file` additionally supports multiple caller-
+buffered read/write handles. Sync and close resolve current registry identities,
+keep deleted files detached, and atomically publish configured attributes with
+data. Callers must use tracked namespace operations through `with_write`,
+provide complete traversal scratch, close every handle, and not mutate through
+untracked APIs. Files must fit their caller-owned buffers; automatic metadata
+relocation, incremental handle writes, and full C handle parity remain absent.
+Do not use separate untracked low-level mutation APIs concurrently with a handle.
 
 Core littlefs defines user attributes but no mtime or automatic timestamp
 policy. Mtime parity is conditional on the firmware's C VFS configuration and
