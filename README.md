@@ -161,7 +161,15 @@ new file publishes its empty entry immediately; truncation and writes publish
 on sync or close. A dirty drop does not sync. It poisons the tracker, as does a
 failed publication; discard caches and allocator state and remount/recover
 before constructing a new tracker. Successful sync updates the borrowed
-directory.
+directory. `open_with_attributes` retains caller-owned attribute buffers and
+publishes them atomically with buffered file contents on dirty sync or close.
+Readable opens load existing attributes; missing values leave buffers unchanged.
+Writable opens mark the handle dirty, while editing a buffer after a successful
+sync does not itself dirty it. Pass the mounted `attr_max`; oversized writable
+attributes fail open. As in C, creation may already have published an empty
+entry when a later attribute check fails.
+The handle now has separate storage and attribute-buffer lifetimes; code naming
+its type explicitly should use `FileHandle<'_, '_>`.
 
 `DirectFileHandle` instead reads from the device and publishes each nonempty
 write and truncate immediately, using caller-provided bounded scratch rather
@@ -181,7 +189,7 @@ multiple `ReadFileHandle`s or one exclusive writer/buffered handle; it does not 
 other trackers or external writers. The caller must guarantee the pair is not
 any segment of a split directory, including its final segment. Full C
 concurrent-handle tracking, incremental CTZ caching, automatic
-close on drop, writable attributes on `FileHandle`, and mounted recovery remain
+close on drop, and mounted recovery remain
 missing. `attributes::WritableOpen` is a separate, limited API.
 
 The namespace cursor requires stable metadata: callers must not mutate the

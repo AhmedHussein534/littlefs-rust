@@ -1465,6 +1465,159 @@ fn c_gc_compacts_each_eligible_directory_at_configured_threshold() {
 }
 
 #[test]
+fn c_and_rust_configured_attribute_handles_agree() {
+    let image = c_format();
+    let c_image = oracle("attr-handles", Some("record"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut rb = [0; 128];
+    let mut pb = [0; 128];
+    let mut scratch = [0; 128];
+    let mut contents = [0; 256];
+    let mut rcache = Cache::new(&mut rb);
+    let mut pcache = Cache::new(&mut pb);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let mut dir = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    let mut tracker = HandleTracker::new();
+    {
+        let mut value = *b"one";
+        let mut attrs = [attributes::OpenAttribute {
+            kind: 7,
+            buffer: &mut value,
+        }];
+        let mut handle = FileHandle::open_with_attributes(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut dir,
+            GlobalState::default(),
+            b"record",
+            OpenFlags::RDWR | OpenFlags::CREATE,
+            &mut contents,
+            &mut attrs,
+            attributes::ATTR_MAX,
+            &mut scratch,
+            FILE_CONFIG,
+            seed,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+        handle.write(b"abc").unwrap();
+        handle
+            .sync(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+        handle
+            .attribute_buffer_mut(0)
+            .unwrap()
+            .copy_from_slice(b"two");
+        handle
+            .sync(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+        handle.write(b"d").unwrap();
+        handle
+            .close(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+    }
+    {
+        let mut value = [0; 3];
+        let mut attrs = [attributes::OpenAttribute {
+            kind: 7,
+            buffer: &mut value,
+        }];
+        let mut handle = FileHandle::open_with_attributes(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut dir,
+            GlobalState::default(),
+            b"record",
+            OpenFlags::RDWR,
+            &mut contents,
+            &mut attrs,
+            attributes::ATTR_MAX,
+            &mut scratch,
+            FILE_CONFIG,
+            seed,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+        assert_eq!(handle.attribute_buffer_mut(0).unwrap(), b"two");
+        handle
+            .close(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+    }
+    drop(io);
+    for result in [&c_image[..], device.as_bytes()] {
+        assert_eq!(c_read(result), b"abcd");
+        assert_eq!(oracle("getattr", Some("record"), result, &[]), b"two");
+        let mut reader = MemoryBlockDevice::from_bytes(CONFIG, result).unwrap();
+        let mut cache_data = [0; 128];
+        let mut cache = Cache::new(&mut cache_data);
+        let mut io = BlockIo::new(&mut reader, GEOMETRY).unwrap();
+        let dir = metadata::fetch(
+            &mut io,
+            &mut cache,
+            [0, 1],
+            FILE_CONFIG.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        let mut value = [0; 3];
+        assert_eq!(
+            attributes::get(
+                &mut io,
+                &mut cache,
+                &dir,
+                None,
+                1,
+                7,
+                attributes::ATTR_MAX,
+                &mut value
+            ),
+            Ok(3)
+        );
+        assert_eq!(&value, b"two");
+    }
+}
+
+#[test]
 fn c_and_rust_stateful_file_sequence_agrees() {
     let image = c_format();
     let c_image = oracle("handles", Some("record"), &image, &[]);
