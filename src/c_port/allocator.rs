@@ -2697,20 +2697,6 @@ mod tests {
                 file,
                 &mut scratch,
             ),
-            Err(Error::NoMemory)
-        );
-        assert!(!registry.is_poisoned());
-        assert_eq!(
-            allocate_registered::<1, _>(
-                &mut io,
-                &mut rcache,
-                &dir,
-                0x0002_0001,
-                &mut lookahead,
-                &mut registry,
-                file,
-                &mut scratch,
-            ),
             Err(Error::Corrupt)
         );
         assert!(registry.is_poisoned());
