@@ -1083,6 +1083,93 @@ pub fn commit_tail_and_state<D: BlockDevice>(
     refresh_directory(io, rcache, directory, config.disk_version, seed)
 }
 
+/// Relocate a hard-tail-only successor to one reserved replacement block.
+///
+/// The caller must establish that `successor` is referenced only by
+/// `predecessor`'s hard tail (in particular, it is not a directory head), the
+/// complete normalized global state is clean, all metadata is supported, and
+/// there are no active handles or concurrent writers. `replacement` must be
+/// unreachable and reserved throughout the operation and any remount. This
+/// function does not discover references, fix handles, retry bad blocks, or
+/// relocate a parent or the root.
+///
+/// The replacement is committed before the predecessor's pointer is changed.
+/// On any error the pointer update may nevertheless have committed: discard
+/// caches, remount and rebuild allocation state before releasing blocks.
+pub fn relocate_hard_tail<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    predecessor: &Directory,
+    successor: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<(Directory, Directory)> {
+    global.require_no_pending_state()?;
+    if !predecessor.split
+        || !(predecessor.tail == successor.pair
+            || predecessor.tail == [successor.pair[1], successor.pair[0]])
+        || successor
+            .pair
+            .iter()
+            .any(|&b| b < 2 || predecessor.pair.contains(&b))
+        || replacement < 2
+        || replacement as usize >= io.device.config().block_count
+        || predecessor.pair.contains(&replacement)
+        || successor.pair.contains(&replacement)
+        || successor.tail.contains(&replacement)
+    {
+        return Err(Error::InvalidConfig);
+    }
+
+    // Validate both snapshots and their supported tags before erasing.
+    for directory in [predecessor, successor] {
+        commit_tail_and_state(
+            io,
+            pcache,
+            rcache,
+            directory,
+            None,
+            None,
+            GlobalState::default(),
+            config,
+            seed,
+        )?;
+    }
+    let mut share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, successor, &mut share)?;
+    let mut candidate = *successor;
+    candidate.pair[1] = replacement;
+    let relocated = compact_directory_inner(
+        io,
+        pcache,
+        rcache,
+        &candidate,
+        None,
+        config,
+        seed,
+        Some(RecoveryCompaction {
+            delete_id: None,
+            share,
+            superblock: None,
+        }),
+    )?;
+    let predecessor = commit_tail_and_state(
+        io,
+        pcache,
+        rcache,
+        predecessor,
+        Some((relocated.pair, true)),
+        None,
+        GlobalState::default(),
+        config,
+        seed,
+    )?;
+    Ok((predecessor, relocated))
+}
+
 /// Splits an existing segment at `split_id`, publishing the new tail before
 /// replacing the old segment. IDs in the tail are rebased to zero; the old
 /// pair's raw global-state share remains in the head.
@@ -1614,9 +1701,16 @@ pub(super) fn compact_directory_inner<D: BlockDevice>(
     {
         return Err(Error::Corrupt);
     }
+    let mut preserved_share = GlobalState::default();
     if recovery.is_none() {
         match find_attribute(io, rcache, directory, global, LFS_TYPE_MOVESTATE, 0x3ff) {
-            Ok(_) => return Err(Error::Unsupported),
+            Ok(_) => {
+                if global != Some(GlobalState::default()) {
+                    return Err(Error::Unsupported);
+                }
+                metadata::validate_recovery_compaction(io, rcache, directory)?;
+                metadata::xor_global_state(io, rcache, directory, &mut preserved_share)?;
+            }
             Err(Error::NotFound) => {}
             Err(error) => return Err(error),
         }
@@ -1707,16 +1801,15 @@ pub(super) fn compact_directory_inner<D: BlockDevice>(
         }
     }
 
-    if let Some(recovery) = recovery {
-        if recovery.share != GlobalState::default() {
-            commit.attr(
-                io,
-                pcache,
-                rcache,
-                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-                Source::Memory(&recovery.share.to_le_bytes()),
-            )?;
-        }
+    let share = recovery.map_or(preserved_share, |recovery| recovery.share);
+    if share != GlobalState::default() {
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+            Source::Memory(&share.to_le_bytes()),
+        )?;
     }
 
     if directory.tail != [LFS_NULL; 2] {
