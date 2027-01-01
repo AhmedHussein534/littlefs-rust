@@ -35,6 +35,7 @@ static long fault_at = -1;
 static unsigned long fault_count;
 static int fault_tripped;
 static int fault_torn;
+static lfs_block_t bad_block = (lfs_block_t)-1;
 
 static int fail(char kind) {
     if (fault_tripped) return 1;
@@ -80,7 +81,12 @@ static int bd_prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
 static int bd_erase(const struct lfs_config *c, lfs_block_t b) {
     (void)c;
     if (b >= BLOCK_COUNT) return LFS_ERR_IO;
+    if (fault_kind == 'b' && b >= 2) {
+        if (bad_block == (lfs_block_t)-1) bad_block = b;
+        if (b == bad_block) return LFS_ERR_CORRUPT;
+    }
     if (power_cut()) return LFS_ERR_IO;
+    if (fault_kind == 'm' && b < 2 && fail('m')) return LFS_ERR_IO;
     if (fail('e')) {
         if (fault_torn && fault_tripped == 1) {
             memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE/2);
@@ -182,8 +188,24 @@ int main(int argc, char **argv) {
             (void)lfs_remove(&lfs, "/dst");
         } else if (!strcmp(argv[1], "consistent")) {
             if (lfs_fs_mkconsistent(&lfs) < 0) return 20;
+        } else if (!strcmp(argv[1], "bad-write")) {
+            size_t n = fread(data, 1, sizeof(data), stdin);
+            if (!feof(stdin)) return 6;
+            fault_kind = 'b';
+            int err = lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_TRUNC);
+            if (!err) {
+                lfs_ssize_t written = lfs_file_write(&lfs, &file, data, (lfs_size_t)n);
+                if (written != (lfs_ssize_t)n) return 17;
+                err = lfs_file_close(&lfs, &file);
+            }
+            if (err || bad_block == (lfs_block_t)-1) return 18;
+            fault_kind = 0;
+            if (lfs_unmount(&lfs) < 0) return 14;
+            if (printf("%lu\n", (unsigned long)bad_block) < 0) return 18;
+            if (fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
+            return 0;
         } else if (!strcmp(argv[1], "fault-write")) {
-            if (argc != 6 || strlen(argv[3]) != 1 || !strchr("rpesw", argv[3][0])) return 16;
+            if (argc != 6 || strlen(argv[3]) != 1 || !strchr("rpeswm", argv[3][0])) return 16;
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin)) return 6;
             fault_kind = argv[3][0];
@@ -211,17 +233,21 @@ int main(int argc, char **argv) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;
             if (lfs_file_write(&lfs, &file, data, (lfs_size_t)n) != (lfs_ssize_t)n) return 8;
             if (lfs_file_close(&lfs, &file) < 0) return 9;
-        } else if (!strcmp(argv[1], "handles")) {
+        } else if (!strcmp(argv[1], "handles") || !strcmp(argv[1], "handles-sync") ||
+                !strcmp(argv[1], "handles-truncate")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_CREAT) < 0) return 16;
             if (lfs_file_write(&lfs, &file, "abc", 3) != 3) return 17;
             if (lfs_file_seek(&lfs, &file, 5, LFS_SEEK_SET) != 5) return 18;
             if (lfs_file_write(&lfs, &file, "z", 1) != 1) return 19;
             if (lfs_file_size(&lfs, &file) != 6 || lfs_file_sync(&lfs, &file) < 0) return 20;
-            if (lfs_file_truncate(&lfs, &file, 3) < 0 || lfs_file_tell(&lfs, &file) != 6) return 21;
+            if (strcmp(argv[1], "handles-sync") &&
+                    (lfs_file_truncate(&lfs, &file, 3) < 0 || lfs_file_tell(&lfs, &file) != 6)) return 21;
             if (lfs_file_close(&lfs, &file) < 0) return 22;
-            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_APPEND) < 0) return 23;
-            if (lfs_file_write(&lfs, &file, "d", 1) != 1) return 24;
-            if (lfs_file_close(&lfs, &file) < 0) return 25;
+            if (!strcmp(argv[1], "handles")) {
+                if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_APPEND) < 0) return 23;
+                if (lfs_file_write(&lfs, &file, "d", 1) != 1) return 24;
+                if (lfs_file_close(&lfs, &file) < 0) return 25;
+            }
         } else if (!strcmp(argv[1], "read")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDONLY) < 0) return 10;
             lfs_ssize_t n = lfs_file_read(&lfs, &file, data, sizeof(data));
