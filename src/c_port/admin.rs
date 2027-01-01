@@ -111,9 +111,10 @@ pub fn size<D: BlockDevice>(
     )
 }
 
-/// Repair a supported pending move or upgrade a clean old superblock.
-/// Orphans, relocation, and simultaneous upgrade and pending state remain
-/// unsupported. On any error, remount before retrying.
+/// Repair a supported pending move or empty full-orphan, upgrading the
+/// superblock first if needed. Half-orphans, nonempty/split orphans,
+/// and relocation remain unsupported. Moves are repaired before orphans.
+/// On any error, remount before retrying; earlier steps may have committed.
 pub fn mkconsistent<D: BlockDevice>(
     device: &mut D,
     options: Options,
@@ -122,14 +123,32 @@ pub fn mkconsistent<D: BlockDevice>(
 ) -> Result<()> {
     let mounted = lifecycle::mount(device, options, read, prog)?;
     if mounted.needs_superblock_upgrade {
-        mounted.global_state.require_no_pending_state()?;
+        let global = mounted.global_state;
+        if global != GlobalState::default()
+            && !recovery::is_supported_move(global)
+            && !recovery::is_orphan_only(global)
+        {
+            return Err(Error::Unsupported);
+        }
         mounted.unmount();
-        return recovery::upgrade_superblock(device, options, read, prog);
+        recovery::upgrade_superblock(device, options, read, prog)?;
+        return mkconsistent(device, options, read, prog);
     }
     let global = mounted.global_state;
     mounted.unmount();
     if global != GlobalState::default() {
-        recovery::recover_move(device, options, read, prog)?;
+        if global.has_move() {
+            recovery::recover_move(device, options, read, prog)?;
+            let after = lifecycle::mount(device, options, read, prog)?.global_state;
+            if after.has_move() {
+                return Err(Error::Corrupt);
+            }
+            if after != GlobalState::default() {
+                recovery::recover_orphans(device, options, read, prog)?;
+            }
+        } else {
+            recovery::recover_orphans(device, options, read, prog)?;
+        }
         lifecycle::mount(device, options, read, prog)?
             .global_state
             .require_no_pending_state()?;
@@ -137,7 +156,7 @@ pub fn mkconsistent<D: BlockDevice>(
     Ok(())
 }
 
-/// Repair supported pending moves, compact eligible metadata in the same pair,
+/// Repair supported pending moves and orphans, compact eligible metadata in the same pair,
 /// and populate the lookahead window. Compaction requires supported v2.9
 /// metadata without extension tags and a consistent, non-overlapping tail list.
 /// Local MOVESTATE shares, relocation, and bad-block retries are unsupported.
@@ -240,8 +259,8 @@ pub fn grow<D: BlockDevice>(
     if block_count < superblock.block_count {
         return Err(Error::InvalidConfig);
     }
-    let device = mounted.unmount();
-    let mut io = BlockIo::new(device, options.geometry)?;
+    let mut bounded = mounted.unmount_bounded();
+    let mut io = BlockIo::new(&mut bounded, options.geometry)?;
     let mut rcache = Cache::new(read);
     count(
         &mut io,
@@ -311,6 +330,7 @@ pub fn grow<D: BlockDevice>(
     )?;
     commit.finish(&mut io, &mut pcache, &mut rcache, superblock.version)?;
     drop(io);
+    drop(bounded);
     lifecycle::mount(device, options, read, prog)?;
     Ok(())
 }

@@ -48,7 +48,8 @@ pub struct Resolved {
 
 impl Options {
     /// Validates against the C defaults and the constraints of these low-level
-    /// primitives. Unlike C mount, a resolved, nonzero block count is required.
+    /// primitives. The supplied device must report a nonzero physical capacity;
+    /// managed mount can separately autodetect the filesystem block count.
     pub fn resolve(&self, device: Config) -> Result<Resolved> {
         let g = self.geometry;
         if device.block_size < 128
@@ -130,6 +131,10 @@ impl Options {
 }
 
 impl Resolved {
+    pub(crate) fn set_block_count(&mut self, block_count: u32) {
+        self.block_count = block_count;
+    }
+
     pub(crate) fn geometry(&self) -> Geometry {
         self.geometry
     }
