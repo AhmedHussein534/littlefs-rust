@@ -137,7 +137,7 @@ re-resolves its registered identity before publishing. Other buffered handles
 are fixed up by the same registry transaction. C and Rust recovery are tested
 at each observed write/sync cut. `TrackedManaged::sync_append_file` likewise
 relocates before publishing a CTZ chain when compaction is due, using fallible
-traversal scratch and a 64-chain snapshot. Its registered identities are
+traversal scratch and streamed registry chains. Its registered identities are
 re-resolved after relocation; C and Rust recover each tested interruption.
 The registered namespace routing below does not split every full segment;
 unsupported relocation remains guarded.
@@ -145,8 +145,8 @@ unsupported relocation remains guarded.
 `TrackedManaged::open_buffered_file` and `open_append_file` now create missing
 empty entries through registered snapshot allocation and automatic splitting,
 including wear-triggered relocation before a split. The mount supplies traversal
-scratch and applies all registry identity changes; it currently bounds snapshots
-to 64 live CTZ chain records. C remounts every tested write/sync cut and Rust
+scratch and applies all registry identity changes; registry traversal streams
+all live CTZ chain records without a fixed count or allocation. C remounts every tested write/sync cut and Rust
 recovery handles combined relocation/split interruptions. This does not yet
 automatically split every metadata mutation or bypass unsupported topology.
 `TrackedManaged::remove_path` and `mutation::remove_automatically` relocate a
@@ -159,8 +159,10 @@ expansion; subsequent expanded-root relocation is also interruption-tested. `Tra
 registered identity changes before directory creation, and perform supported
 wear relocation or root expansion first. C and Rust recovery exercise head and
 tail insertions at every observed interruption. Predecessor commits and
-unsupported topologies still fail closed. Registry snapshots are limited to
-64 chains. `TrackedManaged::{set_attribute,remove_attribute}` and
+unsupported topologies still fail closed. Allocator and size traversal stream
+registry chains; reservation, bitmap and pair scratch remain caller-bounded.
+The legacy explicit `with_snapshot::<N>` API still uses a caller-selected
+stack bound. `TrackedManaged::{set_attribute,remove_attribute}` and
 `mutation::attribute_automatically` route path attributes through registered
 split, root expansion and supported relocation. C and Rust recovery exercise
 root and file attributes across split interruptions. `TrackedManaged::rename_path`
@@ -232,11 +234,14 @@ failure, sync and close on the errored handle do not publish partial data.
 A streaming write that fails before its first replacement block is completed
 can be retried on the same handle after a bounded remount verifies unchanged
 metadata; existing reservations and other open handles remain registered. A
-CTZ append, including inline-to-CTZ conversion, that completed blocks before
-the error retains those flushed blocks
+CTZ append or gap fill, including inline-to-CTZ conversion, that completed
+blocks before the error retains those flushed blocks
 and advances the cursor to their end; later writes can resume after the same
 bounded check. C and Rust match for an injected second-block erase failure;
 torn programs and a previously renamed, dirty handle are also cross-read by C.
+For tested first- and second-block gap-fill erase failures, C and Rust stop at
+the old EOF or the completed-block boundary respectively, then retry from that
+cursor and preserve a second open snapshot.
 A data-device sync error before any metadata publication can be retried by
 calling sync again, as in C. A snapshot-publication failure can also be retried
 on a subsequent write when
@@ -244,7 +249,7 @@ a bounded remount preserves global state and all registered identities still
 resolve. Reservations and other handles remain pinned; this applies only after
 any preceding relocation or expansion completed successfully. C reads the
 result after tested program, erase, torn-program and sync failures. Failures
-during overwrite, gap fill or incomplete inline-prefix conversion, or during
+during partial overwrite or incomplete inline-prefix conversion, or during
 relocation and other
 identity-changing metadata operations remain poisoned; full C-style same-handle
 retry is not supported.
@@ -264,9 +269,9 @@ The C v2.9.3 source is explicit about several distinct failure paths:
   cursor is moved to the current file size before writing
   ([`lfs_file_write_`](../tests/c_oracle/littlefs/lfs.c#L3620-L3661)).
   A subsequent successful write clears `LFS_F_ERRED`; C does **not** require
-  a remount. Rust now retries completed CTZ append blocks in the tested cases,
-  but its block-at-a-time buffering can expose a different partial cursor from
-  C's chunk and cache progress; retry after partial overwrite, gap fill or an
+  a remount. Rust now retries completed CTZ append and gap-fill blocks in the
+  tested cases, but its block-at-a-time buffering can expose a different partial
+  cursor from C's chunk and cache progress; retry after partial overwrite or an
   incomplete inline-prefix conversion is still fail-closed.
 - [`lfs_file_sync_`](../tests/c_oracle/littlefs/lfs.c#L3395-L3454) makes sync
   a successful no-op while `LFS_F_ERRED` is set. Flush and metadata-commit

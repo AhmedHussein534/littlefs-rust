@@ -166,8 +166,8 @@ pub fn size<D: BlockDevice>(
 /// Count committed blocks and the registry's dirty and writing CTZ chains.
 /// Like C, repeated references are counted repeatedly and reservations alone
 /// are not counted. The registry must describe all open files on this mount;
-/// serialize access and do not mutate the device outside it. `N` is the maximum
-/// number of tracked chains and `reserved` must hold all registry reservations.
+/// serialize access and do not mutate the device outside it. `N` is retained
+/// for API compatibility; `reserved` must hold all registry reservations.
 pub fn size_with_open_files<D: BlockDevice, const N: usize>(
     device: &mut D,
     options: Options,
@@ -184,25 +184,24 @@ pub fn size_with_open_files<D: BlockDevice, const N: usize>(
         return Err(Error::InvalidConfig);
     }
     let mut device = mounted.unmount_bounded();
-    registry.with_snapshot::<N, _>(reserved, |snapshot| {
-        let mut io = BlockIo::new(&mut device, options.geometry)?;
-        let mut cache = Cache::new(read);
-        let mut total = count(&mut io, &mut cache, version, blocks, global)?;
-        for chain in snapshot.chains {
-            ctz::traverse(
-                &mut io,
-                chain.pcache,
-                &mut cache,
-                chain.head,
-                chain.size,
-                |_| {
-                    total = total.checked_add(1).ok_or(Error::NoSpace)?;
-                    Ok(())
-                },
-            )?;
-        }
-        Ok(total)
-    })
+    registry.copy_reservations(reserved)?;
+    let mut io = BlockIo::new(&mut device, options.geometry)?;
+    let mut cache = Cache::new(read);
+    let mut total = count(&mut io, &mut cache, version, blocks, global)?;
+    for chain in registry.traversal_chains()? {
+        ctz::traverse(
+            &mut io,
+            chain.pcache,
+            &mut cache,
+            chain.head,
+            chain.size,
+            |_| {
+                total = total.checked_add(1).ok_or(Error::NoSpace)?;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(total)
 }
 
 /// Repair a supported pending move or orphan, upgrading the superblock first
