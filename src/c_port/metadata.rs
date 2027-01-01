@@ -4,12 +4,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See LICENSE-littlefs for the full license.
 
-//! Bounded metadata-pair fetch without entry matching.
+//! Bounded metadata-pair fetch and sorted directory name lookup.
 
 use super::{BlockIo, Cache};
 use crate::{
     block_device::BlockDevice,
-    format::{LFS_NULL, Tag, crc32},
+    format::{LFS_NULL, LFS_TYPE_DIR, LFS_TYPE_REG, LFS_TYPE_SUPERBLOCK, Tag, crc32},
     types::{Error, Result},
 };
 
@@ -48,6 +48,119 @@ pub struct LocatedTag {
     pub block: u32,
     pub offset: usize,
     pub size: usize,
+}
+
+/// A name match or insertion point in a particular metadata pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameLookup {
+    pub directory: Directory,
+    pub id: u16,
+    /// The entry's on-disk type, or `None` for an insertion point.
+    pub entry_type: Option<u16>,
+}
+
+/// Finds a name or its sorted insertion point in a single directory pair.
+///
+/// Entries must already be in littlefs bytewise name order.
+/// The root superblock, when present at ID zero, is reserved and never
+/// compared as a user name. Active global moves are not supported here.
+pub fn lookup_name<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    name: &[u8],
+) -> Result<NameLookup> {
+    if directory.count > 0x3ff {
+        return Err(Error::Corrupt);
+    }
+    if global.is_some_and(|state| {
+        state.tag & 0x7000_0000 != 0
+            && state
+                .pair
+                .iter()
+                .any(|block| directory.pair.contains(block))
+    }) {
+        return Err(Error::Unsupported);
+    }
+    for id in 0..directory.count {
+        let query = Query {
+            mask: (0x780 << 20) | (0x3ff << 10),
+            tag: Tag::new(0, id, 0).0,
+            offset: 0,
+        };
+        let entry = match find_tag(io, rcache, directory, global, query) {
+            Ok(entry) => entry,
+            Err(Error::NotFound) if id == 0 => {
+                let superblock = Query {
+                    mask: (0x7ff << 20) | (0x3ff << 10),
+                    tag: Tag::new(LFS_TYPE_SUPERBLOCK, id, 0).0,
+                    offset: 0,
+                };
+                match find_tag(io, rcache, directory, global, superblock) {
+                    Ok(_) => continue,
+                    Err(Error::NotFound) => return Err(Error::Corrupt),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(Error::NotFound) => return Err(Error::Corrupt),
+            Err(error) => return Err(error),
+        };
+        let entry_type = Tag(entry.tag).type3();
+        if entry_type != LFS_TYPE_REG && entry_type != LFS_TYPE_DIR {
+            return Err(Error::Corrupt);
+        }
+        let prefix = core::cmp::min(entry.size, name.len());
+        let order = io
+            .compare(
+                None,
+                rcache,
+                prefix,
+                entry.block,
+                entry.offset,
+                &name[..prefix],
+            )?
+            .then_with(|| entry.size.cmp(&name.len()));
+        if order != core::cmp::Ordering::Less {
+            return Ok(NameLookup {
+                directory: *directory,
+                id,
+                entry_type: (order == core::cmp::Ordering::Equal).then_some(entry_type),
+            });
+        }
+    }
+    Ok(NameLookup {
+        directory: *directory,
+        id: directory.count,
+        entry_type: None,
+    })
+}
+
+/// Looks up a name through hard-tail directory segments.
+///
+/// Soft tails link unrelated directories and are not followed. Traversal is
+/// bounded by the device block count, including on cyclic or corrupt chains.
+pub fn lookup_name_chain<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    name: &[u8],
+    disk_version: u32,
+    seed: &mut u32,
+) -> Result<NameLookup> {
+    let mut current = *directory;
+    for _ in 0..io.device.config().block_count {
+        let found = lookup_name(io, rcache, &current, global, name)?;
+        if found.entry_type.is_some() || found.id < current.count || !current.split {
+            return Ok(found);
+        }
+        if current.tail.contains(&LFS_NULL) || current.tail[0] == current.tail[1] {
+            return Err(Error::Corrupt);
+        }
+        current = fetch(io, rcache, current.tail, disk_version, seed)?;
+    }
+    Err(Error::Corrupt)
 }
 
 /// Finds the latest matching committed entry by scanning the pair backwards.
