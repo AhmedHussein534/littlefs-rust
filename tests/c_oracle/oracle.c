@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
             if (fwrite(encoded, 1, sizeof(encoded), stdout) != sizeof(encoded)) return 17;
         } else if (!strcmp(argv[1], "grow")) {
             if (lfs_fs_grow(&lfs, BLOCK_COUNT) < 0) return 18;
-        } else if (!strcmp(argv[1], "gc")) {
+        } else if (!strcmp(argv[1], "gc") || !strcmp(argv[1], "gc-auto")) {
             if (lfs_fs_gc(&lfs) < 0) return 20;
         } else if (!strcmp(argv[1], "mkconsistent")) {
             if (lfs_fs_mkconsistent(&lfs) < 0) return 21;
