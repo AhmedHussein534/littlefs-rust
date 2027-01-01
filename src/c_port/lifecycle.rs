@@ -994,6 +994,7 @@ pub struct BufferedManagedFile<'data, 'attrs> {
     len: usize,
     pos: u32,
     dirty: bool,
+    erred: bool,
     closed: bool,
 }
 
@@ -1354,6 +1355,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             max,
             len,
             pos: 0,
+            erred: false,
             closed: false,
         })
     }
@@ -1367,6 +1369,16 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         mut traversal: super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
         use super::{allocator::RegisteredBlockAllocator, file::File};
+        if file.closed {
+            return Err(Error::BadFile);
+        }
+        if file.erred {
+            return if self.registry.contains_file(file.id) {
+                Ok(())
+            } else {
+                Err(Error::BadFile)
+            };
+        }
         let identity = self.registry.identity(file.id)?;
         if !file.dirty {
             return Ok(());
@@ -1380,7 +1392,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let global = self.managed.mounted.global_state;
         let seed = self.managed.mounted.seed;
-        self.with_write(|io, rcache, pcache, lookahead, registry| {
+        let result = self.with_write(|io, rcache, pcache, lookahead, registry| {
             let directory =
                 metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
             let compact = super::file::rewrite_requires_compaction(
@@ -1463,8 +1475,17 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             } else {
                 finish(registry)
             }
-        })?;
-        self.registry.published(file.id)?;
+        });
+        if let Err(error) = result {
+            file.erred = true;
+            self.registry.poison();
+            return Err(error);
+        }
+        if let Err(error) = self.registry.published(file.id) {
+            file.erred = true;
+            self.registry.poison();
+            return Err(error);
+        }
         file.dirty = false;
         Ok(())
     }
@@ -1478,6 +1499,10 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         traversal: super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
         self.sync_buffered_file::<N>(file, scratch, traversal)?;
+        if file.erred {
+            file.closed = true;
+            return Ok(());
+        }
         self.registry.unregister(file.id)?;
         file.closed = true;
         Ok(())
