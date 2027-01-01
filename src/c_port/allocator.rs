@@ -695,6 +695,85 @@ fn commit_lookahead(lookahead: &mut Lookahead<'_>) {
     }
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+struct MetadataSnapshotAllocator<'a, 'window, 'slots, 'cache, 'scratch, const N: usize> {
+    lookahead: &'a mut Lookahead<'window>,
+    registry: &'a Registry<'slots, 'cache>,
+    scratch: &'a mut RegisteredTraversalScratch<'scratch>,
+    version: u32,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<D: BlockDevice, const N: usize> BlockAllocator<D>
+    for MetadataSnapshotAllocator<'_, '_, '_, '_, '_, N>
+{
+    fn allocate(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        cache: &mut Cache<'_>,
+        directory: &Directory,
+    ) -> Result<u32> {
+        allocate_from_registry_snapshot::<N, D>(
+            io,
+            cache,
+            directory,
+            self.version,
+            self.lookahead,
+            self.registry,
+            self.scratch,
+        )
+    }
+
+    fn committed(&mut self) {
+        commit_lookahead(self.lookahead);
+    }
+
+    fn failed(&mut self) {
+        self.lookahead.failed = true;
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn create_file_with_split<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    head: &Directory,
+    global: metadata::GlobalState,
+    name: &[u8],
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<TrackedMutations<(Directory, file::File)>> {
+    let result = registry.metadata_reported_transaction(|registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        file::File::create_in_chain_with_split_reported(
+            io,
+            pcache,
+            rcache,
+            head,
+            global,
+            name,
+            &[],
+            &mut [],
+            config,
+            seed,
+            allocator,
+        )
+    });
+    match result {
+        Ok((value, changes)) => Ok(TrackedMutations { value, changes }),
+        Err(error) => Err(error),
+    }
+}
+
 fn relocate_directory<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
