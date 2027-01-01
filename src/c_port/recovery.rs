@@ -248,6 +248,21 @@ fn find_orphan<D: BlockDevice>(
     Err(Error::Corrupt)
 }
 
+// Reuse recovery's exhaustive reference validation before relocating a pair.
+pub(super) fn validate_relocation_topology<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    version: u32,
+) -> Result<()> {
+    if version != 0x0002_0001 {
+        return Err(Error::Unsupported);
+    }
+    match find_orphan(io, cache, version, None)? {
+        None => Ok(()),
+        Some(_) => Err(Error::Unsupported),
+    }
+}
+
 /// Repair unambiguous half- and full-orphans using same-pair transactions.
 ///
 /// The caller must exclude all writers and handles. The complete v2.1 tail

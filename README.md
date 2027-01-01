@@ -409,6 +409,12 @@ compile time like C `LFS_READONLY`, nor prevent writes through other handles.
 Mutable borrows prevent simultaneous access to a single `BlockIo` or cache in
 safe Rust, but provide no cross-instance/device locking: callers must serialize
 shared filesystem operations and coordinate external device access.
+With `std`, `c_port::synchronized::Synchronized` serializes entire closures
+over caller-owned filesystem state. An operation error blocks access until an
+explicit successful recovery closure; a panic permanently poisons the wrapper.
+All instances, buffers and handles must use the same wrapper; it cannot protect
+external aliases or other processes, and callbacks must not re-enter it. This
+is not C's lock/unlock callback ABI.
 
 `c_port::lifecycle::{format, mount, Options, Limits}` uses caller-provided read
 and program buffers sized to `Options::geometry.cache_size`. The device's
