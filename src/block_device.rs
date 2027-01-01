@@ -1,9 +1,7 @@
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 use alloc::{boxed::Box, vec::Vec};
 
-#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-use crate::types::Error;
-use crate::types::{Config, Result};
+use crate::types::{Config, Error, Result};
 
 #[cfg(feature = "std")]
 use std::{
@@ -34,6 +32,71 @@ pub trait BlockDevice {
 }
 
 pub use crate::c_port::read_only::ReadOnly;
+
+/// NOR-flash device backed by an existing, caller-owned image.
+///
+/// Construction preserves the image, so callers may mount existing data or
+/// initialize an erased image themselves. Programming applies bitwise AND.
+pub struct SliceBlockDevice<'a> {
+    cfg: Config,
+    storage: &'a mut [u8],
+}
+
+impl<'a> SliceBlockDevice<'a> {
+    pub fn new(cfg: Config, storage: &'a mut [u8]) -> Result<Self> {
+        if image_len(cfg)? != storage.len() {
+            return Err(Error::InvalidConfig);
+        }
+        Ok(Self { cfg, storage })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.storage
+    }
+
+    fn block_range(&self, block: u32, off: usize, len: usize) -> Result<core::ops::Range<usize>> {
+        if block as usize >= self.cfg.block_count
+            || off
+                .checked_add(len)
+                .filter(|&end| end <= self.cfg.block_size)
+                .is_none()
+        {
+            return Err(Error::OutOfBounds);
+        }
+        let start = (block as usize)
+            .checked_mul(self.cfg.block_size)
+            .and_then(|base| base.checked_add(off))
+            .ok_or(Error::OutOfBounds)?;
+        let end = start.checked_add(len).ok_or(Error::OutOfBounds)?;
+        Ok(start..end)
+    }
+}
+
+impl BlockDevice for SliceBlockDevice<'_> {
+    fn config(&self) -> Config {
+        self.cfg
+    }
+
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+        let range = self.block_range(block, off, out.len())?;
+        out.copy_from_slice(&self.storage[range]);
+        Ok(())
+    }
+
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
+        let range = self.block_range(block, off, data.len())?;
+        for (dst, src) in self.storage[range].iter_mut().zip(data) {
+            *dst &= *src;
+        }
+        Ok(())
+    }
+
+    fn erase(&mut self, block: u32) -> Result<()> {
+        let range = self.block_range(block, 0, self.cfg.block_size)?;
+        self.storage[range].fill(0xff);
+        Ok(())
+    }
+}
 
 /// In-memory NOR-flash block device used by tests and early integrations.
 ///
@@ -292,7 +355,6 @@ impl BlockDevice for FileBlockDevice {
     }
 }
 
-#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 fn image_len(cfg: Config) -> Result<usize> {
     if cfg.block_size == 0 || cfg.block_count == 0 {
         return Err(Error::InvalidConfig);

@@ -2,62 +2,28 @@
 #![cfg_attr(target_os = "none", no_main)]
 
 use littlefs_rust::{
-    BlockDevice, Config, Error,
-    c_port::{BlockIo, Geometry, config::Options},
+    BlockDevice, Config, Error, SliceBlockDevice,
+    c_port::{
+        BlockIo, Geometry,
+        config::Options,
+        lifecycle::{self, Limits},
+    },
 };
-
-struct Device([u8; 128]);
-
-impl BlockDevice for Device {
-    fn config(&self) -> Config {
-        Config {
-            block_size: 128,
-            block_count: 1,
-        }
-    }
-
-    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<(), Error> {
-        if block != 0 {
-            return Err(Error::OutOfBounds);
-        }
-        let bytes = self
-            .0
-            .get(off..off.checked_add(out.len()).ok_or(Error::OutOfBounds)?)
-            .ok_or(Error::OutOfBounds)?;
-        out.copy_from_slice(bytes);
-        Ok(())
-    }
-
-    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<(), Error> {
-        if block != 0 {
-            return Err(Error::OutOfBounds);
-        }
-        let bytes = self
-            .0
-            .get_mut(off..off.checked_add(data.len()).ok_or(Error::OutOfBounds)?)
-            .ok_or(Error::OutOfBounds)?;
-        for (dst, src) in bytes.iter_mut().zip(data) {
-            *dst &= *src;
-        }
-        Ok(())
-    }
-
-    fn erase(&mut self, block: u32) -> Result<(), Error> {
-        if block != 0 {
-            return Err(Error::OutOfBounds);
-        }
-        self.0.fill(0xff);
-        Ok(())
-    }
-}
 
 fn exercise() -> Result<(), Error> {
     let geometry = Geometry {
         read_size: 16,
         prog_size: 16,
-        cache_size: 32,
+        cache_size: 64,
     };
-    let mut device = Device([0xff; 128]);
+    let mut image = [0xff; 2048];
+    let mut device = SliceBlockDevice::new(
+        Config {
+            block_size: 512,
+            block_count: 4,
+        },
+        &mut image,
+    )?;
     let options = Options {
         geometry,
         lookahead_size: 1,
@@ -71,8 +37,8 @@ fn exercise() -> Result<(), Error> {
         disk_version: 0,
     };
     let config = options.resolve(device.config())?;
-    let mut read_buffer = [0; 32];
-    let mut program_buffer = [0; 32];
+    let mut read_buffer = [0; 64];
+    let mut program_buffer = [0; 64];
     let mut bitmap_buffer = [0; 1];
     let (mut read, mut program, mut bitmap) =
         config.buffers(&mut read_buffer, &mut program_buffer, &mut bitmap_buffer, 0)?;
@@ -83,6 +49,26 @@ fn exercise() -> Result<(), Error> {
     let mut result = [0; 8];
     io.read(None, &mut read, 8, block, 0, &mut result)?;
     if result != *b"littlefs" {
+        return Err(Error::Corrupt);
+    }
+    let lifecycle_options = lifecycle::Options {
+        geometry,
+        disk_version: lifecycle::DISK_VERSION,
+        limits: Limits::default(),
+    };
+    lifecycle::format(
+        &mut device,
+        lifecycle_options,
+        &mut read_buffer,
+        &mut program_buffer,
+    )?;
+    let mounted = lifecycle::mount(
+        &mut device,
+        lifecycle_options,
+        &mut read_buffer,
+        &mut program_buffer,
+    )?;
+    if mounted.superblock.block_count != 4 {
         return Err(Error::Corrupt);
     }
     Ok(())
