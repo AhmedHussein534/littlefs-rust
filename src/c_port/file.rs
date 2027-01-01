@@ -247,7 +247,7 @@ impl File {
     }
 
     /// Writes at `offset`, preserving unaffected bytes and filling any gap
-    /// with erased-value bytes.
+    /// with zero bytes.
     pub fn write_at<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
@@ -303,7 +303,7 @@ impl File {
             config,
             seed,
             |io, rcache, source_off, out| {
-                out.fill(0xff);
+                out.fill(0);
                 let source_end = source_off.checked_add(out.len()).ok_or(Error::NoSpace)?;
                 let old_len =
                     core::cmp::min(out.len(), (self.size as usize).saturating_sub(source_off));
@@ -353,7 +353,7 @@ impl File {
         )
     }
 
-    /// Changes the file length. Extensions contain `0xff` bytes.
+    /// Changes the file length. Extensions contain zero bytes.
     pub fn truncate<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
@@ -379,7 +379,7 @@ impl File {
             config,
             seed,
             |io, rcache, source_off, out| {
-                out.fill(0xff);
+                out.fill(0);
                 let old_len =
                     core::cmp::min(out.len(), (self.size as usize).saturating_sub(source_off));
                 if old_len > 0
@@ -1104,7 +1104,7 @@ mod tests {
         let mut gap = [0; 10];
         file.read_at(&mut io, &mut rcache, &directory, 1331, &mut gap)
             .unwrap();
-        assert_eq!(&gap[..9], &[0xff; 9]);
+        assert_eq!(&gap[..9], &[0; 9]);
         assert_eq!(gap[9], extension[0]);
 
         let (updated, updated_file) = file
@@ -1155,6 +1155,214 @@ mod tests {
             File::open(&mut io, &mut rcache, &removed, None, file.id()),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn sparse_writes_and_truncate_extensions_are_zero_filled_after_reopen() {
+        for (initial_size, offset) in [(3, 20), (12, 700), (600, 1250)] {
+            let cfg = DeviceConfig {
+                block_size: 512,
+                block_count: 64,
+            };
+            let image = empty_root_image(cfg);
+            let mut device = MemoryBlockDevice::from_bytes(cfg, &image).unwrap();
+            let mut read_buffer = [0; 128];
+            let mut prog_buffer = [0; 128];
+            let mut scratch = [0; 128];
+            let mut rcache = Cache::new(&mut read_buffer);
+            let mut pcache = Cache::new(&mut prog_buffer);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let mut seed = 0;
+            let mut directory =
+                metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+            directory.erased = true;
+            let mut next_block = 2;
+            let initial = alloc::vec![0xa5; initial_size];
+            let config = file_config();
+            let (updated, file) = File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                b"file",
+                &initial,
+                &mut scratch,
+                config,
+                seed,
+                || {
+                    let block = next_block;
+                    next_block += 1;
+                    Ok(block)
+                },
+            )
+            .unwrap();
+            directory = updated;
+            let (updated, mut file) = file
+                .write_at(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    &directory,
+                    offset,
+                    &[0x19, 0x28],
+                    &mut scratch,
+                    config,
+                    seed,
+                    || {
+                        let block = next_block;
+                        next_block += 1;
+                        Ok(block)
+                    },
+                )
+                .unwrap();
+            directory = updated;
+            let mut expected = initial;
+            expected.resize(offset, 0);
+            expected.extend_from_slice(&[0x19, 0x28]);
+
+            // Re-fetch and reopen after each mutation, without relying on cached reads.
+            for new_size in [None, Some(1800), Some(2), Some(45), Some(0), Some(1100)] {
+                if let Some(new_size) = new_size {
+                    let (updated, updated_file) = file
+                        .truncate(
+                            &mut io,
+                            &mut pcache,
+                            &mut rcache,
+                            &directory,
+                            new_size,
+                            &mut scratch,
+                            config,
+                            seed,
+                            || {
+                                let block = next_block;
+                                next_block += 1;
+                                Ok(block)
+                            },
+                        )
+                        .unwrap();
+                    directory = updated;
+                    file = updated_file;
+                    expected.resize(new_size, 0);
+                }
+                rcache.drop_contents();
+                directory = metadata::fetch(
+                    &mut io,
+                    &mut rcache,
+                    directory.pair,
+                    config.disk_version,
+                    &mut seed,
+                )
+                .unwrap();
+                file = File::open(&mut io, &mut rcache, &directory, None, file.id()).unwrap();
+                assert_eq!(file.size() as usize, expected.len());
+                let mut actual = alloc::vec![0xff; expected.len()];
+                assert_eq!(
+                    file.read_at(&mut io, &mut rcache, &directory, 0, &mut actual)
+                        .unwrap(),
+                    expected.len()
+                );
+                assert_eq!(actual, expected);
+            }
+            let limited = FileConfig {
+                file_max: 1100,
+                ..config
+            };
+            assert_eq!(
+                file.write_at(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    &directory,
+                    usize::MAX,
+                    &[],
+                    &mut scratch,
+                    limited,
+                    seed,
+                    || panic!("empty writes must not allocate"),
+                ),
+                Ok((directory, file))
+            );
+            assert_eq!(
+                file.write_at(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    &directory,
+                    1100,
+                    &[1],
+                    &mut scratch,
+                    limited,
+                    seed,
+                    || panic!("oversized writes must not allocate"),
+                ),
+                Err(Error::FileTooLarge)
+            );
+            assert_eq!(
+                file.truncate(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    &directory,
+                    1101,
+                    &mut scratch,
+                    limited,
+                    seed,
+                    || panic!("oversized truncates must not allocate"),
+                ),
+                Err(Error::FileTooLarge)
+            );
+            rcache.drop_contents();
+            let reopened_directory = metadata::fetch(
+                &mut io,
+                &mut rcache,
+                directory.pair,
+                config.disk_version,
+                &mut seed,
+            )
+            .unwrap();
+            let reopened =
+                File::open(&mut io, &mut rcache, &reopened_directory, None, file.id()).unwrap();
+            let mut actual = alloc::vec![0xff; expected.len()];
+            assert_eq!(
+                reopened
+                    .read_at(&mut io, &mut rcache, &reopened_directory, 0, &mut actual)
+                    .unwrap(),
+                expected.len()
+            );
+            assert_eq!(actual, expected);
+            let pair = reopened_directory.pair;
+            let id = reopened.id();
+            drop(io);
+            let image = device.as_bytes().to_vec();
+            let mut reopened_device = MemoryBlockDevice::from_bytes(cfg, &image).unwrap();
+            let mut fresh_read_buffer = [0; 128];
+            let mut fresh_rcache = Cache::new(&mut fresh_read_buffer);
+            let mut fresh_io = BlockIo::new(&mut reopened_device, geometry()).unwrap();
+            let fresh_directory = metadata::fetch(
+                &mut fresh_io,
+                &mut fresh_rcache,
+                pair,
+                config.disk_version,
+                &mut seed,
+            )
+            .unwrap();
+            let fresh_file =
+                File::open(&mut fresh_io, &mut fresh_rcache, &fresh_directory, None, id).unwrap();
+            let mut actual = alloc::vec![0xff; expected.len()];
+            assert_eq!(
+                fresh_file
+                    .read_at(
+                        &mut fresh_io,
+                        &mut fresh_rcache,
+                        &fresh_directory,
+                        0,
+                        &mut actual
+                    )
+                    .unwrap(),
+                expected.len()
+            );
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

@@ -16,6 +16,12 @@ default `std` feature also provides a file-backed block device.
 - File open, read, create, replace, append, write-at, truncate, and remove.
 - Same-pair metadata compaction for supported file mutations.
 
+Sparse writes and truncate extensions fill new bytes with zero, as in littlefs
+C. Mutations publish and sync individually; callers must retain the returned
+file descriptor and directory for subsequent operations. The descriptor is not
+a stateful C file handle: open modes, file position/seek, buffered writes,
+per-handle sync/close, and coordination of concurrent handles are not provided.
+
 Directory splitting, relocation/bad-block recovery, filesystem-wide live-block
 traversal, path namespace support, and firmware integration are not yet part of
 this crate.
@@ -43,9 +49,8 @@ cargo check --no-default-features
 cargo test
 ```
 
-The Muezzin prototype retains a compatibility module that uses this crate's
-source, allowing its existing C-oracle tests to continue exercising the same
-implementation.
+This crate does not include a littlefs C oracle or C interoperability tests.
+The regression tests reopen Rust-written metadata and check the resulting data.
 
 ## License
 
