@@ -215,7 +215,7 @@ fn mkdir_does_not_retry_an_allocator_without_a_reservation_guarantee() {
 }
 
 #[test]
-fn mkdir_child_commit_failure_does_not_publish_or_reuse_transaction() {
+fn mkdir_retries_corrupt_child_commit_with_reserved_allocator() {
     let (inner, ns) = setup();
     let mut device = BadProgram { inner, attempts: 0 };
     let mut r = [0; 128];
@@ -228,12 +228,107 @@ fn mkdir_child_commit_failure_does_not_publish_or_reuse_transaction() {
     let allocator =
         LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(FC.disk_version));
     let mut seed = 0;
+    mutation::mkdir(
+        &ns, &mut io, &mut pc, &mut rc, b"/child", FC, &mut seed, allocator,
+    )
+    .unwrap();
+    ns.resolve(&mut io, &mut rc, b"/child", &mut seed).unwrap();
+    let root = metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+    let mut blocks = Vec::new();
+    FilesystemTraversal::new(FC.disk_version)
+        .traverse(&mut io, &mut rc, &root, &mut |block| {
+            blocks.push(block);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!blocks.contains(&2));
+    assert!(blocks.contains(&4));
+    drop(io);
+    assert_eq!(device.attempts, 1);
+}
+
+#[test]
+fn mkdir_child_commit_corruption_requires_allocator_reservations() {
+    let (inner, ns) = setup();
+    let mut device = BadProgram { inner, attempts: 0 };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    let mut next = 2;
+    let result = mutation::mkdir(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"/child",
+        FC,
+        &mut seed,
+        || {
+            let block = next;
+            next += 1;
+            Ok(block)
+        },
+    );
+    assert_eq!(result, Err(Error::Corrupt));
+    assert_eq!(next, 4);
+    rc.drop_contents();
     assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"/child", &mut seed),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
+fn mkdir_child_sync_corruption_does_not_retry() {
+    struct BadSync {
+        inner: MemoryBlockDevice,
+        syncs: usize,
+        erases: Vec<u32>,
+    }
+    impl BlockDevice for BadSync {
+        fn config(&self) -> Config {
+            self.inner.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+            self.inner.read(block, off, out)
+        }
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+            self.inner.prog(block, off, data)
+        }
+        fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+            self.erases.push(block);
+            self.inner.erase(block)
+        }
+        fn sync(&mut self) -> littlefs_rust::Result<()> {
+            self.syncs += 1;
+            Err(Error::Corrupt)
+        }
+    }
+    let (inner, ns) = setup();
+    let mut device = BadSync {
+        inner,
+        syncs: 0,
+        erases: Vec::new(),
+    };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut bitmap = [0; 1];
+    let mut lookahead = Lookahead::new(64, 0, &mut bitmap).unwrap();
+    let allocator =
+        LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(FC.disk_version));
+    let mut seed = 0;
+    assert_eq!(
         mutation::mkdir(
             &ns, &mut io, &mut pc, &mut rc, b"/child", FC, &mut seed, allocator
         ),
         Err(Error::Corrupt)
-    ));
+    );
     assert_eq!(lookahead.allocate(|_| Ok(())), Err(Error::Corrupt));
     rc.drop_contents();
     assert!(matches!(
@@ -241,7 +336,8 @@ fn mkdir_child_commit_failure_does_not_publish_or_reuse_transaction() {
         Err(Error::NotFound)
     ));
     drop(io);
-    assert_eq!(device.attempts, 1);
+    assert_eq!(device.syncs, 1);
+    assert_eq!(device.erases.len(), 2);
 }
 
 #[test]
