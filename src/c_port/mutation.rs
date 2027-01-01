@@ -203,6 +203,109 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
     }
 }
 
+/// Create a directory with registered split and wear-relocation fixups.
+/// Unsupported predecessor commits fail closed and require recovery after an
+/// uncertain metadata transaction.
+pub fn mkdir_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    let (head, name) = parent(ns, io, rcache, path, seed)?;
+    validate_name(name, config)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        &head,
+        ns.global,
+        name,
+        config.disk_version,
+        seed,
+    )?;
+    if found.entry_type.is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    let directory = found.directory;
+    let required = 36usize.checked_add(name.len()).ok_or(Error::NoSpace)?;
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    let needs_compaction = !directory.erased
+        || directory.count >= 0x3ff
+        || file::metadata_capacity(limit, directory.offset, config.disk_version) < required;
+    let expand = needs_compaction
+        && same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, rcache, &directory, config, registry, scratch,
+        )?;
+    let relocate = needs_compaction && config.metadata_relocation_due(&directory)?;
+    let mut active_ns = *ns;
+    let global = ns.global.unwrap();
+    if expand {
+        let expanded = super::allocator::expand_root_registered::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        active_ns.root = expanded.value.1.pair;
+    } else if relocate {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            active_ns.root = relocated.pair;
+        }
+    }
+    let mut finish = |registry: &mut Registry<'_, '_>| {
+        let current = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+        if current.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let dir = current.directory;
+        let split = if dir.erased
+            && dir.count < 0x3ff
+            && file::metadata_capacity(limit, dir.offset, config.disk_version) >= required
+        {
+            None
+        } else {
+            file::split_point_for_insert(io, pcache, rcache, &dir, current.id, required, config)?
+        };
+        if let Some(at) = split {
+            super::allocator::split_segment_registered::<N, D>(
+                io, pcache, rcache, &dir, global, at, config, *seed, lookahead, registry, scratch,
+            )?;
+        }
+        let mut create = |registry: &mut Registry<'_, '_>| {
+            let current = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+            if current.entry_type.is_some() {
+                return Err(Error::AlreadyExists);
+            }
+            let change = MetadataChange::Insert {
+                pair: current.directory.pair,
+                id: current.id,
+            };
+            super::allocator::mkdir_path_registered::<N, D>(
+                &active_ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch,
+                change,
+            )
+        };
+        if split.is_some() {
+            registry.after_metadata_commit(create)
+        } else {
+            create(registry)
+        }
+    };
+    if expand || relocate {
+        registry.after_metadata_commit(finish)
+    } else {
+        finish(registry)
+    }
+}
+
 /// Remove a path with registered identity fixups and discovered wear relocation.
 /// Unsupported predecessor commits remain fail-closed. All writers and open
 /// files must be represented by the supplied registry and lookahead snapshot.
