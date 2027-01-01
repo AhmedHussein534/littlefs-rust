@@ -44,8 +44,8 @@ matching operation errors.
   and lookahead storage, with C-style configuration and disk limit resolution.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
-- Restricted path-based file creation/removal, directory creation, and
-  same-pair rename to an absent name in unsplit parents.
+- Restricted path-based mutations, including file creation and removal in
+  existing split chains, regular-file replacement and cross-pair moves.
 - User-attribute get, set, remove, and limited writable file-open transactions
   by metadata entry ID.
 
@@ -67,9 +67,21 @@ before the head; after any error, discard caches and remount/rebuild allocation
 state before reusing reserved blocks. The split rejects local MOVESTATE shares,
 including zero shares, and does not process global-state deltas.
 
+Path mutations require a complete normalized zero global state, serialized
+access and discarded handles after mutation. File creation and rename select
+existing sorted segments but never automatically split; removal and cross-pair
+moves reject operations that would empty a split segment. Directory creation
+requires an unsplit parent. Empty directory removal is supported only when its
+parent directly precedes it in the metadata tail and the child has no global
+state share, so unlink and tail update fit in one atomic commit. Directory
+replacement and cross-pair directory moves remain guarded. Cross-pair file
+rename returns the modified destination segment and uses littlefs move state;
+after any error discard caches, remount and rebuild allocation state. A pending
+move may need C recovery if Rust's append-only recovery cannot complete it.
+
 Automatic splitting during a mutation, C's split-size policy, dropping empty
-segments, directory removal, replacement or cross-pair rename, metadata
-relocation, and production firmware integration are not yet part of this crate. Mount does not perform
+segments, general orphan recovery, metadata relocation, and production firmware
+integration are not yet part of this crate. Mount does not perform
 orphan or move recovery or upgrade older superblocks. A separate bounded
 move-recovery primitive is described below. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for

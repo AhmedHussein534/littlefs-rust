@@ -10,14 +10,14 @@ use super::{
     allocator::BlockAllocator,
     commit::{Commit, Source},
     file::{self, File, FileConfig},
-    metadata::{self, Directory, LocatedTag, Query},
+    metadata::{self, Directory, GlobalState, LocatedTag, Query},
     namespace::Namespace,
 };
 use crate::{
     BlockDevice,
     format::{
-        LFS_TYPE_CREATE, LFS_TYPE_DELETE, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT, LFS_TYPE_SOFTTAIL,
-        LFS_TYPE_USERATTR, Tag,
+        LFS_TYPE_CREATE, LFS_TYPE_DELETE, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT, LFS_TYPE_MOVESTATE,
+        LFS_TYPE_REG, LFS_TYPE_SOFTTAIL, LFS_TYPE_USERATTR, Tag,
     },
     types::{Error, Result},
 };
@@ -50,12 +50,11 @@ fn parent<'a, D: BlockDevice>(
     let entry = ns.resolve(io, cache, &path[..start], seed)?;
     let pair = ns.entry_pair(io, cache, &entry)?;
     let dir = ns.fetch(io, cache, pair, seed)?;
-    // Fetching the head, rather than a resolved entry's segment, also rejects
-    // the otherwise indistinguishable final segment of a split directory.
-    if dir.split {
-        return Err(Error::Unsupported);
-    }
     Ok((dir, name))
+}
+
+fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
+    a == b || a == [b[1], b[0]]
 }
 
 fn validate_name(name: &[u8], config: FileConfig) -> Result<()> {
@@ -85,12 +84,22 @@ pub fn create<D: BlockDevice>(
 ) -> Result<(Directory, File)> {
     check(ns, config)?;
     let (dir, name) = parent(ns, io, rcache, path, seed)?;
-    File::create(
-        io, pcache, rcache, &dir, name, data, scratch, config, *seed, allocator,
+    File::create_in_chain(
+        io,
+        pcache,
+        rcache,
+        &dir,
+        ns.global.unwrap(),
+        name,
+        data,
+        scratch,
+        config,
+        *seed,
+        allocator,
     )
 }
 
-/// Remove a regular file. Directory removal needs orphan recovery and is rejected.
+/// Remove a file, or an empty directory when its unlink can be atomic.
 pub fn remove<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -99,16 +108,90 @@ pub fn remove<D: BlockDevice>(
     path: &[u8],
     config: FileConfig,
     seed: &mut u32,
-    allocator: impl BlockAllocator<D>,
+    mut allocator: impl BlockAllocator<D>,
 ) -> Result<Directory> {
     check(ns, config)?;
-    let (dir, name) = parent(ns, io, rcache, path, seed)?;
-    let found = metadata::lookup_name(io, rcache, &dir, ns.global, name)?;
+    let (head, name) = parent(ns, io, rcache, path, seed)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        &head,
+        ns.global,
+        name,
+        config.disk_version,
+        seed,
+    )?;
+    let mut dir = found.directory;
     match found.entry_type {
         None => Err(Error::NotFound),
-        Some(LFS_TYPE_DIR) => Err(Error::Unsupported),
-        Some(_) => File::open(io, rcache, &dir, ns.global, found.id)?
-            .remove(io, pcache, rcache, &dir, config, *seed, allocator),
+        Some(LFS_TYPE_DIR) => {
+            let entry = ns.resolve(io, rcache, path, seed)?;
+            let pair = ns.entry_pair(io, rcache, &entry)?;
+            let child = ns.fetch(io, rcache, pair, seed)?;
+            if child.count != 0 || child.split {
+                return Err(Error::NotEmpty);
+            }
+            let mut share = GlobalState::default();
+            metadata::xor_global_state(io, rcache, &child, &mut share)?;
+            if head.split
+                || !same_pair(head.pair, dir.pair)
+                || !same_pair(dir.tail, child.pair)
+                || share != GlobalState::default()
+                || same_pair(child.tail, child.pair)
+                || same_pair(child.tail, dir.pair)
+            {
+                return Err(Error::Unsupported);
+            }
+            allocator.begin()?;
+            let result = (|| {
+                let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+                if !dir.erased
+                    || file::metadata_capacity(limit, dir.offset, config.disk_version) < 16
+                {
+                    dir = file::compact_directory(
+                        io, pcache, rcache, &dir, ns.global, config, *seed,
+                    )?;
+                }
+                if file::metadata_capacity(limit, dir.offset, config.disk_version) < 16 {
+                    return Err(Error::NoSpace);
+                }
+                let mut tail = [0; 8];
+                tail[..4].copy_from_slice(&child.tail[0].to_le_bytes());
+                tail[4..].copy_from_slice(&child.tail[1].to_le_bytes());
+                let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
+                commit.attr(
+                    io,
+                    pcache,
+                    rcache,
+                    Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
+                    Source::Memory(&[]),
+                )?;
+                commit.attr(
+                    io,
+                    pcache,
+                    rcache,
+                    Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+                    Source::Memory(&tail),
+                )?;
+                commit.finish(io, pcache, rcache, config.disk_version)?;
+                let updated =
+                    file::refresh_directory(io, rcache, &dir, config.disk_version, *seed)?;
+                allocator.committed();
+                Ok(updated)
+            })();
+            if result.is_err() {
+                allocator.failed();
+            }
+            result
+        }
+        Some(LFS_TYPE_REG) => {
+            if (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
+                return Err(Error::Unsupported);
+            }
+            File::open(io, rcache, &dir, ns.global, found.id)?
+                .remove(io, pcache, rcache, &dir, config, *seed, allocator)
+        }
+        Some(_) => Err(Error::Corrupt),
     }
 }
 
@@ -126,6 +209,9 @@ pub fn mkdir<D: BlockDevice>(
 ) -> Result<Directory> {
     check(ns, config)?;
     let (mut dir, name) = parent(ns, io, rcache, path, seed)?;
+    if dir.split {
+        return Err(Error::Unsupported);
+    }
     validate_name(name, config)?;
     let found = metadata::lookup_name(io, rcache, &dir, ns.global, name)?;
     if found.entry_type.is_some() {
@@ -233,8 +319,8 @@ fn attributes<D: BlockDevice>(
     Ok(result)
 }
 
-/// Rename within one unsplit pair to a previously absent name.
-/// Cross-pair moves and replacement need move/orphan recovery and are rejected.
+/// Rename entries, using the littlefs move state for cross-pair regular files.
+/// Directory replacement and cross-pair directory moves remain unsupported.
 pub fn rename<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -247,16 +333,28 @@ pub fn rename<D: BlockDevice>(
     mut allocator: impl BlockAllocator<D>,
 ) -> Result<Directory> {
     check(ns, config)?;
-    let (mut dir, name) = parent(ns, io, cache, old, seed)?;
-    let found = metadata::lookup_name(io, cache, &dir, ns.global, name)?;
+    let (head, name) = parent(ns, io, cache, old, seed)?;
+    let found =
+        metadata::lookup_name_chain(io, cache, &head, ns.global, name, config.disk_version, seed)?;
+    let mut dir = found.directory;
     let kind = found.entry_type.ok_or(Error::NotFound)?;
-    let (target, new_name) = parent(ns, io, cache, new, seed)?;
-    let destination = metadata::lookup_name(io, cache, &target, ns.global, new_name)?;
-    if dir.pair != target.pair && dir.pair != [target.pair[1], target.pair[0]] {
+    let (target_head, new_name) = parent(ns, io, cache, new, seed)?;
+    let destination = metadata::lookup_name_chain(
+        io,
+        cache,
+        &target_head,
+        ns.global,
+        new_name,
+        config.disk_version,
+        seed,
+    )?;
+    let mut target = destination.directory;
+    let same = same_pair(dir.pair, target.pair);
+    if !same && dir.pair.iter().any(|b| target.pair.contains(b)) {
         return Err(Error::Unsupported);
     }
     if let Some(dest_kind) = destination.entry_type {
-        if destination.id == found.id {
+        if same && destination.id == found.id {
             return Ok(dir);
         }
         if dest_kind != kind {
@@ -266,26 +364,81 @@ pub fn rename<D: BlockDevice>(
                 Error::NotDir
             });
         }
+        if dest_kind == LFS_TYPE_DIR {
+            let entry = ns.resolve(io, cache, new, seed)?;
+            let pair = ns.entry_pair(io, cache, &entry)?;
+            let child = ns.fetch(io, cache, pair, seed)?;
+            if child.count != 0 || child.split {
+                return Err(Error::NotEmpty);
+            }
+            return Err(Error::Unsupported);
+        }
+    }
+    if !same && kind != LFS_TYPE_REG {
+        return Err(Error::Unsupported);
+    }
+    if !same && (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
         return Err(Error::Unsupported);
     }
     validate_name(new_name, config)?;
-    if dir.count >= 0x3ff {
+    if destination.entry_type.is_none() && target.count >= 0x3ff {
         return Err(Error::NoSpace);
     }
     allocator.begin()?;
     let result = (|| {
         let mut attrs = attributes(io, cache, &dir, found.id)?;
-        let required = 12 + new_name.len() + attrs.iter().map(|a| 4 + a.size).sum::<usize>();
+        let required = 8
+            + new_name.len()
+            + attrs.iter().map(|a| 4 + a.size).sum::<usize>()
+            + if destination.entry_type.is_some() {
+                4
+            } else {
+                0
+            }
+            + if same { 4 } else { 16 };
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-        if !dir.erased || file::metadata_capacity(limit, dir.offset, config.disk_version) < required
+        let source_required = if same { required } else { 20 };
+        if !dir.erased
+            || file::metadata_capacity(limit, dir.offset, config.disk_version) < source_required
         {
             dir = file::compact_directory(io, pcache, cache, &dir, ns.global, config, *seed)?;
             attrs = attributes(io, cache, &dir, found.id)?;
         }
-        if file::metadata_capacity(limit, dir.offset, config.disk_version) < required {
+        if file::metadata_capacity(limit, dir.offset, config.disk_version) < source_required {
             return Err(Error::NoSpace);
         }
-        let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
+        if same {
+            target = dir;
+        } else if !target.erased
+            || file::metadata_capacity(limit, target.offset, config.disk_version) < required
+        {
+            target = file::compact_directory(io, pcache, cache, &target, ns.global, config, *seed)?;
+        }
+        if file::metadata_capacity(limit, target.offset, config.disk_version) < required {
+            return Err(Error::NoSpace);
+        }
+        let move_state = GlobalState {
+            tag: Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
+            pair: dir.pair,
+        };
+        let mut dest_share = GlobalState::default();
+        let mut source_share = GlobalState::default();
+        if !same {
+            metadata::xor_global_state(io, cache, &target, &mut dest_share)?;
+            metadata::xor_global_state(io, cache, &dir, &mut source_share)?;
+            dest_share.xor(move_state);
+            source_share.xor(move_state);
+        }
+        let mut commit = Commit::append(io, pcache, &target, config.metadata_max)?;
+        if destination.entry_type.is_some() {
+            commit.attr(
+                io,
+                pcache,
+                cache,
+                Tag::new(LFS_TYPE_DELETE, destination.id, 0).0,
+                Source::Memory(&[]),
+            )?;
+        }
         commit.attr(
             io,
             pcache,
@@ -312,16 +465,45 @@ pub fn rename<D: BlockDevice>(
                 },
             )?;
         }
-        let old_id = found.id + u16::from(destination.id <= found.id);
-        commit.attr(
-            io,
-            pcache,
-            cache,
-            Tag::new(LFS_TYPE_DELETE, old_id, 0x3ff).0,
-            Source::Memory(&[]),
-        )?;
+        if same {
+            let old_id = found.id
+                + u16::from(destination.entry_type.is_none() && destination.id <= found.id);
+            commit.attr(
+                io,
+                pcache,
+                cache,
+                Tag::new(LFS_TYPE_DELETE, old_id, 0).0,
+                Source::Memory(&[]),
+            )?;
+        } else {
+            commit.attr(
+                io,
+                pcache,
+                cache,
+                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                Source::Memory(&dest_share.to_le_bytes()),
+            )?;
+        }
         commit.finish(io, pcache, cache, config.disk_version)?;
-        let updated = file::refresh_directory(io, cache, &dir, config.disk_version, *seed)?;
+        let updated = file::refresh_directory(io, cache, &target, config.disk_version, *seed)?;
+        if !same {
+            let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
+            commit.attr(
+                io,
+                pcache,
+                cache,
+                Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
+                Source::Memory(&[]),
+            )?;
+            commit.attr(
+                io,
+                pcache,
+                cache,
+                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                Source::Memory(&source_share.to_le_bytes()),
+            )?;
+            commit.finish(io, pcache, cache, config.disk_version)?;
+        }
         allocator.committed();
         Ok(updated)
     })();
