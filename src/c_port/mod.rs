@@ -25,6 +25,7 @@ pub mod config;
 pub mod ctz;
 pub mod file;
 pub mod file_handle;
+pub mod legacy;
 pub mod lifecycle;
 pub mod metadata;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
