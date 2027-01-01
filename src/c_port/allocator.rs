@@ -18,7 +18,10 @@ use super::{
         AutomaticChanges, FileId, MetadataChange, Registry, TrackedMutation, TrackedMutations,
     },
 };
-use crate::format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag};
+use crate::format::{
+    LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, LFS_TYPE_SUPERBLOCK,
+    Tag,
+};
 use crate::{
     block_device::BlockDevice,
     types::{Error, Result},
@@ -1284,10 +1287,10 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// A failed discovery performs no writes; a failed commit poisons the registry
 /// and lookahead and requires remount/recovery. A corrupt inactive compaction
 /// target may be replaced after topology discovery. Full referring parents and
-/// predecessors are prepared first, including relocation when their own parent
-/// is known. Preparation is depth-bounded; hard-tail-only referring pairs, splits
-/// and ambiguous source or sync errors fail closed. Fixed-root replacement remains
-/// unsupported.
+/// predecessors are prepared first, including non-root hard-tail-only pairs.
+/// Preparation is depth-bounded; mounted-root relocation during preparation,
+/// splits and ambiguous source or sync errors fail closed. Fixed-root replacement
+/// remains unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1362,7 +1365,21 @@ fn compact_directory_discovering_inner<const N: usize, D: BlockDevice>(
                     reference_topology,
                     DiscoveredRelocationTopology::HardTail { .. }
                 ) {
-                    return Err(Error::Unsupported);
+                    match metadata::find_tag(
+                        io,
+                        rcache,
+                        &reference,
+                        None,
+                        Query {
+                            mask: (0x7ff << 20) | (0x3ff << 10),
+                            tag: Tag::new(LFS_TYPE_SUPERBLOCK, 0, 0).0,
+                            offset: 0,
+                        },
+                    ) {
+                        Ok(_) => return Err(Error::Unsupported),
+                        Err(Error::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 compact_directory_discovering_inner::<N, D>(
                     io,
