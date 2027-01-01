@@ -1251,6 +1251,116 @@ fn c_read(image: &[u8]) -> Vec<u8> {
     oracle("read", Some("record"), image, &[])
 }
 
+fn truncate_transaction(
+    device: &mut RecoveryCut,
+    old: &[u8],
+    target: usize,
+    open_trunc: bool,
+) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 48];
+    let mut mounted = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        181,
+    )?;
+    let mut cache = [0; 128];
+    let mut old_cache = [0; 128];
+    let mut reader = mounted.open_append_file(b"/record", OpenFlags::RDONLY, &mut old_cache)?;
+    let flags = if open_trunc {
+        OpenFlags::RDWR | OpenFlags::TRUNC
+    } else {
+        OpenFlags::RDWR
+    };
+    let mut file = mounted.open_append_file(b"/record", flags, &mut cache)?;
+    let mut reserved = [0; 48];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    file.seek(17, SeekFrom::Start)?;
+    mounted.truncate_append_file::<4>(&mut file, target as u32, &mut scratch)?;
+    assert_eq!(file.tell(), 17);
+    assert_eq!(file.size(), target as u32);
+    assert_eq!(mounted.stat(b"/record")?.size, old.len() as u32);
+    let mut old_read = vec![0; old.len()];
+    assert_eq!(
+        mounted.read_append_file(&mut reader, &mut old_read)?,
+        old.len()
+    );
+    assert_eq!(old_read, old);
+    mounted.close_append_file(&mut file)?;
+    mounted.close_append_file(&mut reader)?;
+    mounted.try_unmount().ok().expect("handles closed");
+    Ok(())
+}
+
+#[test]
+fn mounted_truncate_survives_interruptions() {
+    for (length, target, open_trunc) in [
+        (30, 8, false),
+        (1400, 0, false),
+        (1400, 600, false),
+        (30, 800, false),
+        (1400, 0, true),
+    ] {
+        let old: Vec<u8> = (0..length).map(|i| (i * 19 + 5) as u8).collect();
+        let image = c_write(&c_format(), &old);
+        let mut expected = if open_trunc { Vec::new() } else { old.clone() };
+        expected.resize(target, 0);
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        truncate_transaction(&mut complete, &old, target, open_trunc).unwrap();
+        assert_eq!(c_read(complete.device.as_bytes()), expected);
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(
+                    truncate_transaction(&mut failed, &old, target, open_trunc).is_err(),
+                    "cut {cut}"
+                );
+                let recovered = c_read(failed.device.as_bytes());
+                assert!(
+                    recovered == old || recovered == expected,
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
+}
+
 fn overwrite_transaction(
     device: &mut RecoveryCut,
     old: &[u8],

@@ -981,50 +981,69 @@ impl File {
         Ok(TrackedMutation { value, change })
     }
 
-    /// Publish an already flushed and reserved CTZ chain. The caller must
-    /// protect every source and destination block until publication is verified
-    /// and poison its transaction on any failure.
+    /// Publish an independently buffered inline value or a flushed, reserved
+    /// CTZ chain. The caller must poison the transaction on any failure.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-    pub(super) fn publish_ctz<D: BlockDevice>(
+    pub(super) fn publish_snapshot<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
         pcache: &mut Cache<'_>,
         rcache: &mut Cache<'_>,
         directory: &Directory,
-        chain: super::open_files::Chain,
+        chain: Option<super::open_files::Chain>,
+        inline: &[u8],
         config: FileConfig,
         seed: u32,
     ) -> Result<()> {
-        if chain.size == 0
-            || chain.size > config.file_max
-            || chain.head as usize >= io.device.config().block_count
-        {
+        if let Some(chain) = chain {
+            if !inline.is_empty()
+                || chain.size == 0
+                || chain.size > config.file_max
+                || chain.head as usize >= io.device.config().block_count
+            {
+                return Err(Error::Invalid);
+            }
+        } else if inline.len() > MAX_TAG_PAYLOAD || inline.len() > config.file_max as usize {
             return Err(Error::Invalid);
         }
         Self::open(io, rcache, directory, self.global, self.id)?;
         io.sync(pcache, rcache, true)?;
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+        let needed = if chain.is_some() {
+            12
+        } else {
+            4 + inline.len()
+        };
         let mut current = *directory;
-        if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+        if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < needed
+        {
             current = compact_directory(io, pcache, rcache, &current, self.global, config, seed)?;
         }
-        if metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+        if metadata_capacity(limit, current.offset, config.disk_version) < needed {
             return Err(Error::NoSpace);
         }
         let mut payload = [0; 8];
-        payload[..4].copy_from_slice(&chain.head.to_le_bytes());
-        payload[4..].copy_from_slice(&chain.size.to_le_bytes());
+        let (tag, data) = if let Some(chain) = chain {
+            payload[..4].copy_from_slice(&chain.head.to_le_bytes());
+            payload[4..].copy_from_slice(&chain.size.to_le_bytes());
+            (
+                Tag::new(LFS_TYPE_CTZSTRUCT, self.id, 8).0,
+                payload.as_slice(),
+            )
+        } else {
+            (
+                Tag::new(LFS_TYPE_INLINESTRUCT, self.id, inline.len() as u16).0,
+                inline,
+            )
+        };
         let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_CTZSTRUCT, self.id, 8).0,
-            Source::Memory(&payload),
-        )?;
+        commit.attr(io, pcache, rcache, tag, Source::Memory(data))?;
         commit.finish(io, pcache, rcache, config.disk_version)?;
         let updated = refresh_directory(io, rcache, &current, config.disk_version, seed)?;
-        if Self::open(io, rcache, &updated, self.global, self.id)?.ctz_chain() != Some(chain) {
+        let reopened = Self::open(io, rcache, &updated, self.global, self.id)?;
+        if reopened.ctz_chain() != chain
+            || (chain.is_none() && reopened.size() as usize != inline.len())
+        {
             return Err(Error::Corrupt);
         }
         Ok(())
