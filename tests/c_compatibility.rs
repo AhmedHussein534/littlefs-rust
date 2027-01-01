@@ -42,6 +42,7 @@ const FILE_CONFIG: FileConfig = FileConfig {
     name_max: 255,
     inline_max: 64,
     metadata_max: None,
+    block_cycles: -1,
 };
 
 fn oracle(command: &str, name: Option<&str>, image: &[u8], data: &[u8]) -> Vec<u8> {
