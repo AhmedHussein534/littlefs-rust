@@ -862,6 +862,10 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         &mut self.managed._lookahead
     }
 
+    /// Run a caller-coordinated mutation on the mounted filesystem.
+    /// All mutations while buffered handles are open must use tracked metadata
+    /// operations. Do not retain directory cursors or unregistered handles,
+    /// use external writers, or mutate registered file caches and chains.
     pub fn with_write<R>(
         &mut self,
         operation: impl FnOnce(
@@ -961,8 +965,12 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 /// Independently owned, caller-buffered mounted file handle.
 ///
 /// Multiple handles may coexist. Data is buffered until sync; the buffer must
-/// hold the entire file. Drop does not sync or unregister: a dropped handle
-/// keeps the mount from unmounting, so close every handle explicitly.
+/// hold the entire file. Reads use that independent snapshot, and sync fetches
+/// the current directory using its registry identity. When metadata changes,
+/// every open handle must use this buffering model and every change must use
+/// the tracked transaction; unregistered files and directory cursors are not
+/// supported. Drop does not sync or unregister: a dropped handle keeps the
+/// mount from unmounting, so close every handle explicitly.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
 pub struct BufferedManagedFile<'data, 'attrs> {

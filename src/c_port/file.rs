@@ -1279,8 +1279,9 @@ pub fn commit_tail_and_state<D: BlockDevice>(
 /// The caller must establish that `successor` is referenced only by
 /// `predecessor`'s hard tail (in particular, it is not a directory head), the
 /// complete normalized global state is clean, all metadata is supported, and
-/// there are no active handles or concurrent writers. `replacement` must be
-/// unreachable and reserved throughout the operation and any remount. This
+/// there are no active handles or concurrent writers, except for fully buffered
+/// registered files operated through the tracked wrapper. `replacement` must
+/// be unreachable and reserved throughout the operation and any remount. This
 /// function does not discover references, fix handles, retry bad blocks, or
 /// relocate a parent or the root.
 ///
@@ -1637,8 +1638,10 @@ pub fn relocate_child_with_predecessor<D: BlockDevice>(
 }
 
 /// Split a directory and automatically apply its open-file identity change.
-/// The same reservation, serialization, handle and cache restrictions as
-/// [`split_directory`] remain in force.
+/// All handles must be fully buffered, registered, and re-resolved through
+/// their updated identities before accessing metadata; no directory cursors,
+/// other handles or writers may exist. All reservation and serialization
+/// restrictions of [`split_directory`] remain in force.
 pub fn split_directory_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     io: &mut BlockIo<'_, D>,
@@ -1665,7 +1668,10 @@ pub fn split_directory_tracked<D: BlockDevice>(
 }
 
 /// Relocate a hard-tail successor and automatically apply its identity change.
-/// The same restrictions as [`relocate_hard_tail`] remain in force.
+/// Registered files may remain open only when fully buffered and re-resolved
+/// through their updated identities before metadata access. No directory
+/// cursors, other handles or writers may exist. All other restrictions of
+/// [`relocate_hard_tail`] remain in force.
 pub fn relocate_hard_tail_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     io: &mut BlockIo<'_, D>,
@@ -1780,7 +1786,8 @@ pub fn relocate_child_with_predecessor_tracked<D: BlockDevice>(
 /// unreachable blocks in `new_pair` throughout this operation and any
 /// subsequent remount/traversal, supply complete normalized global state, and
 /// ensure the filesystem is consistent, contains only supported v2.9
-/// metadata, and has no active handles or other writers. A failed operation may
+/// metadata, and has no active handles or other writers, except for fully
+/// buffered registered files operated through the tracked wrapper. A failed operation may
 /// have published the split; discard caches, remount and rebuild allocation
 /// state before reusing either block. This does not retry bad blocks, relocate,
 /// recover or automatically select a split point.

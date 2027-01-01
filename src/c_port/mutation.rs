@@ -638,8 +638,11 @@ fn tracked_lookup<D: BlockDevice>(
     )
 }
 
-/// Create and automatically apply the insertion fixup. This does not relax the
-/// underlying operation's handle, cache, allocator or serialization rules.
+/// Create and automatically apply the insertion fixup. Registered file
+/// handles may remain open only when fully buffered and re-resolved through
+/// their updated identities before metadata access. No directory cursors,
+/// unregistered handles or other writers may exist. Allocator and
+/// serialization rules remain in force.
 pub fn create_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,
@@ -696,8 +699,11 @@ pub fn mkdir_tracked<D: BlockDevice>(
     Ok(TrackedMutation { value, change })
 }
 
-/// Remove and automatically apply the deletion fixup. Existing mutation
-/// safety requirements remain in force; detached files retain reservations.
+/// Remove and automatically apply the deletion fixup. Registered file
+/// handles may remain open only when fully buffered and re-resolved through
+/// their updated identities before metadata access. No directory cursors,
+/// unregistered handles or other writers may exist. Detached files retain
+/// reservations; other mutation safety requirements remain in force.
 pub fn remove_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,
@@ -725,7 +731,10 @@ pub fn remove_tracked<D: BlockDevice>(
 
 /// Rename and automatically apply source, replacement and splice fixups,
 /// including cross-pair moves. A failed operation poisons the registry because
-/// either metadata commit may have become durable. Existing mutation safety
+/// either metadata commit may have become durable. Registered file handles
+/// may remain open only when fully buffered and re-resolved through their
+/// updated identities before metadata access. No directory cursors,
+/// unregistered handles or other writers may exist; other mutation safety
 /// requirements remain in force.
 pub fn rename_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
