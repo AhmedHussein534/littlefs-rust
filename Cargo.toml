@@ -10,6 +10,7 @@ readme = "README.md"
 [features]
 default = ["std"]
 std = []
+c-oracle = ["std"]
 
 [lib]
 name = "littlefs_rust"

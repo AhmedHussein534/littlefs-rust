@@ -1,0 +1,81 @@
+/* Test-only command-line adapter for upstream littlefs v2.9.3. */
+#include "littlefs/lfs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+#define BLOCK_SIZE 512
+#define BLOCK_COUNT 64
+#define IMAGE_SIZE (BLOCK_SIZE * BLOCK_COUNT)
+static unsigned char image[IMAGE_SIZE];
+
+static int bd_read(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
+        void *buffer, lfs_size_t size) {
+    (void)c;
+    if (b >= BLOCK_COUNT || o + size > BLOCK_SIZE) return LFS_ERR_IO;
+    memcpy(buffer, image + b * BLOCK_SIZE + o, size);
+    return 0;
+}
+static int bd_prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
+        const void *buffer, lfs_size_t size) {
+    const unsigned char *src = buffer;
+    (void)c;
+    if (b >= BLOCK_COUNT || o + size > BLOCK_SIZE) return LFS_ERR_IO;
+    for (lfs_size_t i = 0; i < size; i++) image[b * BLOCK_SIZE + o + i] &= src[i];
+    return 0;
+}
+static int bd_erase(const struct lfs_config *c, lfs_block_t b) {
+    (void)c;
+    if (b >= BLOCK_COUNT) return LFS_ERR_IO;
+    memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE);
+    return 0;
+}
+static int bd_sync(const struct lfs_config *c) { (void)c; return 0; }
+
+static const struct lfs_config cfg = {
+    .read = bd_read, .prog = bd_prog, .erase = bd_erase, .sync = bd_sync,
+    .read_size = 16, .prog_size = 16, .block_size = BLOCK_SIZE,
+    .block_count = BLOCK_COUNT, .block_cycles = -1,
+    .cache_size = 128, .lookahead_size = 16,
+};
+
+int main(int argc, char **argv) {
+    lfs_t lfs;
+    lfs_file_t file;
+    unsigned char data[8192];
+    int result = 0;
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    if (argc < 2) return 2;
+    if (!strcmp(argv[1], "format")) {
+        memset(image, 0xff, sizeof(image));
+        if (lfs_format(&lfs, &cfg) < 0) return 3;
+    } else {
+        if (argc != 3 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
+        if (lfs_mount(&lfs, &cfg) < 0) return 5;
+        if (!strcmp(argv[1], "write")) {
+            size_t n = fread(data, 1, sizeof(data), stdin);
+            if (!feof(stdin)) return 6;
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;
+            if (lfs_file_write(&lfs, &file, data, (lfs_size_t)n) != (lfs_ssize_t)n) return 8;
+            if (lfs_file_close(&lfs, &file) < 0) return 9;
+        } else if (!strcmp(argv[1], "read")) {
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDONLY) < 0) return 10;
+            lfs_ssize_t n = lfs_file_read(&lfs, &file, data, sizeof(data));
+            if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 11;
+            if (lfs_file_close(&lfs, &file) < 0) return 12;
+        } else {
+            return 13;
+        }
+        result = lfs_unmount(&lfs);
+        if (result < 0) return 14;
+    }
+    if (strcmp(argv[1], "read") && fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
+    return 0;
+}
