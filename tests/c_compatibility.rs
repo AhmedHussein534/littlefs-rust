@@ -6462,6 +6462,255 @@ fn tracked_cross_pair_rename_poisons_registry_at_each_commit_cut() {
     }
 }
 
+fn discovering_compaction<D: BlockDevice>(
+    device: &mut D,
+    path: &[u8],
+    prepare: bool,
+) -> littlefs_rust::Result<()> {
+    use littlefs_rust::c_port::allocator::compact_directory_discovering;
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let identity = identity_for_path(&ns, &mut io, &mut rc, path);
+    let mut directory = metadata::fetch(
+        &mut io,
+        &mut rc,
+        identity.pair,
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )?;
+    let mut slots = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut buffer = [0; 128];
+    let mut registry = Registry::new(&mut slots, &mut reservations, 64, 1)?;
+    let handle = registry.register(identity, Cache::new(&mut buffer))?;
+    let mut window = [0; 8];
+    let mut lookahead = Lookahead::new(64, 0, &mut window)?;
+    let mut reserved = [0; 4];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 64];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    let wear = FileConfig {
+        block_cycles: 1,
+        ..FILE_CONFIG
+    };
+    if prepare {
+        while !wear.metadata_relocation_due(&directory)? {
+            directory = compact_directory_discovering::<4, _>(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &directory,
+                GlobalState::default(),
+                FILE_CONFIG,
+                0,
+                &mut lookahead,
+                &mut registry,
+                &mut scratch,
+            )?
+            .0;
+        }
+        return Ok(());
+    }
+    assert!(wear.metadata_relocation_due(&directory)?);
+    let result = compact_directory_discovering::<4, _>(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &directory,
+        GlobalState::default(),
+        wear,
+        0,
+        &mut lookahead,
+        &mut registry,
+        &mut scratch,
+    );
+    match result {
+        Ok((new_directory, Some(report))) => {
+            assert!(matches!(
+                report.change,
+                littlefs_rust::c_port::open_files::MetadataChange::Relocate { .. }
+            ));
+            assert_ne!(new_directory.pair, directory.pair);
+            assert_identity_equal(
+                registry.identity(handle)?.unwrap(),
+                identity_for_path(&ns, &mut io, &mut rc, path),
+            );
+            Ok(())
+        }
+        Ok(_) => panic!("expected relocation"),
+        Err(error) => {
+            assert!(registry.is_poisoned());
+            Err(error)
+        }
+    }
+}
+
+#[test]
+fn discovered_wear_relocation_survives_each_write_cut() {
+    let colocated = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let separate = oracle("mkdir", Some("other"), &colocated, &[]);
+    let base = oracle("write", Some("alpha"), &c_format(), b"first");
+    let base = oracle("write", Some("zulu"), &base, b"last");
+    let mut split = MemoryBlockDevice::from_bytes(CONFIG, &base).unwrap();
+    split_image(&mut split).unwrap();
+    for (image, name, expected) in [
+        (colocated.as_slice(), "dir/record", b"nested".as_slice()),
+        (separate.as_slice(), "dir/record", b"nested".as_slice()),
+        (split.as_bytes(), "zulu", b"last".as_slice()),
+    ] {
+        let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+        discovering_compaction(&mut prepared, name.as_bytes(), true).unwrap();
+        let image = prepared.as_bytes();
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        discovering_compaction(&mut complete, name.as_bytes(), false).unwrap();
+        assert_eq!(
+            oracle("read", Some(name), complete.device.as_bytes(), &[]),
+            expected
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(discovering_compaction(&mut failed, name.as_bytes(), false).is_err());
+                let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                assert_eq!(
+                    oracle("read", Some(name), &repaired, &[]),
+                    expected,
+                    "cut {cut}, torn {torn}"
+                );
+                recovery::recover_orphans(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_eq!(
+                    oracle("read", Some(name), failed.device.as_bytes(), &[]),
+                    expected,
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn relocation_discovers_all_supported_reference_topologies() {
+    use littlefs_rust::c_port::allocator::{
+        DiscoveredRelocationTopology, discover_relocation_topology,
+    };
+    let colocated = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let separate = oracle("mkdir", Some("other"), &colocated, &[]);
+    for (image, distinct) in [(&colocated, false), (&separate, true)] {
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+        let mut buffer = [0; 128];
+        let mut cache = Cache::new(&mut buffer);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let namespace = Namespace {
+            root: [0, 1],
+            disk_version: FILE_CONFIG.disk_version,
+            global: Some(GlobalState::default()),
+        };
+        let pair = identity_for_path(&namespace, &mut io, &mut cache, b"dir/record").pair;
+        let (_, topology) = discover_relocation_topology(
+            &mut io,
+            &mut cache,
+            pair,
+            GlobalState::default(),
+            FILE_CONFIG.disk_version,
+        )
+        .unwrap();
+        assert_eq!(
+            matches!(
+                topology,
+                DiscoveredRelocationTopology::ChildWithPredecessor { .. }
+            ),
+            distinct
+        );
+        assert_eq!(
+            matches!(
+                topology,
+                DiscoveredRelocationTopology::ChildInParentTail { .. }
+            ),
+            !distinct
+        );
+        assert_eq!(
+            discover_relocation_topology(
+                &mut io,
+                &mut cache,
+                [0, 1],
+                GlobalState::default(),
+                FILE_CONFIG.disk_version
+            ),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            discover_relocation_topology(
+                &mut io,
+                &mut cache,
+                pair,
+                GlobalState {
+                    tag: 0x8000_0001,
+                    pair: [0, 0]
+                },
+                FILE_CONFIG.disk_version
+            ),
+            Err(Error::Unsupported)
+        );
+    }
+    let image = oracle("write", Some("alpha"), &c_format(), b"first");
+    let image = oracle("write", Some("zulu"), &image, b"last");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    split_image(&mut device).unwrap();
+    let mut buffer = [0; 128];
+    let mut cache = Cache::new(&mut buffer);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let (_, topology) = discover_relocation_topology(
+        &mut io,
+        &mut cache,
+        [32, 33],
+        GlobalState::default(),
+        FILE_CONFIG.disk_version,
+    )
+    .unwrap();
+    assert!(matches!(
+        topology,
+        DiscoveredRelocationTopology::HardTail { .. }
+    ));
+    assert_eq!(
+        discover_relocation_topology(
+            &mut io,
+            &mut cache,
+            [32, 34],
+            GlobalState::default(),
+            FILE_CONFIG.disk_version
+        ),
+        Err(Error::Unsupported)
+    );
+}
+
 #[test]
 fn tracked_child_relocations_derive_file_identity_changes() {
     use littlefs_rust::c_port::open_files::{FileSlot, MetadataChange, Registry, ReservationSlot};
