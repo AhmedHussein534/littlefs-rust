@@ -1283,9 +1283,11 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// relocation is due. Identity fixups are applied to the supplied registry.
 /// A failed discovery performs no writes; a failed commit poisons the registry
 /// and lookahead and requires remount/recovery. A corrupt inactive compaction
-/// target may be replaced after topology discovery; errors on active/source,
-/// reference or sync operations still fail closed. Fixed-root retry requires
-/// root expansion and remains unsupported here.
+/// target may be replaced after topology discovery. A full referring parent
+/// is compacted first when it can stay in its existing pair; recursive parent
+/// relocation and errors on active/source, reference or sync operations still
+/// fail closed. Fixed-root retry requires root expansion and remains unsupported
+/// here.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1332,10 +1334,34 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
                 Err(error) => return Err(error),
             }
         }
-        let (fresh, topology) =
+        let (fresh, mut topology) =
             discover_relocation_topology(io, rcache, directory.pair, global, config.disk_version)?;
         if fresh != *directory {
             return Err(Error::Unsupported);
+        }
+        let parent = match &mut topology {
+            DiscoveredRelocationTopology::ChildInParentTail { parent, .. } => Some((parent, 24)),
+            DiscoveredRelocationTopology::ChildWithPredecessor { parent, .. } => Some((parent, 28)),
+            DiscoveredRelocationTopology::HardTail { .. } => None,
+        };
+        if let Some((parent, needed)) = parent {
+            let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+            if !parent.erased
+                || file::metadata_capacity(limit, parent.offset, config.disk_version) < needed
+            {
+                *parent = file::compact_directory(
+                    io,
+                    pcache,
+                    rcache,
+                    parent,
+                    Some(global),
+                    config,
+                    seed,
+                )?;
+                if file::metadata_capacity(limit, parent.offset, config.disk_version) < needed {
+                    return Err(Error::Unsupported);
+                }
+            }
         }
         loop {
             let replacement = allocate_from_registry_snapshot::<N, D>(
