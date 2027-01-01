@@ -2245,7 +2245,6 @@ fn split_directory_inner<D: BlockDevice>(
     Ok((head, tail))
 }
 
-#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn split_point_for_insert<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,

@@ -1,7 +1,7 @@
 //! Caller-serialized tracked filesystem with explicit timestamp inputs.
 
 use crate::c_port::{
-    allocator::{self, BufferedFilesystemTraversal, RegisteredTraversalScratch},
+    allocator::{self, RegisteredTraversalScratch},
     attributes::{self, OpenAttribute},
     config,
     file_handle::{OpenFlags, SeekFrom},
@@ -288,16 +288,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> WritableFilesystem<'device, 'slots
         let version = self.mount.managed().superblock().version;
         let total = self.mount.managed().superblock().block_count;
         let used = self.mount.with_write(|io, rcache, _, _, registry| {
-            registry.with_snapshot::<N, _>(scratch.reserved, |snapshot| {
-                let mut traversal = BufferedFilesystemTraversal {
-                    disk_version: version,
-                    in_flight: snapshot.chains,
-                    reserved: snapshot.reserved,
-                    bitmap: scratch.bitmap,
-                    pairs: scratch.pairs,
-                };
-                allocator::count_live_blocks(&mut traversal, io, rcache, &root)
-            })
+            let mut traversal = allocator::registered_traversal(registry, scratch, version)?;
+            allocator::count_live_blocks(&mut traversal, io, rcache, &root)
         })?;
         Ok((used, total))
     }

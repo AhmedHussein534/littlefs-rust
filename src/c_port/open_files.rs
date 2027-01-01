@@ -1432,6 +1432,51 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         Ok(self.files[index].file.take().unwrap().cache)
     }
 
+    pub(crate) fn traversal_chains(&self) -> Result<impl Iterator<Item = InFlightChain<'_>> + '_> {
+        self.check()?;
+        Ok(self
+            .files
+            .iter()
+            .filter_map(|slot| slot.file.as_ref())
+            .flat_map(|file| {
+                [file.dirty, file.writing]
+                    .into_iter()
+                    .flatten()
+                    .map(move |chain| InFlightChain {
+                        head: chain.head,
+                        size: chain.size,
+                        pcache: Some(&file.cache),
+                    })
+            }))
+    }
+
+    pub(crate) fn copy_reservations<'a>(&self, output: &'a mut [u32]) -> Result<&'a [u32]> {
+        self.check()?;
+        let count = self
+            .reservations
+            .iter()
+            .filter(|slot| slot.reservation.is_some())
+            .count();
+        if output.len() < count {
+            return Err(Error::NoMemory);
+        }
+        for (out, (_, block)) in output
+            .iter_mut()
+            .zip(self.reservations.iter().filter_map(|slot| slot.reservation))
+        {
+            *out = block;
+        }
+        Ok(&output[..count])
+    }
+
+    pub(crate) fn has_reservation(&self, block: u32) -> Result<bool> {
+        self.check()?;
+        Ok(self.reservations.iter().any(|slot| {
+            slot.reservation
+                .is_some_and(|(_, reserved)| reserved == block)
+        }))
+    }
+
     /// Fill scratch arrays atomically, retaining both chains and each cache
     /// overlay. Too-small arrays fail without modifying either output.
     pub fn snapshot<'files, 'scratch>(
