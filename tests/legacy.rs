@@ -27,7 +27,7 @@ mod migration_tests {
         let mut chain = [0; 32];
         let mut parents = [0; 32];
         let mut directories = [DirectorySlot::empty(); 32];
-        let mut entries = [EntrySlot::empty(); 64];
+        let mut entries = [EntrySlot::empty(); 128];
         let mut segments = [SegmentSlot::empty(); 32];
         let mut scratch = Scratch {
             blocks: &mut blocks,
@@ -1224,15 +1224,97 @@ mod migration_tests {
         assert_eq!(&data[..n], b"nested");
     }
 
-    #[test]
-    fn empty_legacy_segment_without_safe_pair_returns_no_space_before_writes() {
-        let mut image = *include_bytes!("c_v1_7_2.img");
+    fn two_segment_root_fixture() -> [u8; 8192] {
+        let large = many_fixture();
+        let mut image = [0xffu8; 16 * 512];
+        image.copy_from_slice(&large[..16 * 512]);
         for block in 0..2 {
-            image[block * 512 + 32..block * 512 + 36].copy_from_slice(&12u32.to_le_bytes());
+            image[block * 512 + 32..block * 512 + 36].copy_from_slice(&14u32.to_le_bytes());
             rewrite_crc(&mut image, block);
         }
-        image[5 * 512 + 4..5 * 512 + 8].copy_from_slice(&20u32.to_le_bytes());
-        rewrite_crc(&mut image, 5);
+        let mut old_tail = [0; 8];
+        old_tail.copy_from_slice(&image[2 * 512 + 8..2 * 512 + 16]);
+        image[2 * 512 + 7] |= 0x80;
+        image[2 * 512 + 8..2 * 512 + 12].copy_from_slice(&12u32.to_le_bytes());
+        image[2 * 512 + 12..2 * 512 + 16].copy_from_slice(&13u32.to_le_bytes());
+        rewrite_crc(&mut image, 2);
+        let start = 12 * 512;
+        image[start..start + 4].copy_from_slice(&1u32.to_le_bytes());
+        image[start + 4..start + 8].copy_from_slice(&395u32.to_le_bytes());
+        image[start + 8..start + 16].copy_from_slice(&old_tail);
+        for i in 0..25 {
+            let offset = start + 16 + 15 * i;
+            image[offset..offset + 4].copy_from_slice(&[0x11, 8, 0, 3]);
+            image[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+            image[offset + 8..offset + 12].copy_from_slice(&0u32.to_le_bytes());
+            image[offset + 12..offset + 15].copy_from_slice(format!("f{:02}", i + 25).as_bytes());
+        }
+        rewrite_crc(&mut image, 12);
+        image
+    }
+
+    #[test]
+    fn legacy_split_segments_are_reused_without_free_blocks() {
+        let input = two_segment_root_fixture();
+        let mut baseline = input;
+        let mut complete = Fault {
+            image: &mut baseline,
+            call: 0,
+            fail: usize::MAX,
+            mode: 0,
+        };
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        let calls = complete.call;
+        verify_many(&mut baseline[..14 * 512]);
+        oracle(&baseline[..14 * 512], "check-many-50");
+        for mode in 0..3 {
+            for cut in 0..calls {
+                let mut image = input;
+                let mut fault = Fault {
+                    image: &mut image,
+                    call: 0,
+                    fail: cut,
+                    mode,
+                };
+                assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
+                let cfg = Config {
+                    block_size: 512,
+                    block_count: 14,
+                };
+                let mut dev = SliceBlockDevice::new(cfg, &mut image[..14 * 512]).unwrap();
+                if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
+                    verify_v1(&mut image);
+                    let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                }
+                verify_many(&mut image[..14 * 512]);
+                assert_eq!(&image[14 * 512..], &input[14 * 512..]);
+                oracle(&image[..14 * 512], "check-many-50");
+            }
+        }
+    }
+
+    #[test]
+    fn extra_output_segments_without_free_pairs_fail_before_writes() {
+        let mut image = two_segment_root_fixture();
+        for i in 25..29 {
+            let offset = 2 * 512 + 65 + 15 * i;
+            image[offset..offset + 4].copy_from_slice(&[0x11, 8, 0, 3]);
+            image[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+            image[offset + 8..offset + 12].copy_from_slice(&0u32.to_le_bytes());
+            image[offset + 12..offset + 15].copy_from_slice(format!("f{i:02}").as_bytes());
+        }
+        image[2 * 512 + 4..2 * 512 + 8].copy_from_slice(&(0x8000_0000u32 | 504).to_le_bytes());
+        rewrite_crc(&mut image, 2);
+        for i in 0..32 {
+            let offset = 12 * 512 + 16 + 15 * i;
+            image[offset..offset + 4].copy_from_slice(&[0x11, 8, 0, 3]);
+            image[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+            image[offset + 8..offset + 12].copy_from_slice(&0u32.to_le_bytes());
+            image[offset + 12..offset + 15].copy_from_slice(format!("f{:02}", i + 29).as_bytes());
+        }
+        image[12 * 512 + 4..12 * 512 + 8].copy_from_slice(&500u32.to_le_bytes());
+        rewrite_crc(&mut image, 12);
         let original = image;
         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
         assert_eq!(
@@ -1240,6 +1322,78 @@ mod migration_tests {
             Err(Error::NoSpace)
         );
         assert_eq!(image, original);
+    }
+
+    fn verify_empty_directory(image: &mut [u8]) {
+        let cfg = Config {
+            block_size: 512,
+            block_count: image.len() / 512,
+        };
+        let mut dev = SliceBlockDevice::new(cfg, image).unwrap();
+        let mut read = [0; 64];
+        let mut prog = [0; 64];
+        let mut look = [0; 8];
+        let mut fs =
+            lifecycle::mount_managed(&mut dev, managed_options(), &mut read, &mut prog, &mut look)
+                .unwrap();
+        fs.stat(b"dir").unwrap();
+        let mut file = fs.open_file(b"alpha").unwrap();
+        let mut data = [0; 16];
+        let n = file.read(&mut data).unwrap();
+        assert_eq!(&data[..n], b"v1-data");
+    }
+
+    #[test]
+    fn empty_v1_directory_reuses_legacy_pair_at_all_cuts() {
+        let mut input = *include_bytes!("c_v1_7_2.img");
+        for block in 0..2 {
+            input[block * 512 + 32..block * 512 + 36].copy_from_slice(&12u32.to_le_bytes());
+            rewrite_crc(&mut input, block);
+        }
+        input[5 * 512 + 4..5 * 512 + 8].copy_from_slice(&20u32.to_le_bytes());
+        rewrite_crc(&mut input, 5);
+        let mut baseline = input;
+        let mut complete = Fault {
+            image: &mut baseline,
+            call: 0,
+            fail: usize::MAX,
+            mode: 0,
+        };
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        let calls = complete.call;
+        verify_empty_directory(&mut baseline[..12 * 512]);
+        oracle(&baseline[..12 * 512], "check-empty-dir");
+        for mode in 0..3 {
+            for cut in 0..calls {
+                let mut image = input;
+                let mut fault = Fault {
+                    image: &mut image,
+                    call: 0,
+                    fail: cut,
+                    mode,
+                };
+                assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
+                let mut dev = SliceBlockDevice::new(
+                    Config {
+                        block_size: 512,
+                        block_count: 12,
+                    },
+                    &mut image[..12 * 512],
+                )
+                .unwrap();
+                if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
+                    with_io(&mut image, |io, cache| {
+                        let sb = legacy::mount(io, cache).unwrap();
+                        legacy::fetch(io, cache, sb.root).unwrap();
+                    });
+                    let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                }
+                verify_empty_directory(&mut image[..12 * 512]);
+                assert_eq!(&image[12 * 512..], &input[12 * 512..]);
+                oracle(&image[..12 * 512], "check-empty-dir");
+            }
+        }
     }
 
     #[test]

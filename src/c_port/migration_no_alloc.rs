@@ -15,8 +15,8 @@ use crate::{
     block_device::Bounded,
     format::{
         LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT,
-        LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL,
-        LFS_TYPE_SUPERBLOCK, Tag,
+        LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_MOVESTATE, LFS_TYPE_REG,
+        LFS_TYPE_SOFTTAIL, LFS_TYPE_SUPERBLOCK, Tag,
     },
     types::{Error, Result},
 };
@@ -308,6 +308,15 @@ fn write_segment<D: BlockDevice>(
 ) -> Result<()> {
     let segment = &segments[index];
     let mut commit = Commit::new_block(io, prog, read, target, revision, None)?;
+    if segment.reused && segment.begin == segment.end {
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+            Source::Memory(&[0; 12]),
+        )?;
+    }
     if index == 0 {
         let sb = lifecycle::Superblock {
             version: lifecycle::DISK_VERSION,
@@ -410,7 +419,7 @@ fn write_segment<D: BlockDevice>(
 
 /// Migrate using only caller-provided caches and scratch. V1 split directories,
 /// shared CTZ chains, acyclic orphan directories, v2 splitting and allocatable
-/// bad-block retries are supported. Under space pressure, nonempty segments
+/// bad-block retries are supported. Under space pressure, directory segments
 /// can reuse an inactive legacy metadata half. Cyclic/multiply referenced
 /// directories and metadata/data overlap fail closed. As with the allocation-backed variant,
 /// fixed superblock failures are not relocatable and the old v1 view may remain
@@ -531,19 +540,21 @@ pub fn migrate<D: BlockDevice>(
     let count = plan_segments(dirs, entries, scratch.segments, sb.block_size as usize)?;
     let segments = &mut scratch.segments[..count];
     segments[0].pair = [0, 1];
-    let reuse =
-        blocks.iter().filter(|value| **value & USED == 0).count() < 2 * (segments.len() - 1);
+    let reuse = blocks.iter().filter(|value| **value & USED == 0).count()
+        < segments.len().saturating_sub(1).saturating_mul(2);
+    let mut previous_directory = usize::MAX;
+    let mut next_legacy = None;
     for index in 1..segments.len() {
-        let first = index == 1 || segments[index - 1].directory != segments[index].directory;
-        // A nonempty segment starts with a CREATE tag whose final encoded
-        // byte remains 0xff even after a torn program. V1 therefore cannot
-        // mistake this half for a valid directory at supported block sizes.
-        if reuse
-            && first
-            && segments[index].begin < segments[index].end
-            && sb.block_size < 0x7f00_0000
-        {
-            let old = legacy::fetch(&mut io, &mut rcache, dirs[segments[index].directory].old)?;
+        let directory = segments[index].directory;
+        if directory != previous_directory {
+            previous_directory = directory;
+            next_legacy = Some(dirs[directory].old);
+        }
+        // CREATE, or zero MOVESTATE for an empty segment, leaves the last
+        // byte of the first encoded tag at least 0xf3 after a torn program.
+        if reuse && sb.block_size < 0x7300_0000 && next_legacy.is_some() {
+            let old = legacy::fetch(&mut io, &mut rcache, next_legacy.unwrap())?;
+            next_legacy = if old.split { Some(old.tail) } else { None };
             segments[index].pair = [old.pair[1], old.pair[0]];
             segments[index].reused = true;
         } else {

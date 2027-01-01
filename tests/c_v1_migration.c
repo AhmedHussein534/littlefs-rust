@@ -111,8 +111,15 @@ int main(int argc, char **argv) {
             strcmp(argv[1], "check-shared") && strcmp(argv[1], "check-shared-large") &&
             strcmp(argv[1], "check-orphan") && strcmp(argv[1], "check-many") &&
             strcmp(argv[1], "check-many-written") && strcmp(argv[1], "check-child-many") &&
-            strcmp(argv[1], "check-two-dirs") && strcmp(argv[1], "check-two-dirs-write")) return 2;
+            strcmp(argv[1], "check-two-dirs") && strcmp(argv[1], "check-two-dirs-write") &&
+            strcmp(argv[1], "check-empty-dir") && strcmp(argv[1], "check-many-50")) return 2;
     if (lfs_mount(&lfs, &cfg)) return 6;
+    if (!strcmp(argv[1], "check-empty-dir")) {
+        struct lfs_info info;
+        if (lfs_stat(&lfs, "dir", &info) || info.type != LFS_TYPE_DIR ||
+                check(&lfs, "alpha", "v1-data", 7) || check(&lfs, "large", NULL, 2000)) return 7;
+        return lfs_unmount(&lfs) ? 8 : 0;
+    }
     if (!strcmp(argv[1], "check-orphan")) {
         struct lfs_info info;
         if (lfs_stat(&lfs, "dir", &info) != LFS_ERR_NOENT ||
@@ -150,11 +157,12 @@ int main(int argc, char **argv) {
                 check(&lfs, "dir2/nested", "nested", 6)) return 9;
     }
     if (!strcmp(argv[1], "check-many") || !strcmp(argv[1], "check-many-written") ||
-            !strcmp(argv[1], "check-child-many")) {
+            !strcmp(argv[1], "check-child-many") || !strcmp(argv[1], "check-many-50")) {
         bool written = !strcmp(argv[1], "check-many-written");
         bool child = !strcmp(argv[1], "check-child-many");
         char path[16];
-        for (int i = 0; i < 25; i++) {
+        int count = !strcmp(argv[1], "check-many-50") ? 50 : 25;
+        for (int i = 0; i < count; i++) {
             snprintf(path, sizeof path, child ? "dir/f%02d" : "f%02d", i);
             if (check(&lfs, path, written && i == 0 ? "x" : "", written && i == 0 ? 1 : 0)) return 7;
         }

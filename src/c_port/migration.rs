@@ -18,8 +18,8 @@ use crate::{
     block_device::Bounded,
     format::{
         LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT,
-        LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL,
-        LFS_TYPE_SUPERBLOCK, Tag,
+        LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_MOVESTATE, LFS_TYPE_REG,
+        LFS_TYPE_SOFTTAIL, LFS_TYPE_SUPERBLOCK, Tag,
     },
     types::{Error, Result},
 };
@@ -220,6 +220,15 @@ fn write_directory<D: BlockDevice>(
 ) -> Result<()> {
     let mut commit = Commit::new_block(io, prog, read, target, revision, None)?;
     let segment = &segments[index];
+    if segment.reused && segment.begin == segment.end {
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+            Source::Memory(&[0; 12]),
+        )?;
+    }
     if index == 0 {
         let sb = lifecycle::Superblock {
             version: lifecycle::DISK_VERSION,
@@ -329,7 +338,7 @@ fn write_directory<D: BlockDevice>(
 
 /// Migrate a supported v1 filesystem in place using v2.1 metadata and its
 /// existing CTZ data blocks. All checks and space reservations precede writes.
-/// Under space pressure, a nonempty directory's inactive v1 half can be used
+/// Under space pressure, a directory's inactive v1 half can be used
 /// for the new metadata while its active half remains intact. An error can
 /// leave unused blocks or inactive legacy halves changed. Probe for v2 before mounting v1
 /// or retrying: publication may already have succeeded on a program or sync
@@ -337,8 +346,8 @@ fn write_directory<D: BlockDevice>(
 /// stale v1 view after v2 publication.
 ///
 /// This restricted implementation rejects cyclic or multiply referenced
-/// directories and metadata/data overlap. Empty segments and additional
-/// segments without a reusable legacy pair require two free blocks. The caller must exclusively
+/// directories and metadata/data overlap. Additional segments without a
+/// reusable legacy pair require two free blocks. The caller must exclusively
 /// own the filesystem and discard all old handles and caches on error.
 pub fn migrate<D: BlockDevice>(
     device: &mut D,
@@ -450,18 +459,21 @@ pub fn migrate<D: BlockDevice>(
     check_layout(&dirs, limits)?;
     let mut segments = plan_segments(&dirs, sb.block_size as usize)?;
     segments[0].pair = [0, 1];
-    let reuse = used.iter().filter(|used| !**used).count() < 2 * (segments.len() - 1);
+    let reuse = used.iter().filter(|used| !**used).count()
+        < segments.len().saturating_sub(1).saturating_mul(2);
+    let mut previous_directory = usize::MAX;
+    let mut next_legacy = None;
     for index in 1..segments.len() {
-        let first = index == 1 || segments[index - 1].directory != segments[index].directory;
-        // A nonempty segment starts with a CREATE tag whose final encoded
-        // byte remains 0xff even after a torn program. V1 therefore cannot
-        // mistake this half for a valid directory at supported block sizes.
-        if reuse
-            && first
-            && segments[index].begin < segments[index].end
-            && sb.block_size < 0x7f00_0000
-        {
-            let old = legacy::fetch(&mut io, &mut rcache, dirs[segments[index].directory].old)?;
+        let directory = segments[index].directory;
+        if directory != previous_directory {
+            previous_directory = directory;
+            next_legacy = Some(dirs[directory].old);
+        }
+        // CREATE, or zero MOVESTATE for an empty segment, leaves the last
+        // byte of the first encoded tag at least 0xf3 after a torn program.
+        if reuse && sb.block_size < 0x7300_0000 && next_legacy.is_some() {
+            let old = legacy::fetch(&mut io, &mut rcache, next_legacy.unwrap())?;
+            next_legacy = if old.split { Some(old.tail) } else { None };
             segments[index].pair = [old.pair[1], old.pair[0]];
             segments[index].reused = true;
         } else {

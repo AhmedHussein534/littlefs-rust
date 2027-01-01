@@ -454,10 +454,10 @@ then replaces the other half to prevent an ordinary v1 mount after success.
 Acyclic orphan directories remain in the threaded metadata list. V1 split
 directories are combined, and oversized directories are divided into v2
 segments. Cyclic or multiply referenced directories and metadata/data overlap fail closed.
-When free space is insufficient, nonempty logical-directory heads (and one
-root continuation) reuse the inactive v1 metadata half as a new v2 half,
-retaining the active v1 half until publication. Additional segments and empty
-segments still need two free blocks; the exact minimum is not proven to match
+When free space is insufficient, v1 directory heads and split continuations
+can reuse inactive v1 metadata halves as v2 halves, retaining active v1 halves
+until publication. Additional output segments without corresponding v1 pairs
+still need two free blocks; the exact minimum is not proven to match
 C for every layout. Shared CTZ blocks are
 reserved once but every file chain is independently checked for cycles and
 inconsistent skip pointers. Corrupt allocatable metadata blocks are retried;
