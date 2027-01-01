@@ -313,6 +313,7 @@ mod tests {
         format::LFS_NULL,
         types::Config,
     };
+    use alloc::vec::Vec;
 
     fn identity(id: u16) -> Identity {
         Identity { pair: [0, 1], id }
