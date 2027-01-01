@@ -22,6 +22,7 @@ default `std` feature also provides a file-backed block device.
   mount/unmount with metadata-tail scanning and global-state reporting.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
+- User-attribute get, set, remove, and read-open loading by metadata entry ID.
 
 File creation inserts sorted IDs and rejects duplicate file or directory names
 in an unsplit directory. Insertions and removals shift later IDs; reopen other
@@ -101,6 +102,26 @@ a partial filesystem. `mount` reports the decoded `Superblock`, effective
 limits, root metadata pair, global state, seed, and whether a superblock
 upgrade is needed. `Mounted::unmount` consumes the handle and returns the
 borrowed device; like C littlefs, it does not itself call `sync`.
+
+### User-attribute boundaries
+
+`c_port::attributes` operates on a fetched metadata pair and entry ID, not a
+path. The caller must resolve paths, supply the current global move state and
+the mounted filesystem's `attr_max` (at most 1022), and use the returned
+directory after a mutation. Root attributes use the root pair's superblock
+entry ID 0. Missing entries return `NotFound`; missing attributes return
+`NoAttribute`. Reads return the stored length, truncate to the supplied
+buffer and configured limit, and zero-pad the copied region.
+
+`open_read` loads attributes for an existing file, leaving buffers for missing
+attributes unchanged. Writable file-open attributes are **not implemented**:
+this prototype has no open-handle sync/close lifecycle to atomically commit
+attributes with file data. Separate `set` calls do not provide that guarantee.
+Callers must coordinate open handles and refresh IDs after namespace changes.
+Compaction preserves existing attributes but cannot split or relocate metadata
+pairs, and may return `NoSpace` even when a replacement would fit after
+discarding the old value. After mutation errors, discard the program cache and
+refetch the pair before further writes.
 
 ## Validation
 

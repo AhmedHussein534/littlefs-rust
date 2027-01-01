@@ -6,6 +6,7 @@ pub enum Error {
     Corrupt,
     NotFound,
     AlreadyExists,
+    NoAttribute,
     IsDir,
     NotDir,
     InvalidPath,
