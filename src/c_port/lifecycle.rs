@@ -1804,12 +1804,58 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let config = self.managed.config.file;
             let global = self.managed.mounted.global_state;
             let seed = self.managed.mounted.seed;
-            self.with_write(|io, rcache, pcache, _, registry| {
+            self.with_write(|io, rcache, pcache, lookahead, registry| {
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
-                let current =
-                    super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
-                registry.metadata_transaction(&[], |_| {
+                let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+                let needed = if chain.is_some() {
+                    12
+                } else {
+                    4 + file.inline.len()
+                };
+                let relocate = config.metadata_relocation_due(&directory)?
+                    && (!directory.erased
+                        || super::file::metadata_capacity(
+                            limit,
+                            directory.offset,
+                            config.disk_version,
+                        ) < needed);
+                if relocate {
+                    use super::allocator::{RegisteredTraversalScratch, TraversalPair};
+                    fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
+                        let mut result = alloc::vec::Vec::new();
+                        result.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+                        result.resize(len, value);
+                        Ok(result)
+                    }
+                    let count = registry.block_count() as usize;
+                    let mut reserved = scratch(count, 0)?;
+                    let mut bitmap = scratch(count.div_ceil(8), 0)?;
+                    let mut pairs = scratch(count, TraversalPair::default())?;
+                    let mut traversal = RegisteredTraversalScratch {
+                        reserved: &mut reserved,
+                        bitmap: &mut bitmap,
+                        pairs: &mut pairs,
+                    };
+                    super::allocator::compact_directory_discovering::<64, _>(
+                        io,
+                        pcache,
+                        rcache,
+                        &directory,
+                        global,
+                        config,
+                        seed,
+                        lookahead,
+                        registry,
+                        &mut traversal,
+                    )?;
+                }
+                registry.metadata_transaction(&[], |registry| {
+                    let identity = registry.identity(file.id)?.ok_or(Error::Unsupported)?;
+                    let directory =
+                        metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
+                    let current =
+                        super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
                     current.publish_snapshot(
                         io,
                         pcache,

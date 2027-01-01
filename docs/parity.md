@@ -78,8 +78,12 @@ Unsupported and ambiguous topology remains fail-closed.
 due non-root metadata pair when the buffered write needs compaction, then
 re-resolves its registered identity before publishing. Other buffered handles
 are fixed up by the same registry transaction. C and Rust recovery are tested
-at each observed write/sync cut. This does not yet route namespace operations
-or split a full segment automatically; unsupported relocation remains guarded.
+at each observed write/sync cut. `TrackedManaged::sync_append_file` likewise
+relocates before publishing a CTZ chain when compaction is due, using fallible
+traversal scratch and a 64-chain snapshot. Its registered identities are
+re-resolved after relocation; C and Rust recover each tested interruption.
+This does not yet route all namespace operations or split every full segment;
+unsupported relocation remains guarded.
 
 `TrackedManaged::open_buffered_file` and `open_append_file` now create missing
 empty entries through registered snapshot allocation and automatic splitting,
