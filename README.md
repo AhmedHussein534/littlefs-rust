@@ -106,6 +106,12 @@ when relocation is due; automatic reference-safe relocation is not implemented.
 Negative intervals disable the trigger and zero is invalid. The lifecycle-only
 admin and recovery APIs do not expose this setting and currently disable it.
 
+`open_files::Registry::metadata_transaction` applies an explicit ordered
+insert/remove/split/relocate identity plan after a successful callback and
+poisons the registry on callback failure or panic. Callers must supply every
+effect; this does not derive plans, support cross-pair renames, or relax the
+underlying operations' existing handle and inline-cache safety restrictions.
+
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair

@@ -3458,6 +3458,127 @@ fn colocated_parent_tail_relocation_rejects_bad_inputs_before_writing() {
 }
 
 #[test]
+fn tracked_identities_follow_split_and_hard_tail_relocation() {
+    use littlefs_rust::c_port::open_files::{
+        FileSlot, Identity, MetadataChange, Registry, ReservationSlot,
+    };
+    let image = oracle("write", Some("alpha"), &c_format(), b"first");
+    let image = oracle("write", Some("zulu"), &image, b"last");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut slots = [FileSlot::empty(), FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut alpha_cache = [0; 128];
+    let mut zulu_cache = [0; 128];
+    let mut registry = Registry::new(&mut slots, &mut reservations, 64, 1).unwrap();
+    let alpha = registry
+        .register(
+            Identity {
+                pair: [0, 1],
+                id: 1,
+            },
+            Cache::new(&mut alpha_cache),
+        )
+        .unwrap();
+    let zulu = registry
+        .register(
+            Identity {
+                pair: [0, 1],
+                id: 2,
+            },
+            Cache::new(&mut zulu_cache),
+        )
+        .unwrap();
+    registry
+        .metadata_transaction(
+            &[MetadataChange::Split {
+                pair: [0, 1],
+                tail: [32, 33],
+                at: 2,
+            }],
+            |_| split_image(&mut device),
+        )
+        .unwrap();
+    assert_eq!(registry.identity(alpha).unwrap().unwrap().id, 1);
+    assert_eq!(
+        registry.identity(zulu),
+        Ok(Some(Identity {
+            pair: [32, 33],
+            id: 0
+        }))
+    );
+    registry
+        .metadata_transaction(
+            &[MetadataChange::Relocate {
+                from: [32, 33],
+                to: [34, 32],
+            }],
+            |_| relocate_split_tail(&mut device, 34),
+        )
+        .unwrap();
+    let identity = registry.identity(zulu).unwrap().unwrap();
+    let mut read = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let dir = metadata::fetch(
+        &mut io,
+        &mut rc,
+        identity.pair,
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    let file = File::open(&mut io, &mut rc, &dir, None, identity.id).unwrap();
+    let mut data = [0; 4];
+    assert_eq!(
+        file.read_at(&mut io, &mut rc, &dir, 0, &mut data).unwrap(),
+        4
+    );
+    assert_eq!(&data, b"last");
+    drop(io);
+    assert_eq!(
+        oracle("read", Some("zulu"), device.as_bytes(), &[]),
+        b"last"
+    );
+
+    let mut failed = RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut: Some(0),
+        operations: 0,
+        torn: false,
+    };
+    let mut slots = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut buffer = [0; 128];
+    let mut registry = Registry::new(&mut slots, &mut reservations, 64, 2).unwrap();
+    let handle = registry
+        .register(
+            Identity {
+                pair: [0, 1],
+                id: 2,
+            },
+            Cache::new(&mut buffer),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.metadata_transaction(
+            &[MetadataChange::Split {
+                pair: [0, 1],
+                tail: [32, 33],
+                at: 2
+            }],
+            |_| split_image(&mut failed)
+        ),
+        Err(Error::Io)
+    );
+    assert!(registry.is_poisoned());
+    assert_eq!(registry.identity(handle), Err(Error::Unsupported));
+    assert_eq!(
+        oracle("read", Some("zulu"), failed.device.as_bytes(), &[]),
+        b"last"
+    );
+}
+
+#[test]
 fn c_reads_relocated_hard_tail_at_every_commit_cut() {
     struct BadReplacement(MemoryBlockDevice, u32);
     impl BlockDevice for BadReplacement {

@@ -77,10 +77,12 @@ allows reservation scratch to be reused between allocation and registration.
 Snapshots must be dropped before mutating the registry. Reservation failure,
 revision exhaustion, or an uncertain write requires poisoning and recovery.
 Publication and remount acknowledgments are caller obligations, not verified
-by the registry. Identity fixups are supplied by the metadata layer, which
-must account for every affected handle. The registry does not implement these
-fixups, manage directory handles, authorize mounted writes, or replace C's
-mlist and concurrent mutation semantics.
+by the registry. `metadata_transaction` applies caller-supplied ordered insert,
+remove, split and relocation identity changes to every registered file and
+poisons on callback error or unwind. It preflights identity overflow and
+ambiguous pair overlaps, but does not derive events, support cross-pair rename,
+manage directory handles, relax existing mutation/inline-cache restrictions,
+authorize mounted writes, or replace C's mlist semantics.
 
 ## Running the differential baseline
 
