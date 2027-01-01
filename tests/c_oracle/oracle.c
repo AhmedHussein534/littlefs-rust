@@ -263,6 +263,16 @@ int main(int argc, char **argv) {
             memset(value, 0, sizeof(value));
             if (lfs_file_opencfg(&lfs, &file, argv[2], LFS_O_RDWR, &file_config) < 0) return 21;
             if (memcmp(value, "two", 3) || lfs_file_close(&lfs, &file) < 0) return 22;
+            unsigned char padded[5] = {9, 9, 9, 9, 9}, short_value[2] = {9, 9}, missing[2] = {9, 9};
+            struct lfs_attr read_attrs[] = {
+                {.type = 7, .buffer = padded, .size = sizeof(padded)},
+                {.type = 7, .buffer = short_value, .size = sizeof(short_value)},
+                {.type = 8, .buffer = missing, .size = sizeof(missing)},
+            };
+            struct lfs_file_config read_config = {.attrs = read_attrs, .attr_count = 3};
+            if (lfs_file_opencfg(&lfs, &file, argv[2], LFS_O_RDONLY, &read_config) < 0) return 23;
+            if (memcmp(padded, "two\0\0", 5) || memcmp(short_value, "tw", 2) ||
+                    missing[0] != 9 || missing[1] != 9 || lfs_file_close(&lfs, &file) < 0) return 24;
         } else if (!strcmp(argv[1], "handles") || !strcmp(argv[1], "handles-sync") ||
                 !strcmp(argv[1], "handles-truncate")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_CREAT) < 0) return 16;
