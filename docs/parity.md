@@ -59,6 +59,8 @@ Its snapshot supplies the existing traversal APIs with both chains and cache
 overlays. The owner must use a unique nonzero incarnation for each registry,
 register every live chain and reservation, and invalidate allocator windows
 without resetting the allocation checkpoint whenever the registry changes.
+`with_snapshot::<N, _>` bounds chain scratch to `N` entries on the stack and
+allows reservation scratch to be reused between allocation and registration.
 Snapshots must be dropped before mutating the registry. Reservation failure,
 revision exhaustion, or an uncertain write requires poisoning and recovery.
 Publication and remount acknowledgments are caller obligations, not verified

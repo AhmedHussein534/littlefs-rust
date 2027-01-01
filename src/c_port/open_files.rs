@@ -118,6 +118,10 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.revision
     }
 
+    pub fn block_count(&self) -> u32 {
+        self.block_count
+    }
+
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -485,6 +489,127 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_scratch_can_be_reused_after_reserving_allocations() {
+        let mut files = [FileSlot::empty()];
+        let mut reservations = [ReservationSlot::empty(), ReservationSlot::empty()];
+        let mut file_cache = [0; 128];
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut registry = Registry::new(&mut files, &mut reservations, 16, 1).unwrap();
+        let id = registry
+            .register(identity(0), Cache::new(&mut file_cache))
+            .unwrap();
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let geometry = Geometry {
+            read_size: 16,
+            prog_size: 16,
+            cache_size: 128,
+        };
+        let mut io = BlockIo::new(&mut device, geometry).unwrap();
+        let mut rcache = Cache::new(&mut read);
+        let mut pcache = Cache::new(&mut program);
+        let commit = Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 0, None).unwrap();
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let directory = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        io.prog(
+            registry.cache_mut(id).unwrap(),
+            &mut rcache,
+            false,
+            11,
+            0,
+            &12u32.to_le_bytes(),
+        )
+        .unwrap();
+        registry
+            .set_chains(
+                id,
+                None,
+                Some(Chain {
+                    head: 11,
+                    size: 600,
+                }),
+            )
+            .unwrap();
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+        let mut reserved = [0; 2];
+        for expected in [2, 3] {
+            let block = registry
+                .with_snapshot::<1, _>(&mut reserved, |snapshot| {
+                    let traversal = FilesystemTraversal {
+                        disk_version: 0x0002_0001,
+                        in_flight: snapshot.chains,
+                        reserved: snapshot.reserved,
+                    };
+                    LookaheadAllocator::new(&mut lookahead, traversal).allocate(
+                        &mut io,
+                        &mut rcache,
+                        &directory,
+                    )
+                })
+                .unwrap();
+            assert_eq!(block, expected);
+            registry.reserve(id, block).unwrap();
+        }
+    }
+
+    #[test]
+    fn scoped_snapshot_capacity_and_callback_errors_do_not_modify_registry() {
+        let mut files = [FileSlot::empty()];
+        let mut reservations = [ReservationSlot::empty()];
+        let mut cache = [0; 128];
+        let mut registry = Registry::new(&mut files, &mut reservations, 16, 1).unwrap();
+        let id = registry
+            .register(identity(0), Cache::new(&mut cache))
+            .unwrap();
+        registry
+            .set_chains(id, Some(Chain { head: 4, size: 1 }), None)
+            .unwrap();
+        registry.reserve(id, 5).unwrap();
+        let revision = registry.revision();
+        let mut called = false;
+        let mut reserved = [77];
+        assert_eq!(
+            registry.with_snapshot::<0, _>(&mut reserved, |_| {
+                called = true;
+                Ok(())
+            }),
+            Err(Error::NoMemory)
+        );
+        assert!(!called);
+        assert_eq!(reserved, [77]);
+        assert_eq!(
+            registry.with_snapshot::<1, _>(&mut [], |_| {
+                called = true;
+                Ok(())
+            }),
+            Err(Error::NoMemory)
+        );
+        assert!(!called);
+        assert_eq!(
+            registry.with_snapshot::<1, ()>(&mut reserved, |_| Err(Error::Io)),
+            Err(Error::Io)
+        );
+        assert_eq!(registry.revision(), revision);
+        assert!(!registry.is_poisoned());
+        assert_eq!(registry.identity(id), Ok(Some(identity(0))));
+        assert_eq!(
+            registry.with_snapshot::<1, _>(&mut reserved, |snapshot| {
+                assert_eq!(snapshot.chains[0].head, 4);
+                assert_eq!(snapshot.reserved, &[5]);
+                Ok(())
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn capacity_fixups_publication_and_stale_ids_fail_closed() {
         let mut files = [FileSlot::empty(), FileSlot::empty()];
         let mut reservations = [ReservationSlot::empty()];
@@ -714,6 +839,27 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             chains: &chains[..chain_count],
             reserved: &reserved[..reserved_count],
         })
+    }
+
+    /// Borrow a snapshot only for a callback, allowing the registry and
+    /// reservation scratch to be reused immediately afterward. `N` is the
+    /// maximum number of dirty plus writing chains, allocated on the stack.
+    /// Callback errors leave the registry unchanged; the caller must poison it
+    /// if the callback made allocation or device state uncertain.
+    pub fn with_snapshot<const N: usize, R>(
+        &self,
+        reserved: &mut [u32],
+        callback: impl for<'a> FnOnce(Snapshot<'a, 'a>) -> Result<R>,
+    ) -> Result<R> {
+        let mut chains = [const {
+            InFlightChain {
+                head: 0,
+                size: 0,
+                pcache: None,
+            }
+        }; N];
+        let snapshot = self.snapshot(&mut chains, reserved)?;
+        callback(snapshot)
     }
 
     /// Discard mount-local records only after the device has been remounted
