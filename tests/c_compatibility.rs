@@ -2842,6 +2842,27 @@ fn update_orphan_share<D: BlockDevice>(device: &mut D) -> littlefs_rust::types::
     Ok(())
 }
 
+fn split_shared_root<D: BlockDevice>(device: &mut D) -> littlefs_rust::types::Result<()> {
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let root = metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0)?;
+    split_directory(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &root,
+        GlobalState::default(),
+        1,
+        [34, 35],
+        FILE_CONFIG,
+        0,
+    )?;
+    Ok(())
+}
+
 #[test]
 fn state_only_update_and_invalid_preflight() {
     let image = oracle("write", Some("alpha"), &c_format(), b"first");
@@ -2981,6 +3002,37 @@ fn c_reads_atomic_tail_and_state_transfer_at_all_commit_cuts() {
     }
     assert_eq!(mounted_state(&mut device), GlobalState::default());
     let append_fixture = device.as_bytes().to_vec();
+    let mut split_complete = RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &append_fixture).unwrap(),
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    split_shared_root(&mut split_complete).unwrap();
+    assert_eq!(
+        mounted_state(&mut split_complete.device),
+        GlobalState::default()
+    );
+    assert_eq!(
+        oracle("read", Some("alpha"), split_complete.device.as_bytes(), &[]),
+        b"first"
+    );
+    for torn in [false, true] {
+        for cut in 0..split_complete.operations {
+            let mut failed = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &append_fixture).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert!(split_shared_root(&mut failed).is_err());
+            assert_eq!(mounted_state(&mut failed.device), GlobalState::default());
+            assert_eq!(
+                oracle("read", Some("alpha"), failed.device.as_bytes(), &[]),
+                b"first"
+            );
+        }
+    }
     let mut dropped = MemoryBlockDevice::from_bytes(CONFIG, &append_fixture).unwrap();
     drop_empty_root_tail(&mut dropped).unwrap();
     assert_eq!(mounted_state(&mut dropped), GlobalState::default());
