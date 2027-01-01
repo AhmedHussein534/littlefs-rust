@@ -10,6 +10,8 @@ pub enum Error {
     IsDir,
     NotDir,
     NotEmpty,
+    BadFile,
+    Invalid,
     InvalidPath,
     NameTooLong,
     FileTooLarge,
@@ -47,8 +49,8 @@ impl CError {
         self as i32
     }
 
-    /// Converts only errors with a direct counterpart; Rust-specific errors
-    /// and C errors with no corresponding Rust variant remain distinguishable.
+    /// Converts C errors to their direct Rust counterparts. Rust-specific
+    /// errors remain distinguishable when converting in the other direction.
     pub const fn to_rust(self) -> Option<Error> {
         Some(match self {
             Self::Io => Error::Io,
@@ -56,14 +58,15 @@ impl CError {
             Self::NotFound => Error::NotFound,
             Self::AlreadyExists => Error::AlreadyExists,
             Self::NotDir => Error::NotDir,
-            Self::NotEmpty => Error::NotEmpty,
             Self::IsDir => Error::IsDir,
+            Self::NotEmpty => Error::NotEmpty,
+            Self::BadFile => Error::BadFile,
+            Self::Invalid => Error::Invalid,
             Self::FileTooLarge => Error::FileTooLarge,
             Self::NoSpace => Error::NoSpace,
             Self::NoMemory => Error::NoMemory,
             Self::NoAttribute => Error::NoAttribute,
             Self::NameTooLong => Error::NameTooLong,
-            Self::BadFile | Self::Invalid => return None,
         })
     }
 }
@@ -101,8 +104,10 @@ impl Error {
             Self::NotFound => CError::NotFound,
             Self::AlreadyExists => CError::AlreadyExists,
             Self::NotDir => CError::NotDir,
-            Self::NotEmpty => CError::NotEmpty,
             Self::IsDir => CError::IsDir,
+            Self::NotEmpty => CError::NotEmpty,
+            Self::BadFile => CError::BadFile,
+            Self::Invalid => CError::Invalid,
             Self::FileTooLarge => CError::FileTooLarge,
             Self::NoSpace => CError::NoSpace,
             Self::NoMemory => CError::NoMemory,

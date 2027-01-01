@@ -218,7 +218,9 @@ fn mounts_c_2_9_3_filesystem_with_directories() {
 #[test]
 fn mounted_c_image_supports_namespace_reads_and_live_traversal() {
     use littlefs_rust::c_port::{
-        allocator::{BlockTraversal, FilesystemTraversal},
+        allocator::{
+            BlockTraversal, BufferedFilesystemTraversal, FilesystemTraversal, TraversalPair,
+        },
         file::File,
         namespace::{EntryKind, Namespace},
     };
@@ -248,6 +250,11 @@ fn mounted_c_image_supports_namespace_reads_and_live_traversal() {
         Ok(6)
     );
     assert_eq!(&data, b"oracle");
+    let mut name = [0; 8];
+    let info = namespace
+        .stat_into(&mut io, &mut cache, b"/dir/data", &mut seed, &mut name)
+        .unwrap();
+    assert_eq!((info.name, info.size), (&b"data"[..], 6));
 
     let mut blocks = Vec::new();
     FilesystemTraversal::new(DISK_VERSION)
@@ -260,6 +267,23 @@ fn mounted_c_image_supports_namespace_reads_and_live_traversal() {
     blocks.dedup();
     assert!(root.pair.iter().all(|block| blocks.contains(block)));
     assert!(parent.pair.iter().all(|block| blocks.contains(block)));
+    let mut bitmap = [0; 2];
+    let mut pairs = [TraversalPair::default(); 8];
+    let mut buffered_blocks = Vec::new();
+    BufferedFilesystemTraversal {
+        disk_version: DISK_VERSION,
+        in_flight: &[],
+        reserved: &[],
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    }
+    .traverse(&mut io, &mut cache, &root, &mut |block| {
+        buffered_blocks.push(block);
+        Ok(())
+    })
+    .unwrap();
+    buffered_blocks.sort_unstable();
+    assert_eq!(buffered_blocks, blocks);
 }
 
 #[test]

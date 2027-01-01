@@ -4,9 +4,11 @@
 use littlefs_rust::{
     BlockDevice, Config, Error, SliceBlockDevice,
     c_port::{
-        BlockIo, Geometry,
+        BlockIo, Cache, Geometry,
+        allocator::{BufferedFilesystemTraversal, TraversalPair, count_live_blocks},
         config::Options,
         lifecycle::{self, Limits},
+        namespace::Namespace,
     },
 };
 
@@ -69,6 +71,36 @@ fn exercise() -> Result<(), Error> {
         &mut program_buffer,
     )?;
     if mounted.superblock.block_count != 4 {
+        return Err(Error::Corrupt);
+    }
+    let root = mounted.root;
+    let ns = Namespace {
+        root: root.pair,
+        disk_version: mounted.superblock.version,
+        global: Some(mounted.global_state),
+    };
+    let device = mounted.unmount();
+    let mut io = BlockIo::new(device, geometry)?;
+    let mut cache = Cache::new(&mut read_buffer);
+    let mut seed = 0;
+    let mut name = [0; 8];
+    if ns
+        .stat_into(&mut io, &mut cache, b"/", &mut seed, &mut name)?
+        .name
+        != b"/"
+    {
+        return Err(Error::Corrupt);
+    }
+    let mut bitmap = [0; 1];
+    let mut pairs = [TraversalPair::default(); 2];
+    let mut traversal = BufferedFilesystemTraversal {
+        disk_version: lifecycle::DISK_VERSION,
+        in_flight: &[],
+        reserved: &[],
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    if count_live_blocks(&mut traversal, &mut io, &mut cache, &root)? != 2 {
         return Err(Error::Corrupt);
     }
     Ok(())
