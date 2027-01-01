@@ -251,7 +251,9 @@ bounded check. C and Rust match for an injected second-block erase failure;
 torn programs and a previously renamed, dirty handle are also cross-read by C.
 For tested first- and second-block gap-fill erase failures, C and Rust stop at
 the old EOF or the completed-block boundary respectively, then retry from that
-cursor and preserve a second open snapshot.
+cursor and preserve a second open snapshot. A partial CTZ overwrite can also
+resume after a completed block: the original suffix remains pinned and is
+reconstructed on the next write, including after interrupted reconstruction.
 A data-device sync error before any metadata publication can be retried by
 calling sync again, as in C. A snapshot-publication failure can also be retried
 on a subsequent write when
@@ -259,7 +261,7 @@ a bounded remount preserves global state and all registered identities still
 resolve. Reservations and other handles remain pinned; this applies only after
 any preceding relocation or expansion completed successfully. C reads the
 result after tested program, erase, torn-program and sync failures. Failures
-during partial overwrite or incomplete inline-prefix conversion, or during
+during incomplete inline-prefix conversion, or during
 relocation and other
 identity-changing metadata operations remain poisoned; full C-style same-handle
 retry is not supported.
@@ -281,8 +283,9 @@ The C v2.9.3 source is explicit about several distinct failure paths:
   A subsequent successful write clears `LFS_F_ERRED`; C does **not** require
   a remount. Rust now retries completed CTZ append and gap-fill blocks in the
   tested cases, but its block-at-a-time buffering can expose a different partial
-  cursor from C's chunk and cache progress; retry after partial overwrite or an
-  incomplete inline-prefix conversion is still fail-closed.
+  cursor from C's chunk and cache progress; retry after an incomplete inline-prefix
+  conversion is still fail-closed. Overwrite suffix copying occurs during the
+  Rust write rather than C's later flush, so error timing can differ.
 - [`lfs_file_sync_`](../tests/c_oracle/littlefs/lfs.c#L3395-L3454) makes sync
   a successful no-op while `LFS_F_ERRED` is set. Flush and metadata-commit
   failures set it, but a failure in the data-device sync immediately before

@@ -240,6 +240,21 @@ int main(int argc, char **argv) {
             fault_tripped = 0;
             if (lfs_file_write(&lfs, &file, "tail", 4) != 4 || (file.flags & LFS_F_ERRED)) return 20;
             if (lfs_file_close(&lfs, &file) < 0) return 21;
+        } else if (!strcmp(argv[1], "overwrite-erase-retry")) {
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR) < 0) return 17;
+            fault_kind = 'e';
+            fault_at = 1;
+            fault_count = 0;
+            fault_tripped = 0;
+            uint8_t bytes[900];
+            memset(bytes, 'W', sizeof(bytes));
+            if (lfs_file_write(&lfs, &file, bytes, sizeof(bytes)) != LFS_ERR_IO ||
+                    !(file.flags & LFS_F_ERRED) || lfs_file_tell(&lfs, &file) != 512) return 19;
+            if (lfs_file_sync(&lfs, &file) < 0 || !(file.flags & LFS_F_ERRED)) return 20;
+            fault_kind = 0;
+            fault_tripped = 0;
+            if (lfs_file_write(&lfs, &file, "tail", 4) != 4 || (file.flags & LFS_F_ERRED)) return 21;
+            if (lfs_file_close(&lfs, &file) < 0) return 22;
         } else if (!strcmp(argv[1], "gap-erase-retry") ||
                 !strcmp(argv[1], "gap-first-erase-retry")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR) < 0) return 17;
