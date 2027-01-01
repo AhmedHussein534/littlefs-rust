@@ -78,6 +78,12 @@ When fixed-root compaction cannot erase/program/verify its target, Rust returns
 Wear-triggered relocation during this fallback, namespace active-append retry,
 and reference-update retry are not yet implemented.
 
+Discovered child relocation prepares a full referring parent by same-pair
+compaction before publishing the replacement, for both co-located and distinct
+predecessors. It still refuses parents requiring a split or wear relocation.
+C and Rust recover each tested interruption; a corrupt fixed-parent compaction
+target returns the same `NoSpace` result as the C oracle.
+
 C v2.9 `lfs_dir_relocatingcommit` falls back from an active append returning
 `LFS_ERR_CORRUPT` to `lfs_dir_splittingcompact`; `lfs_dir_compact` retries a
 corrupt inactive half on a new block, but explicitly returns `LFS_ERR_NOSPC`
