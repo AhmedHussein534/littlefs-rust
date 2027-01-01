@@ -98,8 +98,15 @@ has exactly two references: a parent entry and that same parent's soft tail.
 It commits the replacement first, then updates both references atomically in
 one parent append. The caller must validate uniqueness, reserve the replacement
 and exclude handles and writers; the operation fails closed if the parent
-needs compaction. After an error, remount before reclaiming blocks. Separate
-parent and predecessor pairs still require unsupported half-orphan recovery.
+needs compaction. After an error, remount before reclaiming blocks.
+
+`file::relocate_child_with_predecessor` supports a distinct parent and soft-tail
+predecessor under the same uniqueness, reservation and exclusion requirements.
+It preserves the child's tail and raw state share, marks a half-orphan with the
+parent update, then atomically updates the predecessor and clears the marker.
+The parent must be appendable. After any error remount and repair pending
+orphans before reclaiming blocks; general reference discovery, handle fixups
+and automatic relocation remain unsupported.
 
 `FileConfig::block_cycles` supplies the littlefs metadata wear interval;
 `metadata_relocation_due` reports the v2.9 revision trigger (excluding the
@@ -309,8 +316,8 @@ may encounter the same block again. Custom allocators must explicitly opt in via
 `BlockAllocator::retry_bad_block` and guarantee transaction-local uniqueness;
 the default, and standalone `ctz::write_new`/`write_new_from`, still fail
 closed. Source reads, other I/O errors, and sync failures are not retried.
-Metadata relocation remains blocked by missing automatic directory splitting,
-parent/predecessor updates, and mounted filesystem-wide recovery.
+Automatic metadata relocation remains blocked by missing directory splitting,
+reference discovery, handle fixups, and mounted filesystem-wide recovery.
 Lookahead allocation only provides rotating allocation windows, not a complete
 wear-leveling policy or a record of erase counts.
 

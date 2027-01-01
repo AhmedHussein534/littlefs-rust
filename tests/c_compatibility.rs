@@ -17,7 +17,8 @@ use littlefs_rust::{
         config::DISABLED,
         file::{
             File, FileConfig, commit_tail_and_state, drop_empty_segment,
-            relocate_child_in_parent_tail, relocate_hard_tail, split_directory,
+            relocate_child_in_parent_tail, relocate_child_with_predecessor, relocate_hard_tail,
+            split_directory,
         },
         file_handle::{DirectFileHandle, FileHandle, HandleTracker, OpenFlags, SeekFrom},
         lifecycle::{self, Limits, Options},
@@ -4150,6 +4151,305 @@ fn tracked_identities_follow_split_and_hard_tail_relocation() {
         oracle("read", Some("zulu"), failed.device.as_bytes(), &[]),
         b"last"
     );
+}
+
+fn distinct_predecessor_directories<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rc: &mut Cache<'_>,
+) -> littlefs_rust::types::Result<(
+    metadata::Directory,
+    metadata::Directory,
+    metadata::Directory,
+)> {
+    let root = metadata::fetch(io, rc, [0, 1], FILE_CONFIG.disk_version, &mut 0)?;
+    let predecessor = metadata::fetch(io, rc, root.tail, FILE_CONFIG.disk_version, &mut 0)?;
+    let child = metadata::fetch(io, rc, predecessor.tail, FILE_CONFIG.disk_version, &mut 0)?;
+    Ok((root, predecessor, child))
+}
+
+fn relocate_distinct_child<D: BlockDevice>(device: &mut D) -> littlefs_rust::types::Result<()> {
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let (parent, predecessor, child) = distinct_predecessor_directories(&mut io, &mut rc)?;
+    relocate_child_with_predecessor(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &parent,
+        1,
+        &predecessor,
+        &child,
+        GlobalState::default(),
+        60,
+        FILE_CONFIG,
+        0,
+    )?;
+    Ok(())
+}
+
+fn distinct_child_shared_image(image: &[u8]) -> Vec<u8> {
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let (parent, _, child) = distinct_predecessor_directories(&mut io, &mut rc).unwrap();
+    let delta = GlobalState {
+        tag: 0x1000_0000,
+        pair: [7, 8],
+    };
+    for directory in [&parent, &child] {
+        commit_tail_and_state(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            directory,
+            None,
+            None,
+            delta,
+            FILE_CONFIG,
+            0,
+        )
+        .unwrap();
+    }
+    drop(io);
+    device.as_bytes().to_vec()
+}
+
+#[test]
+fn distinct_parent_and_predecessor_relocate_and_recover_at_all_cuts() {
+    let base = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let base = oracle("mkdir", Some("other"), &base, &[]);
+    let base = oracle("write", Some("other/extra"), &base, b"keep");
+    let shared = distinct_child_shared_image(&base);
+    let mut full = MemoryBlockDevice::from_bytes(CONFIG, &base).unwrap();
+    let predecessor = {
+        let mut read = [0; 128];
+        let mut rc = Cache::new(&mut read);
+        let mut io = BlockIo::new(&mut full, GEOMETRY).unwrap();
+        distinct_predecessor_directories(&mut io, &mut rc)
+            .unwrap()
+            .1
+            .pair
+    };
+    fill_pair_tail(&mut full, predecessor, 480);
+    let full = full.as_bytes().to_vec();
+    for image in [&base, &shared, &full] {
+        assert_nested_readable(image);
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        relocate_distinct_child(&mut complete).unwrap();
+        assert_nested_readable(complete.device.as_bytes());
+        assert_eq!(
+            oracle("read", Some("other/extra"), complete.device.as_bytes(), &[]),
+            b"keep"
+        );
+        let updated = oracle("write", Some("dir/new"), complete.device.as_bytes(), b"new");
+        assert_nested_readable(&updated);
+        assert_eq!(oracle("read", Some("dir/new"), &updated, &[]), b"new");
+        let mut half_orphan_cuts = 0;
+        let mut half_orphan_fixture = None;
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(relocate_distinct_child(&mut failed).is_err());
+                let state = mounted_state(&mut failed.device);
+                assert!(
+                    state == GlobalState::default()
+                        || state
+                            == GlobalState {
+                                tag: 0x8000_0001,
+                                pair: [0, 0]
+                            },
+                    "cut {cut}, torn {torn}, state {state:?}"
+                );
+                half_orphan_cuts += usize::from(state.orphan_count() != 0);
+                if state.orphan_count() != 0 && half_orphan_fixture.is_none() {
+                    half_orphan_fixture = Some(failed.device.as_bytes().to_vec());
+                }
+                let c_repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                assert_nested_readable(&c_repaired);
+                assert_eq!(
+                    oracle("read", Some("other/extra"), &c_repaired, &[]),
+                    b"keep"
+                );
+                recovery::recover_orphans(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_nested_readable(failed.device.as_bytes());
+                assert_eq!(
+                    oracle("read", Some("other/extra"), failed.device.as_bytes(), &[]),
+                    b"keep"
+                );
+            }
+        }
+        assert!(half_orphan_cuts > 0);
+        let half_orphan = half_orphan_fixture.unwrap();
+        let mut repaired = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &half_orphan).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        recovery::recover_orphans(
+            &mut repaired,
+            recovery_options(),
+            &mut [0; 128],
+            &mut [0; 128],
+        )
+        .unwrap();
+        assert_nested_readable(repaired.device.as_bytes());
+        for torn in [false, true] {
+            for cut in 0..repaired.operations {
+                let mut interrupted = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &half_orphan).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(
+                    recovery::recover_orphans(
+                        &mut interrupted,
+                        recovery_options(),
+                        &mut [0; 128],
+                        &mut [0; 128]
+                    )
+                    .is_err()
+                );
+                recovery::recover_orphans(
+                    &mut interrupted.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_nested_readable(interrupted.device.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn distinct_relocation_rejects_bad_inputs_before_writing() {
+    let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let image = oracle("mkdir", Some("other"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    {
+        let mut read = [0; 128];
+        let mut prog = [0; 128];
+        let mut rc = Cache::new(&mut read);
+        let mut pc = Cache::new(&mut prog);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let (parent, predecessor, child) =
+            distinct_predecessor_directories(&mut io, &mut rc).unwrap();
+        assert_eq!(
+            relocate_child_with_predecessor(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &parent,
+                &child,
+                GlobalState::default(),
+                60,
+                FILE_CONFIG,
+                0
+            ),
+            Err(Error::InvalidConfig)
+        );
+        assert_eq!(
+            relocate_child_with_predecessor(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &predecessor,
+                &child,
+                GlobalState::default(),
+                predecessor.pair[0],
+                FILE_CONFIG,
+                0
+            ),
+            Err(Error::InvalidConfig)
+        );
+        let mut stale = child;
+        stale.revision = stale.revision.wrapping_add(1);
+        assert_eq!(
+            relocate_child_with_predecessor(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &predecessor,
+                &stale,
+                GlobalState::default(),
+                60,
+                FILE_CONFIG,
+                0
+            ),
+            Err(Error::InvalidConfig)
+        );
+        let limited = FileConfig {
+            metadata_max: Some(128),
+            ..FILE_CONFIG
+        };
+        assert_eq!(
+            relocate_child_with_predecessor(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &predecessor,
+                &child,
+                GlobalState::default(),
+                60,
+                limited,
+                0
+            ),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            relocate_child_with_predecessor(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &predecessor,
+                &child,
+                GlobalState {
+                    tag: 0x8000_0001,
+                    pair: [0, 0]
+                },
+                60,
+                FILE_CONFIG,
+                0
+            ),
+            Err(Error::Unsupported)
+        );
+    }
+    assert_eq!(device.as_bytes(), image);
 }
 
 #[test]
