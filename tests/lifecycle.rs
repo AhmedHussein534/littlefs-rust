@@ -363,6 +363,116 @@ fn managed_reads_keep_cursor_and_count_live_blocks_without_writes() {
 }
 
 #[test]
+fn tracked_mount_registers_and_closes_serialized_read_handles() {
+    use littlefs_rust::c_port::open_files::{FileSlot, ReservationSlot};
+
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let before = device.as_bytes().to_vec();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut first_cache = [0; 64];
+    let mut second_cache = [0; 64];
+    let mut files = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut mounted = lifecycle::mount_managed_tracked(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        1,
+    )
+    .unwrap();
+    assert_eq!(mounted.open_file_count(), Ok(0));
+    assert_eq!(mounted.stat(b"/dir/data").unwrap().size, 6);
+    {
+        let mut file = mounted.open_file(b"/dir/data", &mut first_cache).unwrap();
+        let mut out = [0; 6];
+        assert_eq!(file.read(&mut out), Ok(6));
+        assert_eq!(&out, b"oracle");
+    }
+    assert_eq!(mounted.open_file_count(), Ok(0));
+    {
+        let file = mounted.open_file(b"/dir/data", &mut second_cache).unwrap();
+        assert_eq!(file.size(), 6);
+    }
+    assert_eq!(mounted.open_file_count(), Ok(0));
+    let device = match mounted.try_unmount() {
+        Ok(device) => device,
+        Err(_) => panic!("closed read handles must permit unmount"),
+    };
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
+fn tracked_mount_rejects_leaked_handles_and_invalid_incarnations() {
+    use littlefs_rust::c_port::open_files::{FileSlot, ReservationSlot};
+
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut file_cache = [0; 64];
+    let mut second_cache = [0; 64];
+    let mut files = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    assert!(matches!(
+        lifecycle::mount_managed_tracked(
+            &mut device,
+            managed_options(),
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut files,
+            &mut reservations,
+            0,
+        ),
+        Err(Error::InvalidConfig)
+    ));
+    let mut mounted = lifecycle::mount_managed_tracked(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        2,
+    )
+    .unwrap();
+    let file = mounted.open_file(b"/dir/data", &mut file_cache).unwrap();
+    std::mem::forget(file);
+    assert_eq!(mounted.open_file_count(), Ok(1));
+    assert!(matches!(
+        mounted.open_file(b"/dir/data", &mut second_cache),
+        Err(Error::NoMemory)
+    ));
+    assert_eq!(mounted.open_file_count(), Ok(1));
+    let mounted = match mounted.try_unmount() {
+        Ok(_) => panic!("leaked handle must prevent unmount"),
+        Err(mounted) => mounted,
+    };
+    assert_eq!(mounted.open_file_count(), Ok(1));
+    drop(mounted);
+    assert!(matches!(
+        lifecycle::mount_managed_tracked(
+            &mut device,
+            managed_options(),
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut files,
+            &mut reservations,
+            3,
+        ),
+        Err(Error::InvalidConfig)
+    ));
+}
+
+#[test]
 fn managed_lookahead_scan_failure_requires_remount() {
     use std::{cell::Cell, rc::Rc};
 
@@ -1327,4 +1437,45 @@ fn autodetected_allocation_traversal_and_growth_stay_within_old_geometry() {
             .block_count,
         32
     );
+}
+
+#[test]
+fn superblock_upgrade_respects_detected_filesystem_boundary() {
+    use littlefs_rust::c_port::recovery;
+    let mut old = options();
+    old.disk_version = 0x0002_0000;
+    let mut small = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut small, old, &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut image = small.as_bytes().to_vec();
+    image.extend_from_slice(&[0xa5; 16 * 512]);
+    let mut device = MemoryBlockDevice::from_bytes(
+        Config {
+            block_count: 32,
+            ..CFG
+        },
+        &image,
+    )
+    .unwrap();
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    assert_eq!(
+        recovery::upgrade_superblock(&mut device, options(), &mut read, &mut prog),
+        Err(Error::InvalidConfig)
+    );
+    assert_eq!(device.as_bytes(), image);
+    {
+        let mounted =
+            lifecycle::mount_with_block_count(&mut device, options(), 0, &mut read, &mut prog)
+                .unwrap();
+        let mut bounded = mounted.unmount_bounded();
+        recovery::upgrade_superblock(&mut bounded, options(), &mut read, &mut prog).unwrap();
+        assert_eq!(
+            lifecycle::mount(&mut bounded, options(), &mut read, &mut prog)
+                .unwrap()
+                .superblock
+                .version,
+            DISK_VERSION
+        );
+    }
+    assert_eq!(&device.as_bytes()[16 * 512..], &image[16 * 512..]);
 }

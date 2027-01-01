@@ -1376,7 +1376,7 @@ fn directory_removal_requires_direct_predecessor() {
     ));
     assert!(matches!(
         mutation::rename(
-            &ns, &mut io, &mut pc, &mut rc, b"b", b"a/moved", FC, &mut seed, &mut alloc
+            &ns, &mut io, &mut pc, &mut rc, b"b", b"b/moved", FC, &mut seed, &mut alloc
         ),
         Err(Error::Unsupported)
     ));
@@ -1394,6 +1394,198 @@ fn directory_removal_requires_direct_predecessor() {
         &ns, &mut io, &mut pc, &mut rc, b"a", FC, &mut seed, &mut alloc,
     )
     .unwrap();
+}
+
+#[test]
+fn replaces_empty_directory_when_parent_is_predecessor() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    for path in [b"src", b"dst"] {
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, path, FC, &mut 0, &mut alloc).unwrap();
+    }
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"src/file",
+        b"data",
+        &mut [0; 128],
+        FC,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::rename(
+        &ns, &mut io, &mut pc, &mut rc, b"src", b"dst", FC, &mut 0, &mut alloc,
+    )
+    .unwrap();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"src", &mut 0),
+        Err(Error::NotFound)
+    ));
+    let entry = ns.resolve(&mut io, &mut rc, b"dst/file", &mut 0).unwrap();
+    let dir = entry.parent.unwrap();
+    let file = File::open(&mut io, &mut rc, &dir, ns.global, entry.id).unwrap();
+    let mut data = [0; 4];
+    file.read_at(&mut io, &mut rc, &dir, 0, &mut data).unwrap();
+    assert_eq!(&data, b"data");
+}
+
+#[test]
+fn removes_empty_directory_from_last_split_parent_segment_atomically() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, b"z", FC, &mut 0, &mut alloc).unwrap();
+    for name in [b"a", b"y"] {
+        mutation::create(
+            &ns,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            name,
+            b"data",
+            &mut [0; 128],
+            FC,
+            &mut 0,
+            &mut alloc,
+        )
+        .unwrap();
+    }
+    let root = metadata::fetch(&mut io, &mut rc, ns.root, FC.disk_version, &mut 0).unwrap();
+    let z = metadata::lookup_name_chain(
+        &mut io,
+        &mut rc,
+        &root,
+        ns.global,
+        b"z",
+        FC.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    let (_, tail) = littlefs_rust::c_port::file::split_directory(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &root,
+        GlobalState::default(),
+        z.id - 1,
+        [50, 51],
+        FC,
+        0,
+    )
+    .unwrap();
+    assert!(tail.count >= 2);
+    mutation::remove(&ns, &mut io, &mut pc, &mut rc, b"z", FC, &mut 0, &mut alloc).unwrap();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"z", &mut 0),
+        Err(Error::NotFound)
+    ));
+    assert!(ns.resolve(&mut io, &mut rc, b"y", &mut 0).is_ok());
+}
+
+#[test]
+fn cross_pair_directory_move_preserves_children_and_rejects_descendants() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    for path in [b"src".as_slice(), b"dst", b"src/tree", b"src/tree/child"] {
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, path, FC, &mut 0, &mut alloc).unwrap();
+    }
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"src/tree/child/file",
+        b"data",
+        &mut [0; 128],
+        FC,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    assert!(matches!(
+        mutation::rename(
+            &ns,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            b"src/tree",
+            b"src/tree/child/loop",
+            FC,
+            &mut 0,
+            &mut alloc,
+        ),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        mutation::rename(
+            &ns,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            b"src/tree",
+            b"dst/missing/../tree",
+            FC,
+            &mut 0,
+            &mut alloc,
+        ),
+        Err(Error::Unsupported)
+    ));
+    mutation::rename(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"src/tree",
+        b"dst/tree",
+        FC,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"src/tree", &mut 0),
+        Err(Error::NotFound)
+    ));
+    let entry = ns
+        .resolve(&mut io, &mut rc, b"dst/tree/child/file", &mut 0)
+        .unwrap();
+    let dir = entry.parent.unwrap();
+    let file = File::open(&mut io, &mut rc, &dir, ns.global, entry.id).unwrap();
+    let mut data = [0; 4];
+    file.read_at(&mut io, &mut rc, &dir, 0, &mut data).unwrap();
+    assert_eq!(&data, b"data");
 }
 
 struct CutDevice {

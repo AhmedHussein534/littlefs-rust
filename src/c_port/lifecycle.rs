@@ -493,14 +493,15 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
             }
             let parent = entry.parent.ok_or(Error::Corrupt)?;
             let file = File::open(io, cache, &parent, namespace.global, entry.id)?;
-            Ok((parent, file))
+            Ok((parent, file, entry.id))
         });
         self.mounted.seed = seed;
-        let (directory, file) = result?;
+        let (directory, file, id) = result?;
         Ok(ManagedFile {
             mounted: self,
             directory,
             file,
+            id,
             position: 0,
         })
     }
@@ -553,6 +554,7 @@ pub struct ManagedFile<'m, 'a, D: BlockDevice> {
     mounted: &'m mut Managed<'a, D>,
     directory: Directory,
     file: super::file::File,
+    id: u16,
     position: u32,
 }
 
@@ -653,4 +655,135 @@ pub fn mount_managed_with_block_count<'a, D: BlockDevice>(
         _program: program,
         _lookahead: lookahead,
     })
+}
+
+/// Read-only managed mount that owns its open-file registry and slot storage.
+///
+/// The registry is private and cannot authorize writes. Read handles register
+/// their metadata identity and cache until close. Leaking a handle prevents
+/// unmount, because its slot cannot be assumed closed.
+pub struct TrackedManaged<'device, 'slots, 'cache, D: BlockDevice> {
+    managed: Managed<'device, D>,
+    registry: super::open_files::Registry<'slots, 'cache>,
+}
+
+impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
+    /// Inspect mount information without bypassing tracked handle creation.
+    pub fn managed(&self) -> &Managed<'device, D> {
+        &self.managed
+    }
+
+    /// Number of registered handles, or an error if the registry is poisoned.
+    pub fn open_file_count(&self) -> Result<usize> {
+        Ok(self.registry.identities()?.count())
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn stat(&mut self, path: &[u8]) -> Result<super::namespace::Info> {
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        self.managed.stat(path)
+    }
+
+    /// Open a serialized read-only handle with a caller-provided file cache.
+    /// The cache stays borrowed by the registry for the mount's slot lifetime.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_file<'handle>(
+        &'handle mut self,
+        path: &[u8],
+        cache: &'cache mut [u8],
+    ) -> Result<TrackedManagedFile<'handle, 'device, 'slots, 'cache, D>> {
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        if cache.len() != self.managed.config.geometry().cache_size {
+            return Err(Error::InvalidConfig);
+        }
+        let file = self.managed.open_file(path)?;
+        let id = self.registry.register(
+            super::open_files::Identity {
+                pair: file.directory.pair,
+                id: file.id,
+            },
+            Cache::new(cache),
+        )?;
+        Ok(TrackedManagedFile {
+            file,
+            registry: &mut self.registry,
+            id,
+        })
+    }
+
+    /// Unmount only when all registered read handles have been closed.
+    /// An error returns the still-owned mount, including its registry.
+    pub fn try_unmount(self) -> core::result::Result<&'device mut D, Self> {
+        let clear = self
+            .registry
+            .identities()
+            .map(|mut files| files.next().is_none())
+            .unwrap_or(false);
+        if !clear {
+            return Err(self);
+        }
+        Ok(self.managed.unmount())
+    }
+}
+
+/// A read-only file registered for the lifetime of its exclusive mount borrow.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub struct TrackedManagedFile<'handle, 'device, 'slots, 'cache, D: BlockDevice> {
+    file: ManagedFile<'handle, 'device, D>,
+    registry: &'handle mut super::open_files::Registry<'slots, 'cache>,
+    id: super::open_files::FileId,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<D: BlockDevice> TrackedManagedFile<'_, '_, '_, '_, D> {
+    pub fn size(&self) -> u32 {
+        self.file.size()
+    }
+
+    pub fn tell(&self) -> u32 {
+        self.file.tell()
+    }
+
+    pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
+        self.file.seek(offset, whence)
+    }
+
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        self.file.read(out)
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<D: BlockDevice> Drop for TrackedManagedFile<'_, '_, '_, '_, D> {
+    fn drop(&mut self) {
+        if self.registry.unregister(self.id).is_err() {
+            self.registry.poison();
+        }
+    }
+}
+
+/// Create a read-only tracked mount with fresh caller-owned registry slots.
+///
+/// `incarnation` must be nonzero and never reused by the filesystem's mount
+/// owner, including after failed attempts and remounts. This does not perform
+/// recovery or make writable operations safe.
+pub fn mount_managed_tracked<'device, 'slots, 'cache, D: BlockDevice>(
+    device: &'device mut D,
+    options: config::Options,
+    read: &'device mut [u8],
+    program: &'device mut [u8],
+    lookahead: &'device mut [u8],
+    files: &'slots mut [super::open_files::FileSlot<'cache>],
+    reservations: &'slots mut [super::open_files::ReservationSlot],
+    incarnation: u64,
+) -> Result<TrackedManaged<'device, 'slots, 'cache, D>> {
+    let block_count =
+        u32::try_from(device.config().block_count).map_err(|_| Error::InvalidConfig)?;
+    let registry = super::open_files::Registry::new(files, reservations, block_count, incarnation)?;
+    let managed = mount_managed(device, options, read, program, lookahead)?;
+    Ok(TrackedManaged { managed, registry })
 }
