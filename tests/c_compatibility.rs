@@ -2761,6 +2761,8 @@ fn c_and_rust_stateful_file_sequence_agrees() {
 
 #[test]
 fn managed_read_retries_failed_ctz_read_on_c_image() {
+    use littlefs_rust::c_port::open_files::{FileSlot, ReservationSlot};
+
     struct FaultyRead<'a> {
         inner: MemoryBlockDevice,
         fail: &'a Cell<bool>,
@@ -2799,6 +2801,10 @@ fn managed_read_retries_failed_ctz_read_on_c_image() {
     let mut read = [0; 128];
     let mut program = [0; 128];
     let mut lookahead = [0; 8];
+    let mut file_cache = [0; 128];
+    let mut second_file_cache = [0; 128];
+    let mut files = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
     let options = littlefs_rust::c_port::config::Options {
         geometry: GEOMETRY,
         lookahead_size: 8,
@@ -2811,23 +2817,35 @@ fn managed_read_retries_failed_ctz_read_on_c_image() {
         inline_max: 0,
         disk_version: 0,
     };
-    let mut mounted = lifecycle::mount_managed(
+    let mut mounted = lifecycle::mount_managed_tracked(
         &mut device,
         options,
         &mut read,
         &mut program,
         &mut lookahead,
+        &mut files,
+        &mut reservations,
+        1,
     )
     .unwrap();
-    let mut file = mounted.open_file(b"/record").unwrap();
+    let mut file = mounted.open_file(b"/record", &mut file_cache).unwrap();
     let mut actual = vec![0; expected.len()];
+    fail.set(true);
+    assert_eq!(file.read(&mut actual), Err(Error::Io));
+    assert_eq!(file.tell(), 0);
+    drop(file);
+    assert_eq!(mounted.open_file_count(), Ok(0));
+    let mut file = mounted
+        .open_file(b"/record", &mut second_file_cache)
+        .unwrap();
     fail.set(true);
     assert_eq!(file.read(&mut actual), Err(Error::Io));
     assert_eq!(file.tell(), 0);
     assert_eq!(file.read(&mut actual), Ok(expected.len()));
     assert_eq!(actual, expected);
     drop(file);
-    mounted.unmount();
+    assert_eq!(mounted.open_file_count(), Ok(0));
+    assert!(mounted.try_unmount().is_ok());
     assert_eq!(device.inner.as_bytes(), image);
 }
 
