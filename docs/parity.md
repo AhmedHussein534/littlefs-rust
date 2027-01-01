@@ -88,9 +88,9 @@ keep deleted files detached, and atomically publish configured attributes with
 data. Callers must use tracked namespace operations through `with_write`,
 provide complete traversal scratch, close every handle, and not mutate through
 untracked APIs. Buffered files must fit their caller-owned buffers. `open_append_file` also
-supports existing CTZ files and empty inline files without a whole-file buffer;
-writable opens require APPEND. It does not support creating files, nonempty
-inline conversion, overwrite, truncate, configured attributes, or full C error
+supports existing CTZ files, empty inline files and tracked creation without a whole-file buffer;
+writable opens require APPEND. It does not support nonempty inline conversion, overwrite, truncate,
+configured attributes, or full C error
 semantics. CTZ source snapshots are pinned and unpublished blocks are reserved
 until sync or close. Automatic metadata relocation and full C parity remain absent.
 Do not use separate untracked low-level mutation APIs concurrently with a handle.
