@@ -661,19 +661,37 @@ impl File {
         let split = choice.ok_or(Error::NoSpace)?.1;
         allocate.begin()?;
         let result = (|| {
-            let a = allocate.allocate(io, rcache, &current)?;
-            let b = allocate.allocate(io, rcache, &current)?;
-            let (head, tail) = split_directory(
-                io,
-                pcache,
-                rcache,
-                &current,
-                global,
-                split,
-                [a, b],
-                config,
-                seed,
-            )?;
+            let (head, tail) = loop {
+                let a = allocate.allocate(io, rcache, &current)?;
+                let b = allocate.allocate(io, rcache, &current)?;
+                let mut attempt = super::allocator::MetadataAttempt::new(&mut *io.device, [a, b]);
+                let outcome = {
+                    let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                    split_directory(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        &current,
+                        global,
+                        split,
+                        [a, b],
+                        config,
+                        seed,
+                    )
+                };
+                match outcome {
+                    Ok(pair) => break pair,
+                    Err(Error::Corrupt)
+                        if attempt.can_retry()
+                            && allocate.retry_bad_block(a)
+                            && allocate.retry_bad_block(b) =>
+                    {
+                        pcache.zero();
+                        rcache.drop_contents();
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             let (selected, id) = if found.id < split {
                 (head, found.id)
             } else {

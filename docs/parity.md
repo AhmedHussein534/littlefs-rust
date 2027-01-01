@@ -66,6 +66,11 @@ targets that fail erase, program or verification with `Corrupt` are retried on
 a fresh allocation while retaining prior attempts in the lookahead checkpoint;
 once another reference pair is touched, or a different block or sync fails, the
 operation fails closed. C and Rust recovery are tested across interrupted retry.
+Mounted file creation also retries an unpublished split pair after corrupt erase,
+program or verification when its allocator retains all attempted blocks. Once the
+old head is touched, or another block or sync fails, the operation fails closed.
+C and Rust recover each tested interrupted split retry. Explicit split primitives
+and custom allocators that do not opt in still do not retry.
 Not all mounted/path commits are routed here, and root expansion remains absent.
 Unsupported and ambiguous topology remains fail-closed.
 
