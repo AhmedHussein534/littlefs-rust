@@ -121,7 +121,7 @@ impl Superblock {
     }
 }
 
-fn validate<D: BlockDevice>(
+pub(super) fn validate<D: BlockDevice>(
     device: &mut D,
     options: Options,
     read: &[u8],
