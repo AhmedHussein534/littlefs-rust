@@ -5,8 +5,9 @@
 
 //! Formatting and read-only mounting of littlefs v2 metadata.
 //!
-//! Managed mounts retain caller-provided caches and lookahead state, but do
-//! not provide mounted writes, recovery, or open-file tracking.
+//! Managed mounts retain caller-provided caches and lookahead state. Path
+//! reads and serialized read handles are available when allocation is enabled;
+//! mounted writes and recovery are not yet supported.
 
 use super::{
     BlockIo, Cache, Geometry,
@@ -407,9 +408,138 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
         result
     }
 
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    fn namespace(&self) -> Result<super::namespace::Namespace> {
+        self.mounted.global_state.require_no_pending_state()?;
+        Ok(super::namespace::Namespace {
+            root: self.mounted.root.pair,
+            disk_version: self.mounted.superblock.version,
+            global: Some(self.mounted.global_state),
+        })
+    }
+
+    /// Resolve a path using this mount's cache and retained scan seed.
+    /// Pending global state is rejected; this does not perform recovery.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn stat(&mut self, path: &[u8]) -> Result<super::namespace::Info> {
+        let namespace = self.namespace()?;
+        let mut seed = self.mounted.seed;
+        let result = self.with_read(|io, cache| namespace.stat(io, cache, path, &mut seed));
+        self.mounted.seed = seed;
+        result
+    }
+
+    /// Open a serialized read-only file handle. Its exclusive borrow prevents
+    /// other managed operations until it is dropped.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_file<'m>(&'m mut self, path: &[u8]) -> Result<ManagedFile<'m, 'a, D>> {
+        use super::{file::File, namespace::EntryKind};
+
+        let namespace = self.namespace()?;
+        let mut seed = self.mounted.seed;
+        let result = self.with_read(|io, cache| {
+            let entry = namespace.resolve(io, cache, path, &mut seed)?;
+            if entry.kind != EntryKind::File {
+                return Err(Error::IsDir);
+            }
+            let parent = entry.parent.ok_or(Error::Corrupt)?;
+            let file = File::open(io, cache, &parent, namespace.global, entry.id)?;
+            Ok((parent, file))
+        });
+        self.mounted.seed = seed;
+        let (directory, file) = result?;
+        Ok(ManagedFile {
+            mounted: self,
+            directory,
+            file,
+            position: 0,
+        })
+    }
+
+    /// Count reachable blocks on a stable, clean mount. This diagnostic is not
+    /// an allocator reservation and does not authorize writable operations.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn live_block_count(&mut self) -> Result<u32> {
+        use super::allocator::{FilesystemTraversal, count_live_blocks};
+
+        self.namespace()?;
+        let root = self.mounted.root;
+        let mut traversal = FilesystemTraversal::new(self.mounted.superblock.version);
+        self.with_read(|io, cache| count_live_blocks(&mut traversal, io, cache, &root))
+    }
+
+    /// Populate the retained lookahead window from the current stable image.
+    /// This performs no allocation or writes. A scan failure poisons the window
+    /// until remount; it does not establish writable-mount safety.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn prepare_lookahead(&mut self) -> Result<()> {
+        use super::allocator::{BlockTraversal, FilesystemTraversal};
+
+        self.namespace()?;
+        let root = self.mounted.root;
+        let mut traversal = FilesystemTraversal::new(self.mounted.superblock.version);
+        let block_count = self.mounted.superblock.block_count;
+        self.read.zero();
+        let mut device = super::read_only::ReadOnly::new(&*self.mounted.device);
+        let mut io = BlockIo::new(&mut device, self.config.geometry())?;
+        let result = self._lookahead.populate(block_count, |visit| {
+            traversal.traverse(&mut io, &mut self.read, &root, visit)
+        });
+        self.read.zero();
+        result
+    }
+
     /// Release the device and all working buffers without syncing, as in C.
     pub fn unmount(self) -> &'a mut D {
         self.mounted.unmount()
+    }
+}
+
+/// Read-only, cursor-bearing file bound to a managed mount.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub struct ManagedFile<'m, 'a, D: BlockDevice> {
+    mounted: &'m mut Managed<'a, D>,
+    directory: Directory,
+    file: super::file::File,
+    position: u32,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<D: BlockDevice> ManagedFile<'_, '_, D> {
+    pub fn size(&self) -> u32 {
+        self.file.size()
+    }
+
+    pub fn tell(&self) -> u32 {
+        self.position
+    }
+
+    /// Change the cursor, allowing seeks past EOF up to the mounted file limit.
+    pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
+        use super::file_handle::SeekFrom;
+        let base = match whence {
+            SeekFrom::Start => 0,
+            SeekFrom::Current => i64::from(self.position),
+            SeekFrom::End => i64::from(self.file.size()),
+        };
+        let position = base + i64::from(offset);
+        if position < 0 || position > i64::from(self.mounted.limits().file_max) {
+            return Err(Error::OutOfBounds);
+        }
+        self.position = position as u32;
+        Ok(self.position)
+    }
+
+    /// Read at the cursor. An error leaves the cursor unchanged.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        let file = self.file;
+        let directory = self.directory;
+        let position = self.position;
+        let count = self
+            .mounted
+            .with_read(|io, cache| file.read_at(io, cache, &directory, position as usize, out))?;
+        self.position += count as u32;
+        Ok(count)
     }
 }
 

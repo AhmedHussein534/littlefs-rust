@@ -263,6 +263,125 @@ fn mounted_c_image_supports_namespace_reads_and_live_traversal() {
 }
 
 #[test]
+fn managed_reads_keep_cursor_and_count_live_blocks_without_writes() {
+    use littlefs_rust::c_port::{file_handle::SeekFrom, namespace::EntryKind};
+
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let before = device.as_bytes().to_vec();
+    let expected = admin::size(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut bitmap = [0; 8];
+    let mut mounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap();
+    assert_eq!(mounted.live_block_count(), Ok(expected));
+    assert_eq!(mounted.prepare_lookahead(), Ok(()));
+    assert_eq!(mounted.prepare_lookahead(), Ok(()));
+    let info = mounted.stat(b"/dir/data").unwrap();
+    assert_eq!(info.kind, EntryKind::File);
+    assert_eq!(info.size, 6);
+    assert!(matches!(mounted.open_file(b"/dir"), Err(Error::IsDir)));
+    assert!(matches!(
+        mounted.open_file(b"/missing"),
+        Err(Error::NotFound)
+    ));
+    {
+        let mut file = mounted.open_file(b"/dir/data").unwrap();
+        assert_eq!(file.size(), 6);
+        let mut out = [0; 4];
+        assert_eq!(file.read(&mut out), Ok(4));
+        assert_eq!(&out, b"orac");
+        assert_eq!(file.tell(), 4);
+        assert_eq!(file.seek(-2, SeekFrom::Current), Ok(2));
+        assert_eq!(file.read(&mut out), Ok(4));
+        assert_eq!(&out, b"acle");
+        assert_eq!(file.seek(-7, SeekFrom::End), Err(Error::OutOfBounds));
+        assert_eq!(file.tell(), 6);
+        assert_eq!(file.seek(3, SeekFrom::End), Ok(9));
+        assert_eq!(file.read(&mut out), Ok(0));
+        assert_eq!(file.tell(), 9);
+    }
+    assert_eq!(mounted.live_block_count(), Ok(expected));
+    assert_eq!(mounted.unmount().as_bytes(), before);
+}
+
+#[test]
+fn managed_lookahead_scan_failure_requires_remount() {
+    use std::{cell::Cell, rc::Rc};
+
+    struct FaultyRead {
+        inner: MemoryBlockDevice,
+        fail: Rc<Cell<bool>>,
+    }
+    impl BlockDevice for FaultyRead {
+        fn config(&self) -> Config {
+            self.inner.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<(), Error> {
+            if self.fail.get() {
+                Err(Error::Io)
+            } else {
+                self.inner.read(block, off, out)
+            }
+        }
+        fn prog(&mut self, _: u32, _: usize, _: &[u8]) -> Result<(), Error> {
+            panic!("managed operations must not program")
+        }
+        fn erase(&mut self, _: u32) -> Result<(), Error> {
+            panic!("managed operations must not erase")
+        }
+    }
+
+    let fail = Rc::new(Cell::new(false));
+    let mut device = FaultyRead {
+        inner: MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap(),
+        fail: fail.clone(),
+    };
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut bitmap = [0; 8];
+    let mut mounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap();
+    fail.set(true);
+    assert_eq!(mounted.prepare_lookahead(), Err(Error::Io));
+    fail.set(false);
+    assert_eq!(mounted.prepare_lookahead(), Err(Error::Corrupt));
+    assert!(mounted.stat(b"/dir/data").is_ok());
+    {
+        let mut file = mounted.open_file(b"/dir/data").unwrap();
+        let mut out = [0; 6];
+        fail.set(true);
+        assert_eq!(file.read(&mut out), Err(Error::Io));
+        assert_eq!(file.tell(), 0);
+        fail.set(false);
+        assert_eq!(file.read(&mut out), Ok(6));
+        assert_eq!(&out, b"oracle");
+    }
+    mounted.unmount();
+    let mut mounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap();
+    assert_eq!(mounted.prepare_lookahead(), Ok(()));
+}
+
+#[test]
 fn formats_remounts_and_recovers_one_damaged_half() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
@@ -476,7 +595,7 @@ fn mount_reports_pending_global_state() {
     let mut read = [0; 64];
     let mut program = [0; 64];
     let mut bitmap = [0; 8];
-    let mounted = lifecycle::mount_managed(
+    let mut mounted = lifecycle::mount_managed(
         &mut device,
         managed_options(),
         &mut read,
@@ -489,6 +608,10 @@ fn mount_reports_pending_global_state() {
         mounted.global_state().require_no_pending_state(),
         Err(Error::Unsupported)
     );
+    assert_eq!(mounted.stat(b"/"), Err(Error::Unsupported));
+    assert!(matches!(mounted.open_file(b"/"), Err(Error::Unsupported)));
+    assert_eq!(mounted.live_block_count(), Err(Error::Unsupported));
+    assert_eq!(mounted.prepare_lookahead(), Err(Error::Unsupported));
     mounted.unmount();
     let before = device.as_bytes().to_vec();
     assert_eq!(
