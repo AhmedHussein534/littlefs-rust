@@ -78,7 +78,7 @@ fn validate_metadata_changes(changes: &[MetadataChange], block_count: u32) -> Re
                 valid_pair(pair, block_count)
                     && valid_pair(tail, block_count)
                     && !overlaps(pair, tail)
-                    && at > 0
+                    && (at > 0 || same_pair(pair, [0, 1]))
                     && at < 0x3ff
             }
             MetadataChange::Relocate { from, to } => {
@@ -374,6 +374,12 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .ok_or(Error::BadFile)
     }
 
+    /// Validate ownership without making a poisoned registry usable again.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn contains_file(&self, id: FileId) -> bool {
+        self.index(id).is_ok()
+    }
+
     fn valid_identity(&self, identity: Identity) -> bool {
         identity.pair[0] < self.block_count
             && identity.pair[1] < self.block_count
@@ -461,6 +467,33 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             }
         }
         Ok(())
+    }
+
+    // Guard a second operation after an earlier commit has changed topology.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn after_metadata_commit<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        struct Guard<'a, 'slots, 'cache> {
+            registry: &'a mut Registry<'slots, 'cache>,
+            complete: bool,
+        }
+        impl Drop for Guard<'_, '_, '_> {
+            fn drop(&mut self) {
+                if !self.complete {
+                    self.registry.poison();
+                }
+            }
+        }
+        self.check()?;
+        let mut guard = Guard {
+            registry: self,
+            complete: false,
+        };
+        let value = operation(guard.registry)?;
+        guard.complete = true;
+        Ok(value)
     }
 
     /// Execute a metadata transaction and atomically apply its identity effects.

@@ -45,7 +45,7 @@ pub trait BlockAllocator<D: BlockDevice> {
         directory: &Directory,
     ) -> Result<u32>;
 
-    /// Permit retry after corruption of a freshly allocated data block.
+    /// Permit retry after corruption of an unpublished freshly allocated block.
     ///
     /// Returning true promises that this and all other allocations in the
     /// transaction cannot be returned again before publication or failure.
@@ -695,6 +695,364 @@ fn commit_lookahead(lookahead: &mut Lookahead<'_>) {
     }
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+struct MetadataSnapshotAllocator<'a, 'window, 'slots, 'cache, 'scratch, const N: usize> {
+    lookahead: &'a mut Lookahead<'window>,
+    registry: &'a Registry<'slots, 'cache>,
+    scratch: &'a mut RegisteredTraversalScratch<'scratch>,
+    version: u32,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<D: BlockDevice, const N: usize> BlockAllocator<D>
+    for MetadataSnapshotAllocator<'_, '_, '_, '_, '_, N>
+{
+    fn allocate(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        cache: &mut Cache<'_>,
+        directory: &Directory,
+    ) -> Result<u32> {
+        allocate_from_registry_snapshot::<N, D>(
+            io,
+            cache,
+            directory,
+            self.version,
+            self.lookahead,
+            self.registry,
+            self.scratch,
+        )
+    }
+
+    fn retry_bad_block(&mut self, _block: u32) -> bool {
+        !self.lookahead.failed
+    }
+
+    fn committed(&mut self) {
+        commit_lookahead(self.lookahead);
+    }
+
+    fn failed(&mut self) {
+        self.lookahead.failed = true;
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn create_file_with_split<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    head: &Directory,
+    global: metadata::GlobalState,
+    name: &[u8],
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<TrackedMutations<(Directory, file::File)>> {
+    let result = registry.metadata_reported_transaction(|registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        file::File::create_in_chain_with_split_reported(
+            io,
+            pcache,
+            rcache,
+            head,
+            global,
+            name,
+            &[],
+            &mut [],
+            config,
+            seed,
+            allocator,
+        )
+    });
+    match result {
+        Ok((value, changes)) => Ok(TrackedMutations { value, changes }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Check C's fixed-superblock expansion trigger and free-space threshold.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn root_expansion_due<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    root: &Directory,
+    config: FileConfig,
+    registry: &Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<bool> {
+    if !(root.pair == [0, 1] || root.pair == [1, 0]) || config.block_cycles < 0 {
+        return Ok(false);
+    }
+    if config.block_cycles == 0 {
+        return Err(Error::InvalidConfig);
+    }
+    let period = ((config.block_cycles as u32) + 1) | 1;
+    if root.revision.wrapping_add(1) % period != 0 {
+        return Ok(false);
+    }
+    let count = registry.block_count();
+    let live = registry.with_snapshot::<N, _>(scratch.reserved, |snapshot| {
+        let mut traversal = BufferedFilesystemTraversal {
+            disk_version: config.disk_version,
+            in_flight: snapshot.chains,
+            reserved: snapshot.reserved,
+            bitmap: scratch.bitmap,
+            pairs: scratch.pairs,
+        };
+        count_live_blocks(&mut traversal, io, rcache, root)
+    })?;
+    let free = count.checked_sub(live).ok_or(Error::Corrupt)?;
+    Ok(free > count / 8 && free >= 2)
+}
+
+/// Expand the fixed root using registered allocation and identity fixups.
+/// The caller must refresh its mounted root after this transaction.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub fn expand_root_registered<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    root: &Directory,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    if !(root.pair == [0, 1] || root.pair == [1, 0]) {
+        return Err(Error::Unsupported);
+    }
+    let result = registry.metadata_reported_transaction(|registry| {
+        loop {
+            let first = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                root,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let second = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                root,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let pair = [first, second];
+            let mut attempt = MetadataAttempt::new(&mut *io.device, pair);
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                file::expand_root(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    root,
+                    global,
+                    pair,
+                    config,
+                    seed,
+                )
+            };
+            match outcome {
+                Err(Error::Corrupt) if attempt.can_retry() => {
+                    pcache.zero();
+                    rcache.drop_contents();
+                }
+                Err(error) => return Err(error),
+                Ok(value) => {
+                    let change = MetadataChange::Split {
+                        pair: root.pair,
+                        tail: value.1.pair,
+                        at: 0,
+                    };
+                    return Ok((value, [change]));
+                }
+            }
+        }
+    });
+    match result {
+        Ok((value, [change])) => {
+            commit_lookahead(lookahead);
+            Ok(TrackedMutation { value, change })
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn split_segment_registered<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: metadata::GlobalState,
+    at: u16,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<()> {
+    let result = registry.metadata_reported_transaction(|registry| {
+        loop {
+            let a = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                directory,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let b = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                directory,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let mut attempt = MetadataAttempt::new(&mut *io.device, [a, b]);
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                file::split_directory(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    directory,
+                    global,
+                    at,
+                    [a, b],
+                    config,
+                    seed,
+                )
+            };
+            match outcome {
+                Err(Error::Corrupt) if attempt.can_retry() => {
+                    pcache.zero();
+                    rcache.drop_contents();
+                }
+                Err(error) => return Err(error),
+                Ok((_, tail)) => {
+                    return Ok((
+                        (),
+                        [MetadataChange::Split {
+                            pair: directory.pair,
+                            tail: tail.pair,
+                            at,
+                        }],
+                    ));
+                }
+            }
+        }
+    });
+    match result {
+        Ok(_) => {
+            commit_lookahead(lookahead);
+            Ok(())
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn mkdir_path_registered<const N: usize, D: BlockDevice>(
+    ns: &super::namespace::Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    change: MetadataChange,
+) -> Result<Directory> {
+    registry.metadata_transaction(&[change], |registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        super::mutation::mkdir(ns, io, pcache, rcache, path, config, seed, allocator)
+    })
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn rename_path_registered<const N: usize, D: BlockDevice>(
+    ns: &super::namespace::Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    old: &[u8],
+    new: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    change: MetadataChange,
+) -> Result<Directory> {
+    registry.metadata_transaction(&[change], |registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        super::mutation::rename(ns, io, pcache, rcache, old, new, config, seed, allocator)
+    })
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn remove_path_registered<const N: usize, D: BlockDevice>(
+    ns: &super::namespace::Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    change: MetadataChange,
+) -> Result<Directory> {
+    registry.metadata_transaction(&[change], |registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        super::mutation::remove(ns, io, pcache, rcache, path, config, seed, allocator)
+    })
+}
+
 fn relocate_directory<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -768,6 +1126,72 @@ fn relocate_directory<D: BlockDevice>(
                 },
             })
         }
+    }
+}
+
+// Only retry before any reference pair has been touched. A corruption reported
+// by another block or by sync has ambiguous provenance and is never retried.
+pub(super) struct MetadataAttempt<'a, D> {
+    device: &'a mut D,
+    fresh: [u32; 2],
+    attempted_fresh: bool,
+    touched_other: bool,
+    other_fault: core::cell::Cell<bool>,
+}
+
+impl<'a, D> MetadataAttempt<'a, D> {
+    pub(super) fn new(device: &'a mut D, fresh: [u32; 2]) -> Self {
+        Self {
+            device,
+            fresh,
+            attempted_fresh: false,
+            touched_other: false,
+            other_fault: core::cell::Cell::new(false),
+        }
+    }
+
+    pub(super) fn can_retry(&self) -> bool {
+        self.attempted_fresh && !self.touched_other && !self.other_fault.get()
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for MetadataAttempt<'_, D> {
+    fn config(&self) -> crate::types::Config {
+        self.device.config()
+    }
+
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+        let result = self.device.read(block, off, out);
+        if !self.fresh.contains(&block) && result.is_err() {
+            self.other_fault.set(true);
+        }
+        result
+    }
+
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
+        if self.fresh.contains(&block) {
+            self.attempted_fresh = true;
+        } else {
+            self.touched_other = true;
+        }
+        self.device.prog(block, off, data)
+    }
+
+    fn erase(&mut self, block: u32) -> Result<()> {
+        if self.fresh.contains(&block) {
+            self.attempted_fresh = true;
+        } else {
+            self.touched_other = true;
+        }
+        self.device.erase(block)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        let result = self.device.sync();
+        if result.is_err() {
+            self.other_fault.set(true);
+        }
+        result
     }
 }
 
@@ -849,7 +1273,7 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// relocation is due. Identity fixups are applied to the supplied registry.
 /// A failed discovery performs no writes; a failed commit poisons the registry
 /// and lookahead and requires remount/recovery. Root expansion and bad-block
-/// retry remain unsupported.
+/// retry of already referenced metadata remain unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -876,19 +1300,65 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     if fresh != *directory {
         return Err(Error::Unsupported);
     }
-    compact_directory_with_relocation::<N, D>(
-        io,
-        pcache,
-        rcache,
-        &fresh,
-        topology.borrowed(),
-        global,
-        config,
-        seed,
-        lookahead,
-        registry,
-        scratch,
-    )
+    let result = registry.metadata_reported_transaction(|registry| {
+        loop {
+            let replacement = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                &fresh,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let mut attempt = MetadataAttempt::new(&mut *io.device, [replacement, replacement]);
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                relocate_directory(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    &fresh,
+                    topology.borrowed(),
+                    global,
+                    replacement,
+                    config,
+                    seed,
+                )
+            };
+            match outcome {
+                Err(Error::Corrupt) if attempt.can_retry() => {
+                    pcache.zero();
+                    rcache.drop_contents();
+                }
+                Err(error) => return Err(error),
+                Ok(relocated) => {
+                    let change = MetadataChange::Relocate {
+                        from: fresh.pair,
+                        to: [replacement, fresh.pair[0]],
+                    };
+                    return Ok((relocated, [change]));
+                }
+            }
+        }
+    });
+    match result {
+        Ok((relocated, [change])) => {
+            commit_lookahead(lookahead);
+            Ok((
+                relocated.directory,
+                Some(TrackedMutation {
+                    value: relocated.topology,
+                    change,
+                }),
+            ))
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
 }
 
 /// Compact a directory, relocating it first when its configured revision

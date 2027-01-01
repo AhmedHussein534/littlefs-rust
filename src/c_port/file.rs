@@ -509,7 +509,7 @@ impl File {
         Ok(TrackedMutations { value, changes })
     }
 
-    fn create_in_chain_with_split_reported<D: BlockDevice>(
+    pub(super) fn create_in_chain_with_split_reported<D: BlockDevice>(
         io: &mut BlockIo<'_, D>,
         pcache: &mut Cache<'_>,
         rcache: &mut Cache<'_>,
@@ -661,19 +661,37 @@ impl File {
         let split = choice.ok_or(Error::NoSpace)?.1;
         allocate.begin()?;
         let result = (|| {
-            let a = allocate.allocate(io, rcache, &current)?;
-            let b = allocate.allocate(io, rcache, &current)?;
-            let (head, tail) = split_directory(
-                io,
-                pcache,
-                rcache,
-                &current,
-                global,
-                split,
-                [a, b],
-                config,
-                seed,
-            )?;
+            let (head, tail) = loop {
+                let a = allocate.allocate(io, rcache, &current)?;
+                let b = allocate.allocate(io, rcache, &current)?;
+                let mut attempt = super::allocator::MetadataAttempt::new(&mut *io.device, [a, b]);
+                let outcome = {
+                    let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                    split_directory(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        &current,
+                        global,
+                        split,
+                        [a, b],
+                        config,
+                        seed,
+                    )
+                };
+                match outcome {
+                    Ok(pair) => break pair,
+                    Err(Error::Corrupt)
+                        if attempt.can_retry()
+                            && allocate.retry_bad_block(a)
+                            && allocate.retry_bad_block(b) =>
+                    {
+                        pcache.zero();
+                        rcache.drop_contents();
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             let (selected, id) = if found.id < split {
                 (head, found.id)
             } else {
@@ -981,50 +999,119 @@ impl File {
         Ok(TrackedMutation { value, change })
     }
 
-    /// Publish an already flushed and reserved CTZ chain. The caller must
-    /// protect every source and destination block until publication is verified
-    /// and poison its transaction on any failure.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-    pub(super) fn publish_ctz<D: BlockDevice>(
+    fn snapshot_commit_size(
+        chain: Option<super::open_files::Chain>,
+        inline_len: usize,
+        attrs: &[OpenAttribute<'_>],
+    ) -> Result<usize> {
+        attrs
+            .iter()
+            .try_fold(
+                if chain.is_some() {
+                    12usize
+                } else {
+                    4 + inline_len
+                },
+                |total, attr| {
+                    if attr.buffer.len() > MAX_TAG_PAYLOAD {
+                        return None;
+                    }
+                    total.checked_add(4)?.checked_add(attr.buffer.len())
+                },
+            )
+            .ok_or(Error::NoSpace)
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn snapshot_requires_compaction(
+        directory: &Directory,
+        chain: Option<super::open_files::Chain>,
+        inline: &[u8],
+        attrs: &[OpenAttribute<'_>],
+        config: FileConfig,
+        block_size: usize,
+    ) -> Result<bool> {
+        let needed = Self::snapshot_commit_size(chain, inline.len(), attrs)?;
+        let limit = config.metadata_max.unwrap_or(block_size);
+        Ok(!directory.erased
+            || metadata_capacity(limit, directory.offset, config.disk_version) < needed)
+    }
+
+    /// Publish an independently buffered inline value or a flushed, reserved
+    /// CTZ chain. The caller must poison the transaction on any failure.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn publish_snapshot<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
         pcache: &mut Cache<'_>,
         rcache: &mut Cache<'_>,
         directory: &Directory,
-        chain: super::open_files::Chain,
+        chain: Option<super::open_files::Chain>,
+        inline: &[u8],
+        attrs: &[OpenAttribute<'_>],
         config: FileConfig,
         seed: u32,
     ) -> Result<()> {
-        if chain.size == 0
-            || chain.size > config.file_max
-            || chain.head as usize >= io.device.config().block_count
-        {
+        if let Some(chain) = chain {
+            if !inline.is_empty()
+                || chain.size == 0
+                || chain.size > config.file_max
+                || chain.head as usize >= io.device.config().block_count
+            {
+                return Err(Error::Invalid);
+            }
+        } else if inline.len() > MAX_TAG_PAYLOAD || inline.len() > config.file_max as usize {
             return Err(Error::Invalid);
         }
         Self::open(io, rcache, directory, self.global, self.id)?;
         io.sync(pcache, rcache, true)?;
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+        let needed = Self::snapshot_commit_size(chain, inline.len(), attrs)?;
         let mut current = *directory;
-        if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+        if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < needed
+        {
             current = compact_directory(io, pcache, rcache, &current, self.global, config, seed)?;
         }
-        if metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+        if metadata_capacity(limit, current.offset, config.disk_version) < needed {
             return Err(Error::NoSpace);
         }
         let mut payload = [0; 8];
-        payload[..4].copy_from_slice(&chain.head.to_le_bytes());
-        payload[4..].copy_from_slice(&chain.size.to_le_bytes());
+        let (tag, data) = if let Some(chain) = chain {
+            payload[..4].copy_from_slice(&chain.head.to_le_bytes());
+            payload[4..].copy_from_slice(&chain.size.to_le_bytes());
+            (
+                Tag::new(LFS_TYPE_CTZSTRUCT, self.id, 8).0,
+                payload.as_slice(),
+            )
+        } else {
+            (
+                Tag::new(LFS_TYPE_INLINESTRUCT, self.id, inline.len() as u16).0,
+                inline,
+            )
+        };
         let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_CTZSTRUCT, self.id, 8).0,
-            Source::Memory(&payload),
-        )?;
+        commit.attr(io, pcache, rcache, tag, Source::Memory(data))?;
+        for attr in attrs {
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(
+                    LFS_TYPE_USERATTR + u16::from(attr.kind),
+                    self.id,
+                    attr.buffer.len() as u16,
+                )
+                .0,
+                Source::Memory(attr.buffer),
+            )?;
+        }
         commit.finish(io, pcache, rcache, config.disk_version)?;
         let updated = refresh_directory(io, rcache, &current, config.disk_version, seed)?;
-        if Self::open(io, rcache, &updated, self.global, self.id)?.ctz_chain() != Some(chain) {
+        let reopened = Self::open(io, rcache, &updated, self.global, self.id)?;
+        if reopened.ctz_chain() != chain
+            || (chain.is_none() && reopened.size() as usize != inline.len())
+        {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -1863,9 +1950,63 @@ pub fn split_directory<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
 ) -> Result<(Directory, Directory)> {
+    split_directory_inner(
+        io, pcache, rcache, directory, global, split_id, new_pair, config, seed, false,
+    )
+}
+
+/// Expand the fixed superblock pair by copying its entire directory to a fresh
+/// tail while preserving the original superblock entry in the fixed head.
+/// The pair must be unreachable and reserved, and all open identities fixed up.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn expand_root<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: GlobalState,
+    new_pair: [u32; 2],
+    config: FileConfig,
+    seed: u32,
+) -> Result<(Directory, Directory)> {
+    split_directory_inner(
+        io, pcache, rcache, directory, global, 0, new_pair, config, seed, true,
+    )
+}
+
+fn split_directory_inner<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: GlobalState,
+    split_id: u16,
+    new_pair: [u32; 2],
+    config: FileConfig,
+    seed: u32,
+    expand_root: bool,
+) -> Result<(Directory, Directory)> {
     global.require_no_pending_state()?;
     if config.metadata_relocation_due(directory)? {
         return Err(Error::Unsupported);
+    }
+    if expand_root {
+        let name = find_attribute(io, rcache, directory, None, LFS_TYPE_SUPERBLOCK, 0)?;
+        let mut magic = [0; 8];
+        if name.size != magic.len() {
+            return Err(Error::Corrupt);
+        }
+        io.read(
+            None,
+            rcache,
+            magic.len(),
+            name.block,
+            name.offset,
+            &mut magic,
+        )?;
+        if &magic != b"littlefs" {
+            return Err(Error::Corrupt);
+        }
     }
     let block_size = io.device.config().block_size;
     let limit = config.metadata_max.unwrap_or(block_size);
@@ -1878,8 +2019,11 @@ pub fn split_directory<D: BlockDevice>(
         || limit % io.geometry.prog_size != 0
         || u32::try_from(io.geometry.prog_size).is_err()
         || directory.count > 0x3ff
-        || split_id == 0
-        || split_id >= directory.count
+        || (expand_root
+            && (!directory.pair.contains(&0)
+                || !directory.pair.contains(&1)
+                || directory.count == 0))
+        || (!expand_root && (split_id == 0 || split_id >= directory.count))
         || new_pair[0] == new_pair[1]
         || new_pair.iter().any(|&b| {
             b as usize >= io.device.config().block_count
@@ -1909,7 +2053,8 @@ pub fn split_directory<D: BlockDevice>(
     let mut share = GlobalState::default();
     metadata::xor_global_state(io, rcache, directory, &mut share)?;
     let has_attrs = metadata::has_user_attributes(io, rcache, directory)?;
-    let head_size = split_copy_range(io, pcache, rcache, directory, 0, split_id, has_attrs, None)?;
+    let head_end = if expand_root { 1 } else { split_id };
+    let head_size = split_copy_range(io, pcache, rcache, directory, 0, head_end, has_attrs, None)?;
     let tail_size = split_copy_range(
         io,
         pcache,
@@ -1977,7 +2122,7 @@ pub fn split_directory<D: BlockDevice>(
         rcache,
         directory,
         0,
-        split_id,
+        head_end,
         has_attrs,
         Some(&mut head_commit),
     )?;
@@ -1994,6 +2139,84 @@ pub fn split_directory<D: BlockDevice>(
     head_commit.finish(io, pcache, rcache, config.disk_version)?;
     let head = refresh_directory(io, rcache, directory, config.disk_version, seed)?;
     Ok((head, tail))
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn split_point_for_insert<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    insertion_id: u16,
+    required: usize,
+    config: FileConfig,
+) -> Result<Option<u16>> {
+    let block_size = io.device.config().block_size;
+    let limit = config.metadata_max.unwrap_or(block_size);
+    if block_size < 128 || limit < 128 || limit > block_size || limit % io.geometry.prog_size != 0 {
+        return Err(Error::InvalidConfig);
+    }
+    let has_attrs = metadata::has_user_attributes(io, rcache, directory)?;
+    let total = split_copy_range(
+        io,
+        pcache,
+        rcache,
+        directory,
+        0,
+        directory.count,
+        has_attrs,
+        None,
+    )?;
+    let capacity = metadata_capacity(limit, 4, config.disk_version);
+    let old_tail = usize::from(directory.tail[0] != LFS_NULL) * 12;
+    let mut share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, directory, &mut share)?;
+    let share_size = usize::from(share != GlobalState::default()) * 16;
+    let prog = io.geometry.prog_size;
+    let fits = |size: usize| {
+        size <= capacity
+            && size
+                .checked_add(24)
+                .and_then(|n| n.checked_add(prog - 1))
+                .map(|n| n / prog * prog)
+                .is_some_and(|offset| {
+                    metadata_capacity(limit, offset, config.disk_version) >= required
+                })
+    };
+    if directory.count < 0x3ff && total.checked_add(old_tail + share_size).is_some_and(fits) {
+        return Ok(None);
+    }
+    let mut choice: Option<(usize, u16)> = None;
+    let mut head = 0usize;
+    for split in 1..directory.count {
+        head = head
+            .checked_add(split_copy_range(
+                io,
+                pcache,
+                rcache,
+                directory,
+                split - 1,
+                split,
+                has_attrs,
+                None,
+            )?)
+            .ok_or(Error::NoSpace)?;
+        let tail = total.checked_sub(head).ok_or(Error::Corrupt)?;
+        let head_size = head.checked_add(12 + share_size).ok_or(Error::NoSpace)?;
+        let tail_size = tail.checked_add(old_tail).ok_or(Error::NoSpace)?;
+        let score = head_size.max(tail_size);
+        if score <= capacity
+            && fits(if insertion_id < split {
+                head_size
+            } else {
+                tail_size
+            })
+            && choice.is_none_or(|(best, _)| score < best)
+        {
+            choice = Some((score, split));
+        }
+    }
+    choice.map(|(_, split)| Some(split)).ok_or(Error::NoSpace)
 }
 
 fn split_copy_range<D: BlockDevice>(
@@ -2169,6 +2392,7 @@ fn publish<D: BlockDevice>(
 }
 
 // Match the compaction decision in publish_inner before allocating file data.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn rewrite_requires_compaction(
     directory: &Directory,
     size: usize,
