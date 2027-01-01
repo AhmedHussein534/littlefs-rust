@@ -29,6 +29,7 @@ const FC: FileConfig = FileConfig {
     name_max: 255,
     inline_max: 64,
     metadata_max: None,
+    block_cycles: -1,
 };
 
 fn setup() -> (MemoryBlockDevice, Namespace) {
@@ -1440,6 +1441,101 @@ fn replaces_empty_directory_when_parent_is_predecessor() {
     let mut data = [0; 4];
     file.read_at(&mut io, &mut rc, &dir, 0, &mut data).unwrap();
     assert_eq!(&data, b"data");
+}
+
+#[test]
+fn mkdir_in_last_split_parent_segment_is_atomic() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    for name in [b"a", b"y", b"z"] {
+        mutation::create(
+            &ns,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            name,
+            b"data",
+            &mut [0; 128],
+            FC,
+            &mut 0,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+    }
+    let root = metadata::fetch(&mut io, &mut rc, ns.root, FC.disk_version, &mut 0).unwrap();
+    let z = metadata::lookup_name_chain(
+        &mut io,
+        &mut rc,
+        &root,
+        ns.global,
+        b"z",
+        FC.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    let (head, tail) = littlefs_rust::c_port::file::split_directory(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &root,
+        GlobalState::default(),
+        z.id - 1,
+        [50, 51],
+        FC,
+        0,
+    )
+    .unwrap();
+    assert!(head.split && !tail.split);
+    drop(io);
+    let before = device.as_bytes().to_vec();
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    for path in [b"a", b"z"] {
+        assert_eq!(
+            mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, path, FC, &mut 0, || Err(
+                Error::NoSpace
+            )),
+            Err(Error::AlreadyExists)
+        );
+    }
+    assert_eq!(
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, b"0", FC, &mut 0, || Err(
+            Error::NoSpace
+        )),
+        Err(Error::Unsupported)
+    );
+    drop(io);
+    assert_eq!(device.as_bytes(), before);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut next = 2;
+    mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, b"zz", FC, &mut 0, || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    })
+    .unwrap();
+    for path in [b"a".as_slice(), b"y", b"z", b"zz"] {
+        assert!(ns.resolve(&mut io, &mut rc, path, &mut 0).is_ok());
+    }
+    drop(io);
+    assert_eq!(
+        lifecycle::mount(
+            &mut device,
+            Options {
+                geometry: GEO,
+                disk_version: FC.disk_version,
+                limits: Limits::default()
+            },
+            &mut [0; 128],
+            &mut [0; 128]
+        )
+        .unwrap()
+        .global_state,
+        GlobalState::default()
+    );
 }
 
 #[test]

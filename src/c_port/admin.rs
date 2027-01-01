@@ -4,23 +4,75 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See LICENSE-littlefs for the full license.
 
-//! Bounded filesystem administration for quiescent filesystems without open
-//! handles or uncommitted allocations. Callers must serialize device access.
+//! Bounded filesystem administration. Except for registry-backed size
+//! accounting, operations require no open handles or uncommitted allocations.
+//! Callers must serialize device access.
 
 use super::{
     BlockIo, Cache,
     allocator::{BlockTraversal, Lookahead},
     commit::{Commit, Source},
-    ctz, file,
+    ctz,
+    file::{self, RecoveryCompaction},
     lifecycle::{self, Options},
     metadata::{self, GlobalState, Query},
+    open_files::Registry,
     recovery,
 };
 use crate::{
     BlockDevice,
-    format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag},
+    format::{
+        LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT,
+        LFS_TYPE_MOVESTATE, Tag,
+    },
     types::{Error, Result},
 };
+
+fn compact_clean_directory<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    dir: &metadata::Directory,
+    config: file::FileConfig,
+    seed: u32,
+) -> Result<metadata::Directory> {
+    let tag = Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 0);
+    match metadata::find_tag(
+        io,
+        rcache,
+        dir,
+        None,
+        Query {
+            mask: tag.lookup_mask().0,
+            tag: tag.0,
+            offset: 0,
+        },
+    ) {
+        Err(Error::NotFound) => {
+            file::compact_directory(io, pcache, rcache, dir, None, config, seed)
+        }
+        Err(error) => Err(error),
+        Ok(_) if config.disk_version == 0x0002_0001 => {
+            let mut share = GlobalState::default();
+            metadata::xor_global_state(io, rcache, dir, &mut share)?;
+            file::compact_directory_inner(
+                io,
+                pcache,
+                rcache,
+                dir,
+                None,
+                config,
+                seed,
+                Some(RecoveryCompaction {
+                    delete_id: None,
+                    share,
+                    superblock: None,
+                }),
+            )
+        }
+        Ok(_) => Err(Error::Unsupported),
+    }
+}
 
 fn count<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
@@ -101,9 +153,9 @@ pub fn size<D: BlockDevice>(
     let global = mounted.global_state;
     let blocks = mounted.superblock.block_count;
     let version = mounted.superblock.version;
-    let device = mounted.unmount();
+    let mut device = mounted.unmount_bounded();
     count(
-        &mut BlockIo::new(device, options.geometry)?,
+        &mut BlockIo::new(&mut device, options.geometry)?,
         &mut Cache::new(read),
         version,
         blocks,
@@ -111,9 +163,50 @@ pub fn size<D: BlockDevice>(
     )
 }
 
-/// Repair a supported pending move or empty full-orphan, upgrading the
-/// superblock first if needed. Half-orphans, nonempty/split orphans,
-/// and relocation remain unsupported. Moves are repaired before orphans.
+/// Count committed blocks and the registry's dirty and writing CTZ chains.
+/// Like C, repeated references are counted repeatedly and reservations alone
+/// are not counted. The registry must describe all open files on this mount;
+/// serialize access and do not mutate the device outside it. `N` is the maximum
+/// number of tracked chains and `reserved` must hold all registry reservations.
+pub fn size_with_open_files<D: BlockDevice, const N: usize>(
+    device: &mut D,
+    options: Options,
+    read: &mut [u8],
+    prog: &mut [u8],
+    registry: &Registry<'_, '_>,
+    reserved: &mut [u32],
+) -> Result<u32> {
+    let mounted = lifecycle::mount(device, options, read, prog)?;
+    let global = mounted.global_state;
+    let blocks = mounted.superblock.block_count;
+    let version = mounted.superblock.version;
+    if registry.block_count() != blocks {
+        return Err(Error::InvalidConfig);
+    }
+    let mut device = mounted.unmount_bounded();
+    registry.with_snapshot::<N, _>(reserved, |snapshot| {
+        let mut io = BlockIo::new(&mut device, options.geometry)?;
+        let mut cache = Cache::new(read);
+        let mut total = count(&mut io, &mut cache, version, blocks, global)?;
+        for chain in snapshot.chains {
+            ctz::traverse(
+                &mut io,
+                chain.pcache,
+                &mut cache,
+                chain.head,
+                chain.size,
+                |_| {
+                    total = total.checked_add(1).ok_or(Error::NoSpace)?;
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(total)
+    })
+}
+
+/// Repair a supported pending move or orphan, upgrading the superblock first
+/// if needed. Moves are repaired before orphans. Relocation remains unsupported.
 /// On any error, remount before retrying; earlier steps may have committed.
 pub fn mkconsistent<D: BlockDevice>(
     device: &mut D,
@@ -159,7 +252,8 @@ pub fn mkconsistent<D: BlockDevice>(
 /// Repair supported pending moves and orphans, compact eligible metadata in the same pair,
 /// and populate the lookahead window. Compaction requires supported v2.9
 /// metadata without extension tags and a consistent, non-overlapping tail list.
-/// Local MOVESTATE shares, relocation, and bad-block retries are unsupported.
+/// On v2.1, compaction preserves local MOVESTATE shares on a clean filesystem.
+/// Relocation and bad-block retries are unsupported.
 /// The traversal must reserve every live and externally held block, and the
 /// lookahead must not contain allocations from an uncommitted transaction.
 /// On error after a write, discard caches and remount before further operations.
@@ -184,6 +278,7 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
     mounted.unmount();
     mkconsistent(device, options, read, prog)?;
     let mounted = lifecycle::mount(device, options, read, prog)?;
+    mounted.global_state.require_no_pending_state()?;
     let root = mounted.root;
     let block_count = mounted.superblock.block_count;
     let version = mounted.superblock.version;
@@ -205,20 +300,13 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
             name_max: limits.name_max,
             inline_max: 0,
             metadata_max: None,
+            block_cycles: -1,
         };
         let mut pair = [0, 1];
         while pair != [LFS_NULL; 2] {
             let dir = metadata::fetch(&mut io, &mut cache, pair, version, &mut 0)?;
             if !dir.erased || dir.offset > threshold {
-                file::compact_directory(
-                    &mut io,
-                    &mut pcache,
-                    &mut cache,
-                    &dir,
-                    None,
-                    config,
-                    seed,
-                )?;
+                compact_clean_directory(&mut io, &mut pcache, &mut cache, &dir, config, seed)?;
             }
             pair = dir.tail;
         }
@@ -231,8 +319,9 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
 
 /// Grow to the device's current physical block count, compacting the root in
 /// its existing pair if needed. Supported v2.9 metadata without extension tags
-/// and a consistent, non-overlapping tail list are required. Relocation,
-/// local MOVESTATE shares during compaction, and recovery are unsupported.
+/// and a consistent, non-overlapping tail list are required. Relocation
+/// and recovery are unsupported. On v2.1, compaction preserves local MOVESTATE
+/// shares on a clean filesystem.
 /// Discard old allocation windows after growth. On any write or verification
 /// error, discard caches and remount before further operations; either geometry
 /// may be durable.
@@ -280,18 +369,18 @@ pub fn grow<D: BlockDevice>(
             superblock.version,
         ) < 28
     {
-        root = file::compact_directory(
+        root = compact_clean_directory(
             &mut io,
             &mut pcache,
             &mut rcache,
             &root,
-            None,
             file::FileConfig {
                 disk_version: superblock.version,
                 file_max: limits.file_max,
                 name_max: limits.name_max,
                 inline_max: 0,
                 metadata_max: None,
+                block_cycles: -1,
             },
             seed,
         )?;

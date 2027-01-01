@@ -13,6 +13,7 @@ use super::{
     commit::{Commit, Source},
     ctz,
     metadata::{self, Directory, GlobalState, Query},
+    open_files::{AutomaticChanges, MetadataChange, Registry, TrackedMutation, TrackedMutations},
 };
 use crate::{
     block_device::BlockDevice,
@@ -34,6 +35,27 @@ pub struct FileConfig {
     pub name_max: u32,
     pub inline_max: usize,
     pub metadata_max: Option<usize>,
+    /// Erase-cycle interval for metadata relocation; negative disables it.
+    /// Zero is invalid, matching littlefs configuration.
+    pub block_cycles: i32,
+}
+
+impl FileConfig {
+    /// Whether the next compaction should relocate this metadata pair.
+    ///
+    /// This matches littlefs v2.9's revision trigger and excludes the fixed
+    /// superblock pair. Call before compaction or splitting; a `true` result
+    /// requires reference-safe relocation before retrying the mutation.
+    pub fn metadata_relocation_due(self, directory: &Directory) -> Result<bool> {
+        if self.block_cycles == 0 {
+            return Err(Error::InvalidConfig);
+        }
+        if self.block_cycles < 0 || directory.pair == [0, 1] || directory.pair == [1, 0] {
+            return Ok(false);
+        }
+        let period = ((self.block_cycles as u32) + 1) | 1;
+        Ok(directory.revision.wrapping_add(1) % period == 0)
+    }
 }
 
 /// The kind of entry described by [`FileStat`].
@@ -287,6 +309,41 @@ impl File {
         )
     }
 
+    /// Create in an unsplit directory and apply the derived insertion fixup.
+    /// All safety restrictions of `create` remain in force.
+    pub fn create_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<(Directory, Self)>> {
+        validate_name(name, config.name_max)?;
+        if directory.split {
+            return Err(Error::Unsupported);
+        }
+        let lookup = metadata::lookup_name(io, rcache, directory, None, name)?;
+        if lookup.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let change = MetadataChange::Insert {
+            pair: directory.pair,
+            id: lookup.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            Self::create(
+                io, pcache, rcache, directory, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutation { value, change })
+    }
+
     /// Creates a file in the appropriate segment of a sorted hard-tail chain.
     ///
     /// `directory` must be the freshly fetched chain head, and `global` must be
@@ -346,6 +403,49 @@ impl File {
         )
     }
 
+    /// Create in a chain and apply the selected segment's insertion fixup.
+    /// All safety restrictions of `create_in_chain` remain in force.
+    pub fn create_in_chain_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<(Directory, Self)>> {
+        validate_name(name, config.name_max)?;
+        global.require_no_pending_state()?;
+        let mut lookup_seed = seed;
+        let lookup = metadata::lookup_name_chain(
+            io,
+            rcache,
+            directory,
+            Some(global),
+            name,
+            config.disk_version,
+            &mut lookup_seed,
+        )?;
+        if lookup.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let change = MetadataChange::Insert {
+            pair: lookup.directory.pair,
+            id: lookup.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            Self::create_in_chain(
+                io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutation { value, change })
+    }
+
     /// Create in a chain, splitting the selected segment when compaction alone
     /// cannot fit the new entry. The root superblock remains in the head.
     ///
@@ -366,8 +466,51 @@ impl File {
         scratch: &mut [u8],
         config: FileConfig,
         seed: u32,
-        mut allocate: impl BlockAllocator<D>,
+        allocate: impl BlockAllocator<D>,
     ) -> Result<(Directory, Self)> {
+        Self::create_in_chain_with_split_reported(
+            io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+        )
+        .map(|(value, _)| value)
+    }
+
+    /// Create with an automatically applied insert and, if needed, split plan.
+    /// All safety restrictions of `create_in_chain_with_split` still apply.
+    pub fn create_in_chain_with_split_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutations<(Directory, Self)>> {
+        let (value, changes) = registry.metadata_reported_transaction(|_| {
+            Self::create_in_chain_with_split_reported(
+                io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutations { value, changes })
+    }
+
+    fn create_in_chain_with_split_reported<D: BlockDevice>(
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<((Directory, Self), AutomaticChanges)> {
         validate_name(name, config.name_max)?;
         global.require_no_pending_state()?;
         if data.len() > config.file_max as usize {
@@ -462,7 +605,16 @@ impl File {
                     Ok(())
                 },
                 &mut allocate,
-            );
+            )
+            .map(|value| {
+                (
+                    value,
+                    AutomaticChanges::One([MetadataChange::Insert {
+                        pair: current.pair,
+                        id: found.id,
+                    }]),
+                )
+            });
         }
 
         let mut choice: Option<(usize, u16)> = None;
@@ -536,6 +688,22 @@ impl File {
                 },
                 &mut allocate,
             )
+            .map(|value| {
+                (
+                    value,
+                    AutomaticChanges::Two([
+                        MetadataChange::Split {
+                            pair: current.pair,
+                            tail: tail.pair,
+                            at: split,
+                        },
+                        MetadataChange::Insert {
+                            pair: selected.pair,
+                            id,
+                        },
+                    ]),
+                )
+            })
         })();
         if result.is_err() {
             allocate.failed();
@@ -777,6 +945,29 @@ impl File {
             allocate.failed();
         }
         result
+    }
+
+    /// Remove a file and apply the deletion fixup. Detached registry entries
+    /// retain their reservations; `remove`'s safety restrictions still apply.
+    pub fn remove_tracked<D: BlockDevice>(
+        self,
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<Directory>> {
+        let change = MetadataChange::Remove {
+            pair: directory.pair,
+            id: self.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            self.remove(io, pcache, rcache, directory, config, seed, allocate)
+        })?;
+        Ok(TrackedMutation { value, change })
     }
 
     pub(super) fn rewrite<D: BlockDevice>(
@@ -1108,6 +1299,7 @@ pub fn relocate_hard_tail<D: BlockDevice>(
     seed: u32,
 ) -> Result<(Directory, Directory)> {
     global.require_no_pending_state()?;
+    config.metadata_relocation_due(successor)?;
     if !predecessor.split
         || !(predecessor.tail == successor.pair
             || predecessor.tail == [successor.pair[1], successor.pair[0]])
@@ -1148,7 +1340,10 @@ pub fn relocate_hard_tail<D: BlockDevice>(
         rcache,
         &candidate,
         None,
-        config,
+        FileConfig {
+            block_cycles: -1,
+            ..config
+        },
         seed,
         Some(RecoveryCompaction {
             delete_id: None,
@@ -1168,6 +1363,413 @@ pub fn relocate_hard_tail<D: BlockDevice>(
         seed,
     )?;
     Ok((predecessor, relocated))
+}
+
+/// Relocate a child whose sole parent and soft-tail predecessor are the same pair.
+///
+/// Both references are replaced in one append commit, so interruption leaves
+/// either both old references or both new references. The caller must establish
+/// that these are the child's only references, the filesystem has complete
+/// clean global state and supported metadata, and all writers and handles are
+/// excluded. `replacement` must be unreachable and remain reserved through
+/// remount. Both directory snapshots must be fresh. This does not discover
+/// references, fix handles, retry bad blocks, or relocate the parent.
+///
+/// The parent must have space for a single append; compaction and split of the
+/// parent are not attempted. On any write error, discard caches and remount
+/// before reclaiming blocks, since either commit may have reached storage.
+pub fn relocate_child_in_parent_tail<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<(Directory, Directory)> {
+    global.require_no_pending_state()?;
+    config.metadata_relocation_due(child)?;
+    let same_pair = |a: [u32; 2], b: [u32; 2]| a == b || a == [b[1], b[0]];
+    if parent.split
+        || !same_pair(parent.tail, child.pair)
+        || child_id >= parent.count
+        || child.pair.iter().any(|b| *b < 2 || parent.pair.contains(b))
+        || replacement < 2
+        || replacement as usize >= io.device.config().block_count
+        || parent.pair.contains(&replacement)
+        || child.pair.contains(&replacement)
+        || child.tail.contains(&replacement)
+    {
+        return Err(Error::InvalidConfig);
+    }
+    for directory in [parent, child] {
+        commit_tail_and_state(
+            io,
+            pcache,
+            rcache,
+            directory,
+            None,
+            None,
+            GlobalState::default(),
+            config,
+            seed,
+        )?;
+    }
+    find_attribute(io, rcache, parent, None, LFS_TYPE_DIR, child_id)?;
+    let mut previous = [0; 8];
+    let tag = Tag(get_struct_tag(
+        io,
+        rcache,
+        parent,
+        None,
+        child_id,
+        0,
+        &mut previous,
+    )?);
+    if tag.type3() != LFS_TYPE_DIRSTRUCT || tag.size() != 8 {
+        return Err(Error::Corrupt);
+    }
+    let reference = [
+        u32::from_le_bytes(previous[..4].try_into().unwrap()),
+        u32::from_le_bytes(previous[4..].try_into().unwrap()),
+    ];
+    if !same_pair(reference, child.pair) {
+        return Err(Error::InvalidConfig);
+    }
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    if !parent.erased || metadata_capacity(limit, parent.offset, config.disk_version) < 24 {
+        return Err(Error::Unsupported);
+    }
+    let mut share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, child, &mut share)?;
+    let mut candidate = *child;
+    candidate.pair[1] = replacement;
+    let relocated = compact_directory_inner(
+        io,
+        pcache,
+        rcache,
+        &candidate,
+        None,
+        FileConfig {
+            block_cycles: -1,
+            ..config
+        },
+        seed,
+        Some(RecoveryCompaction {
+            delete_id: None,
+            share,
+            superblock: None,
+        }),
+    )?;
+    let mut pair = [0; 8];
+    pair[..4].copy_from_slice(&relocated.pair[0].to_le_bytes());
+    pair[4..].copy_from_slice(&relocated.pair[1].to_le_bytes());
+    let mut commit = Commit::append(io, pcache, parent, config.metadata_max)?;
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        Tag::new(LFS_TYPE_DIRSTRUCT, child_id, 8).0,
+        Source::Memory(&pair),
+    )?;
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+        Source::Memory(&pair),
+    )?;
+    commit.finish(io, pcache, rcache, config.disk_version)?;
+    let parent = refresh_directory(io, rcache, parent, config.disk_version, seed)?;
+    Ok((parent, relocated))
+}
+
+/// Relocate a directory head with distinct parent and soft-tail predecessor.
+///
+/// The caller must establish that the parent entry and predecessor tail are
+/// the only references to `child`, that all three snapshots are fresh and
+/// belong to a consistent filesystem with complete clean global state, and
+/// that all handles and concurrent writers are excluded. `replacement` must
+/// be unreachable and remain reserved until remount and traversal. This does
+/// not discover references, relocate either referring pair, retry bad blocks,
+/// or update handles.
+///
+/// The replacement preserves the child's successor tail and raw state share.
+/// The parent entry and a C-compatible orphan marker are committed together,
+/// then the predecessor tail and marker removal are committed together. The
+/// parent must have space for an append. On any failure discard caches and
+/// remount; a half-orphan may require `recovery::recover_orphans` before writes
+/// or block reclamation. Disk v2.1 is required.
+pub fn relocate_child_with_predecessor<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    predecessor: &Directory,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<(Directory, Directory, Directory)> {
+    global.require_no_pending_state()?;
+    config.metadata_relocation_due(child)?;
+    let same_pair = |a: [u32; 2], b: [u32; 2]| a == b || a == [b[1], b[0]];
+    let overlaps = |a: [u32; 2], b: [u32; 2]| a.iter().any(|block| b.contains(block));
+    if predecessor.split
+        || !same_pair(predecessor.tail, child.pair)
+        || child_id >= parent.count
+        || overlaps(parent.pair, predecessor.pair)
+        || overlaps(parent.pair, child.pair)
+        || overlaps(predecessor.pair, child.pair)
+        || child.pair.iter().any(|b| *b < 2)
+        || replacement < 2
+        || replacement as usize >= io.device.config().block_count
+        || parent.pair.contains(&replacement)
+        || predecessor.pair.contains(&replacement)
+        || child.pair.contains(&replacement)
+        || child.tail.contains(&replacement)
+    {
+        return Err(Error::InvalidConfig);
+    }
+    for directory in [parent, predecessor, child] {
+        commit_tail_and_state(
+            io,
+            pcache,
+            rcache,
+            directory,
+            None,
+            None,
+            GlobalState::default(),
+            config,
+            seed,
+        )?;
+    }
+    find_attribute(io, rcache, parent, None, LFS_TYPE_DIR, child_id)?;
+    let mut previous = [0; 8];
+    let tag = Tag(get_struct_tag(
+        io,
+        rcache,
+        parent,
+        None,
+        child_id,
+        0,
+        &mut previous,
+    )?);
+    if tag.type3() != LFS_TYPE_DIRSTRUCT || tag.size() != 8 {
+        return Err(Error::Corrupt);
+    }
+    let reference = [
+        u32::from_le_bytes(previous[..4].try_into().unwrap()),
+        u32::from_le_bytes(previous[4..].try_into().unwrap()),
+    ];
+    if !same_pair(reference, child.pair) {
+        return Err(Error::InvalidConfig);
+    }
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    if !parent.erased || metadata_capacity(limit, parent.offset, config.disk_version) < 28 {
+        return Err(Error::Unsupported);
+    }
+    let mut child_share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, child, &mut child_share)?;
+    let mut parent_share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, parent, &mut parent_share)?;
+    let orphan_delta = GlobalState {
+        tag: 0x8000_0000,
+        pair: [0, 0],
+    };
+    parent_share.xor(orphan_delta);
+    let mut candidate = *child;
+    candidate.pair[1] = replacement;
+    let relocated = compact_directory_inner(
+        io,
+        pcache,
+        rcache,
+        &candidate,
+        None,
+        FileConfig {
+            block_cycles: -1,
+            ..config
+        },
+        seed,
+        Some(RecoveryCompaction {
+            delete_id: None,
+            share: child_share,
+            superblock: None,
+        }),
+    )?;
+    let mut pair = [0; 8];
+    pair[..4].copy_from_slice(&relocated.pair[0].to_le_bytes());
+    pair[4..].copy_from_slice(&relocated.pair[1].to_le_bytes());
+    let mut commit = Commit::append(io, pcache, parent, config.metadata_max)?;
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        Tag::new(LFS_TYPE_DIRSTRUCT, child_id, 8).0,
+        Source::Memory(&pair),
+    )?;
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+        Source::Memory(&parent_share.to_le_bytes()),
+    )?;
+    commit.finish(io, pcache, rcache, config.disk_version)?;
+    let parent = refresh_directory(io, rcache, parent, config.disk_version, seed)?;
+    let predecessor = commit_tail_and_state(
+        io,
+        pcache,
+        rcache,
+        predecessor,
+        Some((relocated.pair, false)),
+        None,
+        orphan_delta,
+        config,
+        seed,
+    )?;
+    Ok((parent, predecessor, relocated))
+}
+
+/// Split a directory and automatically apply its open-file identity change.
+/// The same reservation, serialization, handle and cache restrictions as
+/// [`split_directory`] remain in force.
+pub fn split_directory_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: GlobalState,
+    split_id: u16,
+    new_pair: [u32; 2],
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Split {
+        pair: directory.pair,
+        tail: new_pair,
+        at: split_id,
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        split_directory(
+            io, pcache, rcache, directory, global, split_id, new_pair, config, seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a hard-tail successor and automatically apply its identity change.
+/// The same restrictions as [`relocate_hard_tail`] remain in force.
+pub fn relocate_hard_tail_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    predecessor: &Directory,
+    successor: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: successor.pair,
+        to: [replacement, successor.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_hard_tail(
+            io,
+            pcache,
+            rcache,
+            predecessor,
+            successor,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a child with co-located references and apply its identity change.
+/// The same restrictions as [`relocate_child_in_parent_tail`] remain in force.
+pub fn relocate_child_in_parent_tail_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: child.pair,
+        to: [replacement, child.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_child_in_parent_tail(
+            io,
+            pcache,
+            rcache,
+            parent,
+            child_id,
+            child,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a child with distinct references and apply its identity change.
+/// The same restrictions as [`relocate_child_with_predecessor`] remain in force.
+pub fn relocate_child_with_predecessor_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    predecessor: &Directory,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: child.pair,
+        to: [replacement, child.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_child_with_predecessor(
+            io,
+            pcache,
+            rcache,
+            parent,
+            child_id,
+            predecessor,
+            child,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
 }
 
 /// Splits an existing segment at `split_id`, publishing the new tail before
@@ -1194,6 +1796,9 @@ pub fn split_directory<D: BlockDevice>(
     seed: u32,
 ) -> Result<(Directory, Directory)> {
     global.require_no_pending_state()?;
+    if config.metadata_relocation_due(directory)? {
+        return Err(Error::Unsupported);
+    }
     let block_size = io.device.config().block_size;
     let limit = config.metadata_max.unwrap_or(block_size);
     io.check_cache(pcache)?;
@@ -1693,6 +2298,9 @@ pub(super) fn compact_directory_inner<D: BlockDevice>(
     seed: u32,
     recovery: Option<RecoveryCompaction>,
 ) -> Result<Directory> {
+    if config.metadata_relocation_due(directory)? {
+        return Err(Error::Unsupported);
+    }
     if directory.pair[0] == directory.pair[1] {
         return Err(Error::Corrupt);
     }
@@ -2051,6 +2659,7 @@ mod tests {
             name_max: 255,
             inline_max: 64,
             metadata_max: None,
+            block_cycles: -1,
         }
     }
 
@@ -3238,6 +3847,126 @@ mod tests {
         )
         .unwrap();
         assert!(!file.is_inline());
+    }
+
+    #[test]
+    fn metadata_wear_trigger_guards_compaction_and_split() {
+        let mut device = MemoryBlockDevice::new_erased(DeviceConfig {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let mut read = [0; 128];
+        let mut prog = [0; 128];
+        let mut rc = Cache::new(&mut read);
+        let mut pc = Cache::new(&mut prog);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        for (block, revision) in [(0, 2), (2, 2)] {
+            Commit::new_block(&mut io, &mut pc, &mut rc, block, revision, None)
+                .unwrap()
+                .finish(&mut io, &mut pc, &mut rc, 0x0002_0001)
+                .unwrap();
+        }
+        let root = metadata::fetch(&mut io, &mut rc, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let dir = metadata::fetch(&mut io, &mut rc, [2, 3], 0x0002_0001, &mut 0).unwrap();
+        let config = FileConfig {
+            block_cycles: 1,
+            ..file_config()
+        };
+        assert_eq!(config.metadata_relocation_due(&dir), Ok(true));
+        assert_eq!(config.metadata_relocation_due(&root), Ok(false));
+        let mut reversed_root = root;
+        reversed_root.pair.reverse();
+        assert_eq!(config.metadata_relocation_due(&reversed_root), Ok(false));
+        let mut candidate = dir;
+        candidate.revision = 1;
+        assert_eq!(config.metadata_relocation_due(&candidate), Ok(false));
+        candidate.revision = u32::MAX;
+        assert_eq!(config.metadata_relocation_due(&candidate), Ok(true));
+        assert_eq!(
+            FileConfig {
+                block_cycles: -1,
+                ..config
+            }
+            .metadata_relocation_due(&dir),
+            Ok(false)
+        );
+        assert_eq!(
+            FileConfig {
+                block_cycles: 0,
+                ..config
+            }
+            .metadata_relocation_due(&dir),
+            Err(Error::InvalidConfig)
+        );
+        let period_five = FileConfig {
+            block_cycles: 4,
+            ..config
+        };
+        candidate.revision = 4;
+        assert_eq!(period_five.metadata_relocation_due(&candidate), Ok(true));
+        candidate.revision = 3;
+        assert_eq!(period_five.metadata_relocation_due(&candidate), Ok(false));
+        let max_period = FileConfig {
+            block_cycles: i32::MAX,
+            ..config
+        };
+        candidate.revision = i32::MAX as u32 + 1;
+        assert_eq!(max_period.metadata_relocation_due(&candidate), Ok(true));
+        drop(io);
+        let before = device.as_bytes().to_vec();
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        assert_eq!(
+            compact_directory(&mut io, &mut pc, &mut rc, &dir, None, config, 0),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            split_directory(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &dir,
+                GlobalState::default(),
+                1,
+                [4, 5],
+                config,
+                0
+            ),
+            Err(Error::Unsupported)
+        );
+        drop(io);
+        assert_eq!(device.as_bytes(), before);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let compacted =
+            compact_directory(&mut io, &mut pc, &mut rc, &root, None, config, 0).unwrap();
+        assert_eq!(compacted.revision, root.revision + 1);
+        let predecessor = commit_tail_and_state(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &compacted,
+            Some((dir.pair, true)),
+            None,
+            GlobalState::default(),
+            config,
+            0,
+        )
+        .unwrap();
+        let (predecessor, relocated) = relocate_hard_tail(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &predecessor,
+            &dir,
+            GlobalState::default(),
+            4,
+            config,
+            0,
+        )
+        .unwrap();
+        assert!(predecessor.tail.contains(&4));
+        assert!(relocated.pair.contains(&4));
+        assert_eq!(config.metadata_relocation_due(&relocated), Ok(false));
     }
 
     #[test]

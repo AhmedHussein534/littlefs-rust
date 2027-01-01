@@ -314,6 +314,40 @@ fn mounted_c_image_supports_namespace_reads_and_live_traversal() {
 }
 
 #[test]
+fn writable_mount_gate_binds_registry_allocator_and_remounts_clean() {
+    use littlefs_rust::c_port::open_files::{FileSlot, ReservationSlot};
+
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut files = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        77,
+    )
+    .unwrap();
+
+    assert!(mounted.is_write_ready());
+    assert_eq!(mounted.prepare_write(), Ok(()));
+    assert_eq!(
+        mounted.with_write(|_io, _read, _prog, _lookahead, registry| {
+            assert_eq!(registry.identities()?.count(), 0);
+            Ok(42)
+        }),
+        Ok(42)
+    );
+}
+
+#[test]
 fn managed_reads_keep_cursor_and_count_live_blocks_without_writes() {
     use littlefs_rust::c_port::{file_handle::SeekFrom, namespace::EntryKind};
 
@@ -359,6 +393,40 @@ fn managed_reads_keep_cursor_and_count_live_blocks_without_writes() {
         assert_eq!(file.tell(), 9);
     }
     assert_eq!(mounted.live_block_count(), Ok(expected));
+    assert_eq!(mounted.unmount().as_bytes(), before);
+}
+
+#[test]
+fn managed_configured_read_open_preserves_missing_attribute_buffer() {
+    use littlefs_rust::c_port::attributes::OpenAttribute;
+
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let before = device.as_bytes().to_vec();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut mounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+    )
+    .unwrap();
+    let mut value = [9; 5];
+    let mut attrs = [OpenAttribute {
+        kind: 7,
+        buffer: &mut value,
+    }];
+    {
+        let mut file = mounted
+            .open_file_with_attributes(b"/dir/data", &mut attrs)
+            .unwrap();
+        let mut contents = [0; 6];
+        assert_eq!(file.read(&mut contents), Ok(6));
+        assert_eq!(&contents, b"oracle");
+    }
+    assert_eq!(value, [9; 5]);
     assert_eq!(mounted.unmount().as_bytes(), before);
 }
 
@@ -1154,7 +1222,7 @@ fn grow_compacts_a_full_root() {
 }
 
 #[test]
-fn gc_thresholds_and_local_move_share_guard() {
+fn gc_thresholds_and_local_move_share() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
     let mut read = [0; 64];
@@ -1192,11 +1260,7 @@ fn gc_thresholds_and_local_move_share_guard() {
     }
     drop(io);
     let before = device.as_bytes().to_vec();
-    for (threshold, expected) in [
-        (255, Err(Error::InvalidConfig)),
-        (512, Ok(())),
-        (256, Err(Error::Unsupported)),
-    ] {
+    for (threshold, expected) in [(255, Err(Error::InvalidConfig)), (512, Ok(()))] {
         assert_eq!(
             admin::gc(
                 &mut device,
@@ -1211,6 +1275,142 @@ fn gc_thresholds_and_local_move_share_guard() {
         );
         assert_eq!(device.as_bytes(), before);
     }
+    admin::gc(
+        &mut device,
+        options(),
+        &mut [0; 64],
+        &mut [0; 64],
+        256,
+        &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
+        &mut FilesystemTraversal::new(DISK_VERSION),
+    )
+    .unwrap();
+    assert_ne!(device.as_bytes(), before);
+    assert_eq!(
+        lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64])
+            .unwrap()
+            .global_state,
+        Default::default()
+    );
+}
+
+#[test]
+fn gc_still_rejects_v20_local_move_share_compaction() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    let mut old_options = options();
+    old_options.disk_version = 0x0002_0000;
+    lifecycle::format(&mut device, old_options, &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, old_options.geometry).unwrap();
+    let dir = littlefs_rust::c_port::metadata::fetch(
+        &mut io,
+        &mut rc,
+        [0, 1],
+        old_options.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    let mut commit = Commit::append(&io, &pc, &dir, None).unwrap();
+    commit
+        .attr(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            (0x7ff << 20) | (0x3ff << 10) | 12,
+            Source::Memory(&[0; 12]),
+        )
+        .unwrap();
+    commit
+        .finish(&mut io, &mut pc, &mut rc, old_options.disk_version)
+        .unwrap();
+    loop {
+        let dir = littlefs_rust::c_port::metadata::fetch(
+            &mut io,
+            &mut rc,
+            [0, 1],
+            old_options.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        if dir.offset > 256 {
+            break;
+        }
+        Commit::append(&io, &pc, &dir, None)
+            .unwrap()
+            .finish(&mut io, &mut pc, &mut rc, old_options.disk_version)
+            .unwrap();
+    }
+    drop(io);
+    let before = device.as_bytes().to_vec();
+    assert_eq!(
+        admin::gc(
+            &mut device,
+            old_options,
+            &mut [0; 64],
+            &mut [0; 64],
+            256,
+            &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
+            &mut FilesystemTraversal::new(old_options.disk_version),
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
+fn gc_rejects_extensions_before_compacting_local_move_share() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, options().geometry).unwrap();
+    let dir =
+        littlefs_rust::c_port::metadata::fetch(&mut io, &mut rc, [0, 1], DISK_VERSION, &mut 0)
+            .unwrap();
+    let mut commit = Commit::append(&io, &pc, &dir, None).unwrap();
+    for (tag, data) in [
+        ((0x7ff << 20) | (0x3ff << 10) | 12, &[0; 12][..]),
+        ((0x701 << 20) | 1, &b"x"[..]),
+    ] {
+        commit
+            .attr(&mut io, &mut pc, &mut rc, tag, Source::Memory(data))
+            .unwrap();
+    }
+    commit
+        .finish(&mut io, &mut pc, &mut rc, DISK_VERSION)
+        .unwrap();
+    loop {
+        let dir =
+            littlefs_rust::c_port::metadata::fetch(&mut io, &mut rc, [0, 1], DISK_VERSION, &mut 0)
+                .unwrap();
+        if dir.offset > 256 {
+            break;
+        }
+        Commit::append(&io, &pc, &dir, None)
+            .unwrap()
+            .finish(&mut io, &mut pc, &mut rc, DISK_VERSION)
+            .unwrap();
+    }
+    drop(io);
+    let before = device.as_bytes().to_vec();
+    assert_eq!(
+        admin::gc(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64],
+            256,
+            &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
+            &mut FilesystemTraversal::new(DISK_VERSION),
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
 }
 
 #[test]
