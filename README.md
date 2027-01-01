@@ -40,8 +40,8 @@ identified as such from its own tail alone. Name lookup does not support active
 global moves affecting the pair.
 
 Directory creation, splitting or mutating across pairs, relocation/bad-block
-recovery, path-based mutations, and firmware integration are not yet part of
-this crate. Mount does not perform
+recovery, path-based mutations, and production firmware integration are not
+yet part of this crate. Mount does not perform
 orphan/move recovery or upgrade older superblocks. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
@@ -166,6 +166,11 @@ The low-level API is exposed from `littlefs_rust::c_port`. Applications provide
 their own block device, read/program caches, geometry, and allocation policy.
 `Config`, `BlockDevice`, `MemoryBlockDevice`, and `Error` are re-exported at the
 crate root (the memory device requires allocation).
+
+For a bounded read-only firmware adapter, including its limitations and the
+specific Muezzin/C integration blockers, see
+[docs/firmware-integration.md](docs/firmware-integration.md). It is not wired
+into either firmware and must not be used as a writable mount.
 
 ## Resource configuration
 

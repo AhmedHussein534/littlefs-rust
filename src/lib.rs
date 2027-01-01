@@ -8,6 +8,7 @@ extern crate std;
 
 pub mod block_device;
 pub mod c_port;
+pub mod firmware;
 mod format;
 pub mod types;
 
