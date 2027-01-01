@@ -43,6 +43,9 @@ cargo check --no-default-features
 cargo test
 ```
 
+For the C v2.9/disk v2.1 parity inventory and the opt-in standalone C
+interoperability harness, see [docs/parity.md](docs/parity.md).
+
 The Muezzin prototype retains a compatibility module that uses this crate's
 source, allowing its existing C-oracle tests to continue exercising the same
 implementation.
