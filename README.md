@@ -316,13 +316,18 @@ wear-leveling policy or a record of erase counts.
 
 ## Filesystem-administration boundary
 
-`c_port::admin` operates on a quiescent device, without open file handles or
-uncommitted allocations, using caller-provided caches. Serialize access.
+`c_port::admin` operations except `size_with_open_files` require a quiescent
+device without open handles or uncommitted allocations. Serialize access.
 
 - `size` follows the metadata tail and committed CTZ chains like C
   `lfs_fs_size`, including repeated references but excluding orphan directory
   references not on that list. It applies pending moves but does not count
   externally held dirty or writing chains.
+- `size_with_open_files` additionally counts every dirty and writing CTZ chain
+  from a complete open-file registry, including unflushed cache overlays and
+  repeated references. Reservations alone are not counted. The caller must
+  supply enough scratch for every chain and reservation, and serialize access
+  to the device and registry.
 - `mkconsistent` performs supported upgrades, then moves, then bounded orphan
   repair. An error may leave earlier steps committed; remount and retry. Success
   does not prove general consistency.

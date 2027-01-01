@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See LICENSE-littlefs for the full license.
 
-//! Bounded filesystem administration for quiescent filesystems without open
-//! handles or uncommitted allocations. Callers must serialize device access.
+//! Bounded filesystem administration. Except for registry-backed size
+//! accounting, operations require no open handles or uncommitted allocations.
+//! Callers must serialize device access.
 
 use super::{
     BlockIo, Cache,
@@ -15,6 +16,7 @@ use super::{
     file::{self, RecoveryCompaction},
     lifecycle::{self, Options},
     metadata::{self, GlobalState, Query},
+    open_files::Registry,
     recovery,
 };
 use crate::{
@@ -151,14 +153,56 @@ pub fn size<D: BlockDevice>(
     let global = mounted.global_state;
     let blocks = mounted.superblock.block_count;
     let version = mounted.superblock.version;
-    let device = mounted.unmount();
+    let mut device = mounted.unmount_bounded();
     count(
-        &mut BlockIo::new(device, options.geometry)?,
+        &mut BlockIo::new(&mut device, options.geometry)?,
         &mut Cache::new(read),
         version,
         blocks,
         global,
     )
+}
+
+/// Count committed blocks and the registry's dirty and writing CTZ chains.
+/// Like C, repeated references are counted repeatedly and reservations alone
+/// are not counted. The registry must describe all open files on this mount;
+/// serialize access and do not mutate the device outside it. `N` is the maximum
+/// number of tracked chains and `reserved` must hold all registry reservations.
+pub fn size_with_open_files<D: BlockDevice, const N: usize>(
+    device: &mut D,
+    options: Options,
+    read: &mut [u8],
+    prog: &mut [u8],
+    registry: &Registry<'_, '_>,
+    reserved: &mut [u32],
+) -> Result<u32> {
+    let mounted = lifecycle::mount(device, options, read, prog)?;
+    let global = mounted.global_state;
+    let blocks = mounted.superblock.block_count;
+    let version = mounted.superblock.version;
+    if registry.block_count() != blocks {
+        return Err(Error::InvalidConfig);
+    }
+    let mut device = mounted.unmount_bounded();
+    registry.with_snapshot::<N, _>(reserved, |snapshot| {
+        let mut io = BlockIo::new(&mut device, options.geometry)?;
+        let mut cache = Cache::new(read);
+        let mut total = count(&mut io, &mut cache, version, blocks, global)?;
+        for chain in snapshot.chains {
+            ctz::traverse(
+                &mut io,
+                chain.pcache,
+                &mut cache,
+                chain.head,
+                chain.size,
+                |_| {
+                    total = total.checked_add(1).ok_or(Error::NoSpace)?;
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(total)
+    })
 }
 
 /// Repair a supported pending move or orphan, upgrading the superblock first
