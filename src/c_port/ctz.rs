@@ -8,7 +8,7 @@
 
 use super::{
     BlockIo, Cache,
-    allocator::BlockAllocator,
+    allocator::{BlockAllocator, Lookahead, RegisteredTraversalScratch, allocate_registered},
     metadata::Directory,
     open_files::{FileId, Registry},
 };
@@ -183,6 +183,82 @@ pub fn append_registered<D: BlockDevice>(
         Option<u32>,
     ) -> Result<u32>,
 ) -> Result<(u32, u32, usize)> {
+    append_registered_inner(
+        io,
+        rcache,
+        registry,
+        file,
+        head,
+        size,
+        data,
+        false,
+        &mut allocate,
+    )
+}
+
+/// Append one copy-on-write CTZ block using the mounted registry allocator.
+///
+/// All filesystem and in-flight blocks must be represented by the supplied
+/// registry and traversal scratch. The source must be flushed and remain live.
+/// Allocation reserves each candidate, including corrupt blocks, and retries
+/// corrupt erase or program failures. The output is flushed and validated,
+/// but not device-synced or published. Keep the lookahead checkpoint and all
+/// reservations until verified metadata publication. On failure abandon the
+/// transaction and recover before reusing the registry or lookahead.
+pub fn append_registered_with_lookahead<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    registry: &mut Registry<'_, '_>,
+    file: FileId,
+    head: u32,
+    size: u32,
+    data: &[u8],
+    directory: &Directory,
+    disk_version: u32,
+    lookahead: &mut Lookahead<'_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<(u32, u32, usize)> {
+    append_registered_inner(
+        io,
+        rcache,
+        registry,
+        file,
+        head,
+        size,
+        data,
+        true,
+        &mut |io, rcache, registry, file, _bad| {
+            allocate_registered::<N, D>(
+                io,
+                rcache,
+                directory,
+                disk_version,
+                lookahead,
+                registry,
+                file,
+                scratch,
+            )
+        },
+    )
+}
+
+fn append_registered_inner<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    registry: &mut Registry<'_, '_>,
+    file: FileId,
+    head: u32,
+    size: u32,
+    data: &[u8],
+    already_reserved: bool,
+    allocate: &mut impl FnMut(
+        &mut BlockIo<'_, D>,
+        &mut Cache<'_>,
+        &mut Registry<'_, '_>,
+        FileId,
+        Option<u32>,
+    ) -> Result<u32>,
+) -> Result<(u32, u32, usize)> {
     let geometry = io.device.config();
     if registry.block_count() as usize != geometry.block_count || geometry.block_size < 128 {
         return Err(Error::InvalidConfig);
@@ -208,7 +284,13 @@ pub fn append_registered<D: BlockDevice>(
             if block == head {
                 return Err(Error::Unsupported);
             }
-            registry.reserve(file, block)?;
+            if already_reserved {
+                if !registry.is_reserved(file, block)? {
+                    return Err(Error::Unsupported);
+                }
+            } else {
+                registry.reserve(file, block)?;
+            }
             let attempt = {
                 let pcache = registry.cache_mut(file)?;
                 (|| {
@@ -601,7 +683,8 @@ mod tests {
     use crate::{
         block_device::MemoryBlockDevice,
         c_port::{
-            allocator::BlockAllocator,
+            allocator::{BlockAllocator, TraversalPair},
+            commit::Commit,
             open_files::{FileSlot, Identity, ReservationSlot},
         },
         types::Config,
@@ -925,6 +1008,115 @@ mod tests {
             );
             assert!(registry.is_poisoned());
             assert_eq!(registry.published(file), Err(Error::Unsupported));
+        }
+    }
+
+    #[test]
+    fn lookahead_append_retries_bad_blocks_and_keeps_allocations_reserved() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        let input: Vec<u8> = (0..700).map(|i| (i * 13 + 7) as u8).collect();
+        for fault in [
+            Fault::Erase,
+            Fault::Program,
+            Fault::SilentProgram,
+            Fault::Io,
+        ] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault,
+                bad: 20,
+                erases: Vec::new(),
+            };
+            let mut rb = [0; 128];
+            let mut pb = [0; 128];
+            let mut fb = [0; 128];
+            let mut rcache = Cache::new(&mut rb);
+            let mut pcache = Cache::new(&mut pb);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 0, None)
+                .unwrap()
+                .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+                .unwrap();
+            let dir =
+                crate::c_port::metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0)
+                    .unwrap();
+            let mut files = [FileSlot::empty()];
+            let mut reservations = [const { ReservationSlot::empty() }; 16];
+            let mut registry = Registry::new(&mut files, &mut reservations, 32, 1).unwrap();
+            let id = registry
+                .register(
+                    Identity {
+                        pair: [0, 1],
+                        id: 0,
+                    },
+                    Cache::new(&mut fb),
+                )
+                .unwrap();
+            let mut lookahead_buffer = [0; 1];
+            let mut lookahead = Lookahead::new(32, 20, &mut lookahead_buffer).unwrap();
+            let mut reserved = [0; 16];
+            let mut bitmap = [0; 4];
+            let mut pairs = [TraversalPair::default(); 8];
+            let mut scratch = RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            };
+            let mut head = LFS_NULL;
+            let mut size = 0;
+            let mut written = 0;
+            while written < input.len() {
+                let result = append_registered_with_lookahead::<4, _>(
+                    &mut io,
+                    &mut rcache,
+                    &mut registry,
+                    id,
+                    head,
+                    size,
+                    &input[written..],
+                    &dir,
+                    0x0002_0001,
+                    &mut lookahead,
+                    &mut scratch,
+                );
+                if matches!(fault, Fault::Io) {
+                    assert_eq!(result, Err(Error::Io));
+                    assert!(registry.is_poisoned());
+                    break;
+                }
+                let (next, new_size, count) = result.unwrap();
+                head = next;
+                size = new_size;
+                written += count;
+            }
+            assert_eq!(io.device.erases.iter().filter(|&&b| b == 20).count(), 1);
+            if matches!(fault, Fault::Io) {
+                continue;
+            }
+            assert!(registry.is_reserved(id, 20).unwrap());
+            assert!(!registry.is_poisoned());
+            let mut actual = vec![0; input.len()];
+            let mut pos = 0;
+            while pos < actual.len() {
+                let (block, off) =
+                    find(&mut io, None, &mut rcache, head, size, pos as u32).unwrap();
+                assert_ne!(block, 20);
+                let count = core::cmp::min(actual.len() - pos, cfg.block_size - off);
+                io.read(
+                    None,
+                    &mut rcache,
+                    count,
+                    block,
+                    off,
+                    &mut actual[pos..pos + count],
+                )
+                .unwrap();
+                pos += count;
+            }
+            assert_eq!(actual, input);
         }
     }
 

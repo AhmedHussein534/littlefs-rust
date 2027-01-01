@@ -463,16 +463,44 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         Ok(())
     }
 
+    // Guard a second operation after an earlier commit has changed topology.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn after_metadata_commit<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        struct Guard<'a, 'slots, 'cache> {
+            registry: &'a mut Registry<'slots, 'cache>,
+            complete: bool,
+        }
+        impl Drop for Guard<'_, '_, '_> {
+            fn drop(&mut self) {
+                if !self.complete {
+                    self.registry.poison();
+                }
+            }
+        }
+        self.check()?;
+        let mut guard = Guard {
+            registry: self,
+            complete: false,
+        };
+        let value = operation(guard.registry)?;
+        guard.complete = true;
+        Ok(value)
+    }
+
     /// Execute a metadata transaction and atomically apply its identity effects.
     ///
     /// `changes` must describe every splice, split and relocation in commit
     /// order, including all changes hidden inside the callback. The callback
     /// may reserve allocations but must not register, detach, or directly
     /// change file identities. This method does not derive events from
-    /// mutations. Existing mutation safety requirements remain in force. A
-    /// tracked mutation may retain open files only if they are independently
-    /// buffered and re-resolve metadata through their registry identities;
-    /// there must be no other file handles, directory cursors or writers.
+    /// mutations. Existing mutation safety requirements remain in force.
+    /// Open files must re-resolve metadata through their registry identities,
+    /// and either be independently buffered or have flushed CTZ snapshots
+    /// whose source chains and all unpublished blocks are registered. No
+    /// unregistered handles, directory cursors or external writers may exist.
     ///
     /// Invalid plans fail before the callback. Once the callback starts, any
     /// error, panic, or failed fixup poisons the registry; discard it after

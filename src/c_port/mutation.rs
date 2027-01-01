@@ -125,9 +125,73 @@ pub fn create<D: BlockDevice>(
     )
 }
 
+/// Create an empty path entry with registered allocation, automatic splitting,
+/// and reference-discovered wear relocation when compaction is due.
+///
+/// The mount, lookahead and registry must be serialized, all live files and
+/// unpublished allocations registered, and traversal scratch complete. Any
+/// error after a topology commit poisons the registry and requires remount.
+pub fn create_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<(Directory, File)> {
+    check(ns, config)?;
+    let global = ns.global.unwrap();
+    let (head, name) = parent(ns, io, rcache, path, seed)?;
+    file::validate_name(name, config.name_max)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        &head,
+        Some(global),
+        name,
+        config.disk_version,
+        seed,
+    )?;
+    if found.entry_type.is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    let directory = found.directory;
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    let needed = 12usize.checked_add(name.len()).ok_or(Error::NoSpace)?;
+    let needs_compaction = !directory.erased
+        || directory.count >= 0x3ff
+        || needed > file::metadata_capacity(limit, directory.offset, config.disk_version);
+    let relocate = needs_compaction && config.metadata_relocation_due(&directory)?;
+    if relocate {
+        super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+    }
+    let mut finish = |registry: &mut Registry<'_, '_>| {
+        let (head, name) = if relocate {
+            parent(ns, io, rcache, path, seed)?
+        } else {
+            (head, name)
+        };
+        super::allocator::create_file_with_split::<N, D>(
+            io, pcache, rcache, &head, global, name, config, *seed, lookahead, registry, scratch,
+        )
+        .map(|result| result.value)
+    };
+    if relocate {
+        registry.after_metadata_commit(finish)
+    } else {
+        finish(registry)
+    }
+}
+
 /// Remove a file or an empty directory, using an orphan marker when its
 /// predecessor differs from its parent. Empty non-head split segments are
-/// unlinked after deletion; emptying a split head remains unsupported.
+/// unlinked after deletion; a split head remains linked when it becomes empty.
 pub fn remove<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -150,21 +214,16 @@ pub fn remove<D: BlockDevice>(
         seed,
     )?;
     let dir = found.directory;
-    let split_predecessor = if found.entry_type.is_some()
-        && dir.count <= 1
-        && (head.split || !same_pair(head.pair, dir.pair))
-    {
-        if same_pair(head.pair, dir.pair) {
-            return Err(Error::Unsupported);
-        }
-        let pred = predecessor(io, rcache, dir.pair, config, seed)?;
-        if !pred.split {
-            return Err(Error::Unsupported);
-        }
-        Some(pred)
-    } else {
-        None
-    };
+    let split_predecessor =
+        if found.entry_type.is_some() && dir.count <= 1 && !same_pair(head.pair, dir.pair) {
+            let pred = predecessor(io, rcache, dir.pair, config, seed)?;
+            if !pred.split {
+                return Err(Error::Unsupported);
+            }
+            Some(pred)
+        } else {
+            None
+        };
     match found.entry_type {
         None => Err(Error::NotFound),
         Some(LFS_TYPE_DIR) => {
@@ -681,19 +740,15 @@ pub fn rename<D: BlockDevice>(
             }
         }
     }
-    let split_predecessor =
-        if !same && dir.count <= 1 && (head.split || !same_pair(head.pair, dir.pair)) {
-            if same_pair(head.pair, dir.pair) {
-                return Err(Error::Unsupported);
-            }
-            let pred = predecessor(io, cache, dir.pair, config, seed)?;
-            if !pred.split {
-                return Err(Error::Unsupported);
-            }
-            Some(pred)
-        } else {
-            None
-        };
+    let split_predecessor = if !same && dir.count <= 1 && !same_pair(head.pair, dir.pair) {
+        let pred = predecessor(io, cache, dir.pair, config, seed)?;
+        if !pred.split {
+            return Err(Error::Unsupported);
+        }
+        Some(pred)
+    } else {
+        None
+    };
     validate_name(new_name, config)?;
     if destination.entry_type.is_none() && target.count >= 0x3ff {
         return Err(Error::NoSpace);
@@ -929,10 +984,9 @@ fn tracked_lookup<D: BlockDevice>(
 }
 
 /// Create and automatically apply the insertion fixup. Registered file
-/// handles may remain open only when fully buffered and re-resolved through
-/// their updated identities before metadata access. No directory cursors,
-/// unregistered handles or other writers may exist. Allocator and
-/// serialization rules remain in force.
+/// handles must satisfy [`Registry::metadata_transaction`]'s snapshot and
+/// identity requirements. No directory cursors, unregistered handles or
+/// other writers may exist. Allocator and serialization rules remain in force.
 pub fn create_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,
@@ -990,10 +1044,10 @@ pub fn mkdir_tracked<D: BlockDevice>(
 }
 
 /// Remove and automatically apply the deletion fixup. Registered file
-/// handles may remain open only when fully buffered and re-resolved through
-/// their updated identities before metadata access. No directory cursors,
-/// unregistered handles or other writers may exist. Detached files retain
-/// reservations; other mutation safety requirements remain in force.
+/// handles must satisfy [`Registry::metadata_transaction`]'s snapshot and
+/// identity requirements. No directory cursors, unregistered handles or
+/// other writers may exist. Detached files retain reservations; other mutation
+/// safety requirements remain in force.
 pub fn remove_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,
@@ -1021,11 +1075,10 @@ pub fn remove_tracked<D: BlockDevice>(
 
 /// Rename and automatically apply source, replacement and splice fixups,
 /// including cross-pair moves. A failed operation poisons the registry because
-/// either metadata commit may have become durable. Registered file handles
-/// may remain open only when fully buffered and re-resolved through their
-/// updated identities before metadata access. No directory cursors,
-/// unregistered handles or other writers may exist; other mutation safety
-/// requirements remain in force.
+/// either metadata commit may have become durable. Registered file handles must
+/// satisfy [`Registry::metadata_transaction`]'s snapshot and identity
+/// requirements. No directory cursors, unregistered handles or other writers
+/// may exist; other mutation safety requirements remain in force.
 pub fn rename_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,

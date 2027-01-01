@@ -1995,3 +1995,109 @@ fn mkdir_without_metadata_capacity_does_not_allocate_or_publish() {
         .is_ok()
     );
 }
+
+#[test]
+fn empty_split_head_retains_lookup_iteration_and_safety_guards() {
+    let (mut device, ns) = setup();
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    for path in [b"src".as_slice(), b"src/a"] {
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, path, FC, &mut 0, &mut alloc).unwrap();
+    }
+    for path in [b"src/a/file".as_slice(), b"src/y", b"src/z"] {
+        mutation::create(
+            &ns,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            path,
+            b"data",
+            &mut [0; 128],
+            FC,
+            &mut 0,
+            &mut alloc,
+        )
+        .unwrap();
+    }
+    let head = ns
+        .resolve(&mut io, &mut rc, b"src/a", &mut 0)
+        .unwrap()
+        .parent
+        .unwrap();
+    let (head, _) = littlefs_rust::c_port::file::split_directory(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &head,
+        GlobalState::default(),
+        1,
+        [50, 51],
+        FC,
+        0,
+    )
+    .unwrap();
+    assert_eq!(head.count, 1);
+    drop(io);
+    let before = device.as_bytes().to_vec();
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    assert_eq!(
+        mutation::remove(
+            &ns, &mut io, &mut pc, &mut rc, b"src/a", FC, &mut 0, &mut alloc
+        ),
+        Err(Error::NotEmpty)
+    );
+    drop(io);
+    assert_eq!(device.as_bytes(), before);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    mutation::rename(
+        &ns, &mut io, &mut pc, &mut rc, b"src/a", b"src/zz", FC, &mut 0, &mut alloc,
+    )
+    .unwrap();
+    let empty = metadata::fetch(&mut io, &mut rc, head.pair, FC.disk_version, &mut 0).unwrap();
+    assert!(empty.split);
+    assert_eq!(empty.count, 0);
+    assert!(ns.resolve(&mut io, &mut rc, b"src/zz/file", &mut 0).is_ok());
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"src/0",
+        b"data",
+        &mut [0; 128],
+        FC,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::mkdir(
+        &ns, &mut io, &mut pc, &mut rc, b"src/1", FC, &mut 0, &mut alloc,
+    )
+    .unwrap();
+    let mut cursor = ns.open_dir(&mut io, &mut rc, b"src", &mut 0).unwrap();
+    let mut names = Vec::new();
+    while let Some(info) = cursor.read(&mut io, &mut rc, &mut 0).unwrap() {
+        names.push(info.name);
+    }
+    assert_eq!(
+        names,
+        [
+            b".".to_vec(),
+            b"..".to_vec(),
+            b"0".to_vec(),
+            b"1".to_vec(),
+            b"y".to_vec(),
+            b"z".to_vec(),
+            b"zz".to_vec()
+        ]
+    );
+}
