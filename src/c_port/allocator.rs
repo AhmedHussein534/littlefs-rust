@@ -1283,10 +1283,11 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// relocation is due. Identity fixups are applied to the supplied registry.
 /// A failed discovery performs no writes; a failed commit poisons the registry
 /// and lookahead and requires remount/recovery. A corrupt inactive compaction
-/// target may be replaced after topology discovery. A full referring parent is
-/// compacted first, or relocated when its own parent is known. Preparation is
-/// depth-bounded; hard-tail-only referring parents, splits and ambiguous
-/// source or sync errors fail closed. Fixed-root replacement remains unsupported.
+/// target may be replaced after topology discovery. Full referring parents and
+/// predecessors are prepared first, including relocation when their own parent
+/// is known. Preparation is depth-bounded; hard-tail-only referring pairs, splits
+/// and ambiguous source or sync errors fail closed. Fixed-root replacement remains
+/// unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1332,25 +1333,33 @@ fn compact_directory_discovering_inner<const N: usize, D: BlockDevice>(
         if fresh != *directory {
             return Err(Error::Unsupported);
         }
-        let parent = match topology {
-            DiscoveredRelocationTopology::ChildInParentTail { parent, .. } => Some((parent, 24)),
-            DiscoveredRelocationTopology::ChildWithPredecessor { parent, .. } => Some((parent, 28)),
-            DiscoveredRelocationTopology::HardTail { .. } => None,
+        let references = match topology {
+            DiscoveredRelocationTopology::ChildInParentTail { parent, .. } => {
+                [Some((parent, 24)), None]
+            }
+            DiscoveredRelocationTopology::ChildWithPredecessor {
+                parent,
+                predecessor,
+                ..
+            } => [Some((parent, 28)), Some((predecessor, 28))],
+            DiscoveredRelocationTopology::HardTail { predecessor } => {
+                [Some((predecessor, 12)), None]
+            }
         };
-        if let Some((parent, needed)) = parent {
+        for (reference, needed) in references.into_iter().flatten() {
             let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-            let full = !parent.erased
-                || file::metadata_capacity(limit, parent.offset, config.disk_version) < needed;
-            if full && config.metadata_relocation_due(&parent)? {
-                let (_, parent_topology) = discover_relocation_topology(
+            let full = !reference.erased
+                || file::metadata_capacity(limit, reference.offset, config.disk_version) < needed;
+            if full && config.metadata_relocation_due(&reference)? {
+                let (_, reference_topology) = discover_relocation_topology(
                     io,
                     rcache,
-                    parent.pair,
+                    reference.pair,
                     global,
                     config.disk_version,
                 )?;
                 if matches!(
-                    parent_topology,
+                    reference_topology,
                     DiscoveredRelocationTopology::HardTail { .. }
                 ) {
                     return Err(Error::Unsupported);
@@ -1359,7 +1368,7 @@ fn compact_directory_discovering_inner<const N: usize, D: BlockDevice>(
                     io,
                     pcache,
                     rcache,
-                    &parent,
+                    &reference,
                     global,
                     config,
                     seed,
