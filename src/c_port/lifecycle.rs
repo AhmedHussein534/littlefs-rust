@@ -1139,6 +1139,46 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })
     }
 
+    /// Expand the fixed superblock into a new root, preserving registered files.
+    /// A failed transaction poisons the mount and requires remount/recovery.
+    pub fn expand_root(&mut self) -> Result<()> {
+        use super::allocator::{RegisteredTraversalScratch, TraversalPair};
+        fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
+            let mut result = alloc::vec::Vec::new();
+            result.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+            result.resize(len, value);
+            Ok(result)
+        }
+        let count = self.registry.block_count() as usize;
+        let mut reserved = scratch(count, 0)?;
+        let mut bitmap = scratch(count.div_ceil(8), 0)?;
+        let mut pairs = scratch(count, TraversalPair::default())?;
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let root = self.managed.root();
+        let config = self.managed.config.file;
+        let global = self.managed.mounted.global_state;
+        let seed = self.managed.mounted.seed;
+        self.with_write(|io, rcache, pcache, lookahead, registry| {
+            super::allocator::expand_root_registered::<64, _>(
+                io,
+                pcache,
+                rcache,
+                &root,
+                global,
+                config,
+                seed,
+                lookahead,
+                registry,
+                &mut scratch,
+            )?;
+            Ok(())
+        })
+    }
+
     /// Remove a path while keeping registered file identities consistent.
     /// Unsupported metadata topologies and non-head predecessor relocations
     /// fail closed; a failed metadata transaction requires remount.
@@ -1305,16 +1345,38 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         self.with_write(|io, rcache, pcache, lookahead, registry| {
             let directory =
                 metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
-            let relocate = config.metadata_relocation_due(&directory)?
-                && super::file::rewrite_requires_compaction(
+            let compact = super::file::rewrite_requires_compaction(
+                &directory,
+                file.len,
+                scratch.len(),
+                file.attrs,
+                config,
+                io.device.config().block_size,
+            )?;
+            let relocate = compact && config.metadata_relocation_due(&directory)?;
+            let expand = compact
+                && super::allocator::root_expansion_due::<N, _>(
+                    io,
+                    rcache,
                     &directory,
-                    file.len,
-                    scratch.len(),
-                    file.attrs,
                     config,
-                    io.device.config().block_size,
+                    registry,
+                    &mut traversal,
                 )?;
-            if relocate {
+            if expand {
+                super::allocator::expand_root_registered::<N, _>(
+                    io,
+                    pcache,
+                    rcache,
+                    &directory,
+                    global,
+                    config,
+                    seed,
+                    lookahead,
+                    registry,
+                    &mut traversal,
+                )?;
+            } else if relocate {
                 super::allocator::compact_directory_discovering::<N, _>(
                     io,
                     pcache,
@@ -1358,7 +1420,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 )?;
                 Ok(())
             };
-            if relocate {
+            if relocate || expand {
                 registry.metadata_transaction(&[], finish)
             } else {
                 finish(registry)
@@ -1871,19 +1933,26 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                 let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-                let needed = if chain.is_some() {
-                    12
-                } else {
-                    4 + file.inline.len()
-                };
-                let relocate = config.metadata_relocation_due(&directory)?
-                    && (!directory.erased
-                        || super::file::metadata_capacity(
-                            limit,
-                            directory.offset,
-                            config.disk_version,
-                        ) < needed);
-                if relocate {
+                let needed = file
+                    .attrs
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .try_fold(
+                        if chain.is_some() {
+                            12usize
+                        } else {
+                            4 + file.inline.len()
+                        },
+                        |total, attr| total.checked_add(4)?.checked_add(attr.buffer.len()),
+                    )
+                    .ok_or(Error::NoSpace)?;
+                let compact = !directory.erased
+                    || super::file::metadata_capacity(limit, directory.offset, config.disk_version)
+                        < needed;
+                let relocate = compact && config.metadata_relocation_due(&directory)?;
+                let fixed_root = directory.pair == [0, 1] || directory.pair == [1, 0];
+                if compact && (relocate || (fixed_root && config.block_cycles > 0)) {
                     use super::allocator::{RegisteredTraversalScratch, TraversalPair};
                     fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
                         let mut result = alloc::vec::Vec::new();
@@ -1900,18 +1969,40 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         bitmap: &mut bitmap,
                         pairs: &mut pairs,
                     };
-                    super::allocator::compact_directory_discovering::<64, _>(
+                    if super::allocator::root_expansion_due::<64, _>(
                         io,
-                        pcache,
                         rcache,
                         &directory,
-                        global,
                         config,
-                        seed,
-                        lookahead,
                         registry,
                         &mut traversal,
-                    )?;
+                    )? {
+                        super::allocator::expand_root_registered::<64, _>(
+                            io,
+                            pcache,
+                            rcache,
+                            &directory,
+                            global,
+                            config,
+                            seed,
+                            lookahead,
+                            registry,
+                            &mut traversal,
+                        )?;
+                    } else if relocate {
+                        super::allocator::compact_directory_discovering::<64, _>(
+                            io,
+                            pcache,
+                            rcache,
+                            &directory,
+                            global,
+                            config,
+                            seed,
+                            lookahead,
+                            registry,
+                            &mut traversal,
+                        )?;
+                    }
                 }
                 registry.metadata_transaction(&[], |registry| {
                     let identity = registry.identity(file.id)?.ok_or(Error::Unsupported)?;

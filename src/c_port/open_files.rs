@@ -78,7 +78,7 @@ fn validate_metadata_changes(changes: &[MetadataChange], block_count: u32) -> Re
                 valid_pair(pair, block_count)
                     && valid_pair(tail, block_count)
                     && !overlaps(pair, tail)
-                    && at > 0
+                    && (at > 0 || same_pair(pair, [0, 1]))
                     && at < 0x3ff
             }
             MetadataChange::Relocate { from, to } => {

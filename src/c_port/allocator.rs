@@ -778,6 +778,124 @@ pub(super) fn create_file_with_split<const N: usize, D: BlockDevice>(
     }
 }
 
+/// Check C's fixed-superblock expansion trigger and free-space threshold.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn root_expansion_due<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    root: &Directory,
+    config: FileConfig,
+    registry: &Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<bool> {
+    if !(root.pair == [0, 1] || root.pair == [1, 0]) || config.block_cycles < 0 {
+        return Ok(false);
+    }
+    if config.block_cycles == 0 {
+        return Err(Error::InvalidConfig);
+    }
+    let period = ((config.block_cycles as u32) + 1) | 1;
+    if root.revision.wrapping_add(1) % period != 0 {
+        return Ok(false);
+    }
+    let count = registry.block_count();
+    let live = registry.with_snapshot::<N, _>(scratch.reserved, |snapshot| {
+        let mut traversal = BufferedFilesystemTraversal {
+            disk_version: config.disk_version,
+            in_flight: snapshot.chains,
+            reserved: snapshot.reserved,
+            bitmap: scratch.bitmap,
+            pairs: scratch.pairs,
+        };
+        count_live_blocks(&mut traversal, io, rcache, root)
+    })?;
+    let free = count.checked_sub(live).ok_or(Error::Corrupt)?;
+    Ok(free > count / 8 && free >= 2)
+}
+
+/// Expand the fixed root using registered allocation and identity fixups.
+/// The caller must refresh its mounted root after this transaction.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub fn expand_root_registered<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    root: &Directory,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    if !(root.pair == [0, 1] || root.pair == [1, 0]) {
+        return Err(Error::Unsupported);
+    }
+    let result = registry.metadata_reported_transaction(|registry| {
+        loop {
+            let first = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                root,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let second = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                root,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let pair = [first, second];
+            let mut attempt = MetadataAttempt::new(&mut *io.device, pair);
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                file::expand_root(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    root,
+                    global,
+                    pair,
+                    config,
+                    seed,
+                )
+            };
+            match outcome {
+                Err(Error::Corrupt) if attempt.can_retry() => {
+                    pcache.zero();
+                    rcache.drop_contents();
+                }
+                Err(error) => return Err(error),
+                Ok(value) => {
+                    let change = MetadataChange::Split {
+                        pair: root.pair,
+                        tail: value.1.pair,
+                        at: 0,
+                    };
+                    return Ok((value, [change]));
+                }
+            }
+        }
+    });
+    match result {
+        Ok((value, [change])) => {
+            commit_lookahead(lookahead);
+            Ok(TrackedMutation { value, change })
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
+}
+
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn remove_path_registered<const N: usize, D: BlockDevice>(
     ns: &super::namespace::Namespace,

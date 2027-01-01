@@ -71,8 +71,15 @@ program or verification when its allocator retains all attempted blocks. Once th
 old head is touched, or another block or sync fails, the operation fails closed.
 C and Rust recover each tested interrupted split retry. Explicit split primitives
 and custom allocators that do not opt in still do not retry.
-Not all mounted/path commits are routed here, and root expansion remains absent.
-Unsupported and ambiguous topology remains fail-closed.
+Root expansion is supported by `TrackedManaged::expand_root` and
+`allocator::expand_root_registered`: a fresh pair receives the full root,
+then the fixed pair atomically retains the superblock entry and links the new
+root. Registry identities and mounted root are refreshed. C and Rust recover
+each tested interruption, including fresh-pair retry. Mounted file creation
+and buffered/append sync trigger expansion at the C revision and free-space
+threshold when compaction is needed; other metadata operations do not yet do so.
+Not all mounted/path commits are routed here. Unsupported and ambiguous
+topology remains fail-closed.
 
 `TrackedManaged::sync_buffered_file` automatically discovers and relocates a
 due non-root metadata pair when the buffered write needs compaction, then
