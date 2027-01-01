@@ -12,17 +12,22 @@ use littlefs_rust::{
     },
 };
 
-const BLOCK_COUNT: usize = 64;
-const BLOCK_SIZE: usize = 512;
 const DISK_VERSION: u32 = 0x0002_0001;
 
 #[test]
 #[ignore = "requires LFS_C_ORACLE; see docs/parity.md"]
 fn c_and_rust_read_each_others_images() {
+    for (block_size, block_count) in [(256, 96), (512, 64), (1024, 32)] {
+        exchange_images(block_size, block_count);
+    }
+}
+
+fn exchange_images(block_size: usize, block_count: usize) {
     let oracle =
         std::env::var_os("LFS_C_ORACLE").expect("set LFS_C_ORACLE to the oracle executable");
     let seed_output = Command::new(&oracle)
         .arg("seed")
+        .arg(block_size.to_string())
         .output()
         .expect("run C seed");
     assert!(
@@ -32,13 +37,13 @@ fn c_and_rust_read_each_others_images() {
     );
     assert_eq!(
         seed_output.stdout.len(),
-        BLOCK_COUNT + BLOCK_COUNT * BLOCK_SIZE
+        block_count + block_count * block_size
     );
-    let (live, image) = seed_output.stdout.split_at(BLOCK_COUNT);
+    let (live, image) = seed_output.stdout.split_at(block_count);
     let mut device = MemoryBlockDevice::from_bytes(
         Config {
-            block_size: BLOCK_SIZE,
-            block_count: BLOCK_COUNT,
+            block_size,
+            block_count,
         },
         image,
     )
@@ -52,7 +57,7 @@ fn c_and_rust_read_each_others_images() {
         disk_version: DISK_VERSION,
         file_max: i32::MAX as u32,
         name_max: 255,
-        inline_max: 64,
+        inline_max: if block_size == 256 { 32 } else { 64 },
         metadata_max: None,
     };
     let mut read_buffer = [0; 128];
@@ -162,7 +167,7 @@ fn c_and_rust_read_each_others_images() {
             || panic!("inline truncate should not allocate"),
         )
         .unwrap();
-    let mut available = (2..BLOCK_COUNT).filter(|&block| live[block] == 0);
+    let mut available = (2..block_count).filter(|&block| live[block] == 0);
     let (directory, zulu) = File::create(
         &mut io,
         &mut pcache,
@@ -182,6 +187,7 @@ fn c_and_rust_read_each_others_images() {
 
     let mut child = Command::new(&oracle)
         .arg("verify")
+        .arg(block_size.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

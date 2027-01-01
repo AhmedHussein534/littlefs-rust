@@ -1621,6 +1621,16 @@ fn c_and_rust_configured_attribute_handles_agree() {
 fn c_and_rust_stateful_file_sequence_agrees() {
     let image = c_format();
     let c_image = oracle("handles", Some("record"), &image, &[]);
+    let c_sync = oracle("handles-sync", Some("record"), &image, &[]);
+    let c_truncate = oracle("handles-truncate", Some("record"), &image, &[]);
+    assert_eq!(
+        rust_read(&mut MemoryBlockDevice::from_bytes(CONFIG, &c_sync).unwrap()),
+        b"abc\0\0z"
+    );
+    assert_eq!(
+        rust_read(&mut MemoryBlockDevice::from_bytes(CONFIG, &c_truncate).unwrap()),
+        b"abc"
+    );
     let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
     let mut rb = [0; 128];
     let mut pb = [0; 128];
@@ -1675,6 +1685,9 @@ fn c_and_rust_stateful_file_sequence_agrees() {
             &mut alloc,
         )
         .unwrap();
+    drop(io);
+    assert_eq!(c_read(device.as_bytes()), c_read(&c_sync));
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
     handle.truncate(3).unwrap();
     assert_eq!(handle.tell(), 6);
     handle
@@ -1687,6 +1700,9 @@ fn c_and_rust_stateful_file_sequence_agrees() {
             &mut alloc,
         )
         .unwrap();
+    drop(io);
+    assert_eq!(c_read(device.as_bytes()), c_read(&c_truncate));
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
     let mut handle = FileHandle::open(
         &mut tracker,
         &mut io,
@@ -2907,6 +2923,41 @@ fn c_reads_replacement_after_lookahead_retries_bad_data_block() {
     assert_eq!(rust_read(&mut device.0), data);
 }
 
+#[test]
+fn c_relocates_a_bad_data_block_and_both_readers_agree() {
+    let image = c_write(&c_format(), b"old");
+    let data: Vec<_> = (0..1200).map(|i| (i * 13 + 7) as u8).collect();
+    let output = oracle("bad-write", Some("record"), &image, &data);
+    let end = output.iter().position(|&b| b == b'\n').unwrap();
+    let bad: usize = std::str::from_utf8(&output[..end])
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((2..CONFIG.block_count).contains(&bad));
+    let result = &output[end + 1..];
+    assert_eq!(result.len(), CONFIG.block_size * CONFIG.block_count);
+    assert_eq!(c_read(result), data);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, result).unwrap();
+    assert_eq!(rust_read(&mut device), data);
+}
+
+#[test]
+fn damaged_root_member_recovers_the_same_contents_in_c_and_rust() {
+    let mut image = c_write(&c_format(), b"initial");
+    for i in 0..40 {
+        image = c_write(&image, format!("version {i:02}").as_bytes());
+    }
+    for block in 0..2 {
+        let mut damaged = image.clone();
+        damaged[block * CONFIG.block_size..(block + 1) * CONFIG.block_size].fill(0xff);
+        assert_ne!(damaged, image, "root block {block} was already erased");
+        let c = c_read(&damaged);
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &damaged).unwrap();
+        assert_eq!(rust_read(&mut device), c, "damaged root block {block}");
+        assert!(c.starts_with(b"version "), "unexpected recovered contents");
+    }
+}
+
 fn rust_write_lookahead<D: BlockDevice>(device: &mut D, data: &[u8]) -> littlefs_rust::Result<()> {
     let mut rb = [0; 128];
     let mut pb = [0; 128];
@@ -3049,6 +3100,47 @@ fn interrupted_c_writes_recover_in_both_readers() {
             }
         }
     }
+}
+
+#[test]
+fn interrupted_c_metadata_compaction_recovers_in_both_readers() {
+    let mut image = c_write(&c_format(), b"initial");
+    let new = [0x53; 48];
+    for i in 0..50 {
+        let old = format!("C update {i:02}").into_bytes();
+        image = c_write(&image, &old);
+        let (result, erases, _) = c_fault_write(&image, &new, "m", -1, false);
+        assert_eq!(result, 0);
+        if erases == 0 {
+            continue;
+        }
+        for kind in ["p", "e", "s"] {
+            let (result, count, complete) = c_fault_write(&image, &new, kind, -1, false);
+            assert_eq!(result, 0);
+            assert!(count > 0);
+            assert_eq!(c_read(&complete), new);
+            for cut in 0..count {
+                for torn in if kind == "p" || kind == "e" {
+                    &[false, true][..]
+                } else {
+                    &[false][..]
+                } {
+                    let (result, observed, interrupted) =
+                        c_fault_write(&image, &new, kind, cut as i32, *torn);
+                    assert_eq!(result, -5, "C {kind} cut {cut}, torn {torn}");
+                    assert_eq!(observed, cut + 1);
+                    assert_recovered(
+                        &interrupted,
+                        &old,
+                        &new,
+                        &format!("C compaction {kind} cut {cut}, torn {torn}"),
+                    );
+                }
+            }
+        }
+        return;
+    }
+    panic!("failed to construct a C metadata compaction fixture");
 }
 
 struct FaultDevice {
