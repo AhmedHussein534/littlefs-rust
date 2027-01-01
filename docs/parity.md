@@ -68,14 +68,15 @@ once another reference pair is touched, or a different block or sync fails, the
 operation fails closed. C and Rust recovery are tested across interrupted retry.
 A corrupt inactive half during discovered non-fixed-pair compaction also triggers
 relocation; buffered and append sync route through this path when compaction is
-needed. C and Rust exercise retry and interrupted recovery. An append-file snapshot with an active-half `Corrupt` program or verification
-failure now retries by compacting the pre-append state into the other half;
-active-block read and sync errors remain fail-closed. This includes the fixed
-root when its other half remains writable, with C/Rust interruption tests.
+needed. C and Rust exercise retry and interrupted recovery. File publication (buffered, append and low-level create/rewrite) retries an
+active-half `Corrupt` program or verification failure by compacting the
+pre-append state into the other half; active-block read and sync errors remain
+fail-closed. This includes the fixed root when its other half remains writable,
+with C/Rust interruption tests for inline and CTZ data.
 When fixed-root compaction cannot erase/program/verify its target, Rust returns
 `NoSpace` as C does. `root-bad-compact` probes C's result directly.
-Buffered-file and namespace active-append retry and reference-update retry are
-not yet implemented.
+Wear-triggered relocation during this fallback, namespace active-append retry,
+and reference-update retry are not yet implemented.
 
 C v2.9 `lfs_dir_relocatingcommit` falls back from an active append returning
 `LFS_ERR_CORRUPT` to `lfs_dir_splittingcompact`; `lfs_dir_compact` retries a
