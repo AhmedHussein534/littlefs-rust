@@ -175,8 +175,11 @@ attributes are loaded into caller buffers and atomically published with the
 snapshot. Streaming and buffered opens follow C create, exclusive, truncate
 and append flag handling, including read-only combinations. After a write or commit
 failure, sync and close on the errored handle do not publish partial data.
-The mount remains poisoned and requires recovery/remount; C-style same-handle
-retry after uncertain I/O is not supported. CTZ source snapshots are pinned
+A streaming write that fails before its first replacement block is completed
+can be retried on the same handle after a bounded remount verifies unchanged
+metadata; existing reservations and other open handles remain registered.
+Failures after write progress or during metadata publication remain poisoned
+and require recovery/remount; full C-style same-handle retry is not supported. CTZ source snapshots are pinned
 and unpublished blocks are reserved until sync or close. Supported metadata
 relocations include the space needed for configured attributes; unsupported
 relocation topologies and full C parity remain fail-closed.
