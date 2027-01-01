@@ -51,6 +51,13 @@ bad-block handling,
 open-file/in-flight block tracking, complete traversal guarantees, and
 uncertain-write recovery are prerequisites for mounted mutation.
 
+Lifecycle failure tests inject an I/O error at each read of a C fixture's mount
+scan, including a callback that modifies its output before failing. Retrying
+with the same caller-owned buffers must remount and read correctly without
+program, erase, or sync callbacks. A separate C-oracle test reads a C-created
+CTZ file after a failed managed read and compares the result with C. These
+read-only tests do not establish recovery or writable-mount safety.
+
 ## Running the differential baseline
 
 The test exchanges bytes with a separate executable over stdin/stdout: C formats

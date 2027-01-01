@@ -1738,6 +1738,78 @@ fn c_and_rust_stateful_file_sequence_agrees() {
 }
 
 #[test]
+fn managed_read_retries_failed_ctz_read_on_c_image() {
+    struct FaultyRead<'a> {
+        inner: MemoryBlockDevice,
+        fail: &'a Cell<bool>,
+    }
+    impl BlockDevice for FaultyRead<'_> {
+        fn config(&self) -> Config {
+            self.inner.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<(), Error> {
+            if self.fail.replace(false) {
+                out.fill(0x5a);
+                return Err(Error::Io);
+            }
+            self.inner.read(block, off, out)
+        }
+        fn prog(&mut self, _: u32, _: usize, _: &[u8]) -> Result<(), Error> {
+            panic!("managed read must not program")
+        }
+        fn erase(&mut self, _: u32) -> Result<(), Error> {
+            panic!("managed read must not erase")
+        }
+        fn sync(&mut self) -> Result<(), Error> {
+            panic!("managed unmount must not sync")
+        }
+    }
+
+    let data: Vec<u8> = (0..1400).map(|i| (i % 251) as u8).collect();
+    let image = c_write(&c_format(), &data);
+    let expected = c_read(&image);
+    assert_eq!(expected, data);
+    let fail = Cell::new(false);
+    let mut device = FaultyRead {
+        inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        fail: &fail,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut mounted = lifecycle::mount_managed(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+    )
+    .unwrap();
+    let mut file = mounted.open_file(b"/record").unwrap();
+    let mut actual = vec![0; expected.len()];
+    fail.set(true);
+    assert_eq!(file.read(&mut actual), Err(Error::Io));
+    assert_eq!(file.tell(), 0);
+    assert_eq!(file.read(&mut actual), Ok(expected.len()));
+    assert_eq!(actual, expected);
+    drop(file);
+    mounted.unmount();
+    assert_eq!(device.inner.as_bytes(), image);
+}
+
+#[test]
 fn c_and_bounded_path_handle_exchange_ctz_data() {
     let original = vec![0x42; 1400];
     let image = c_write(&c_format(), &original);
