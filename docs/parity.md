@@ -101,9 +101,10 @@ recovery handles combined relocation/split interruptions. This does not yet
 automatically split every metadata mutation or bypass unsupported topology.
 `TrackedManaged::remove_path` and `mutation::remove_automatically` relocate a
 wear-due containing pair before removal, update registered identities, and
-fail closed for unsupported expanded-root or predecessor relocation. C and
-Rust recover every tested interrupted removal for co-located and distinct
-parent/predecessor topologies. `TrackedManaged::mkdir_path` and
+prepare supported split and expanded-root commits. Predecessor relocation
+still fails closed. C and Rust recover tested interrupted removal for
+co-located and distinct parent/predecessor topologies, and fixed-root
+expansion; subsequent expanded-root relocation is also interruption-tested. `TrackedManaged::mkdir_path` and
 `mutation::mkdir_automatically` split a full destination segment and apply
 registered identity changes before directory creation, and perform supported
 wear relocation or root expansion first. C and Rust recovery exercise head and
