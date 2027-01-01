@@ -1371,12 +1371,6 @@ fn directory_removal_with_separate_predecessor() {
     }
     assert!(matches!(
         mutation::rename(
-            &ns, &mut io, &mut pc, &mut rc, b"b", b"a", FC, &mut seed, &mut alloc
-        ),
-        Err(Error::Unsupported)
-    ));
-    assert!(matches!(
-        mutation::rename(
             &ns, &mut io, &mut pc, &mut rc, b"b", b"b/moved", FC, &mut seed, &mut alloc
         ),
         Err(Error::Unsupported)
@@ -1616,6 +1610,43 @@ fn removes_empty_directory_from_last_split_parent_segment_atomically() {
         Err(Error::NotFound)
     ));
     assert!(ns.resolve(&mut io, &mut rc, b"y", &mut 0).is_ok());
+}
+
+#[test]
+fn cross_pair_directory_replacement_returns_current_destination() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    for path in [b"src".as_slice(), b"dst", b"dst/old", b"src/tree"] {
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, path, FC, &mut 0, &mut alloc).unwrap();
+    }
+    let updated = mutation::rename(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"src/tree",
+        b"dst/old",
+        FC,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    let entry = ns.resolve(&mut io, &mut rc, b"dst/old", &mut 0).unwrap();
+    assert_eq!(updated, entry.parent.unwrap());
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"src/tree", &mut 0),
+        Err(Error::NotFound)
+    ));
 }
 
 #[test]

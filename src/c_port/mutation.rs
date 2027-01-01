@@ -57,6 +57,31 @@ fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
     a == b || a == [b[1], b[0]]
 }
 
+fn predecessor<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    child: [u32; 2],
+    config: FileConfig,
+    seed: &mut u32,
+) -> Result<Directory> {
+    let mut current = metadata::fetch(io, cache, [0, 1], config.disk_version, seed)?;
+    let mut visited = Vec::new();
+    loop {
+        if visited.len() >= io.device.config().block_count
+            || visited
+                .iter()
+                .any(|pair: &[u32; 2]| pair.iter().any(|b| current.pair.contains(b)))
+        {
+            return Err(Error::Corrupt);
+        }
+        visited.push(current.pair);
+        if same_pair(current.tail, child) {
+            return Ok(current);
+        }
+        current = metadata::fetch(io, cache, current.tail, config.disk_version, seed)?;
+    }
+}
+
 fn validate_name(name: &[u8], config: FileConfig) -> Result<()> {
     if name.len() > config.name_max as usize || name.len() > 0x3fe {
         return Err(Error::NameTooLong);
@@ -144,26 +169,7 @@ pub fn remove<D: BlockDevice>(
                 return Err(Error::Unsupported);
             }
             if !same_pair(dir.tail, child.pair) {
-                let mut predecessor =
-                    metadata::fetch(io, rcache, [0, 1], config.disk_version, seed)?;
-                let mut visited = Vec::new();
-                loop {
-                    if visited.len() >= io.device.config().block_count {
-                        return Err(Error::Corrupt);
-                    }
-                    if visited
-                        .iter()
-                        .any(|pair: &[u32; 2]| pair.iter().any(|b| predecessor.pair.contains(b)))
-                    {
-                        return Err(Error::Corrupt);
-                    }
-                    visited.push(predecessor.pair);
-                    if same_pair(predecessor.tail, child.pair) {
-                        break;
-                    }
-                    predecessor =
-                        metadata::fetch(io, rcache, predecessor.tail, config.disk_version, seed)?;
-                }
+                let predecessor = predecessor(io, rcache, child.pair, config, seed)?;
                 if predecessor.split
                     || predecessor.pair.iter().any(|b| {
                         dir.pair.contains(b) || child.pair.contains(b) || child.tail.contains(b)
@@ -477,7 +483,7 @@ fn attributes<D: BlockDevice>(
 }
 
 /// Rename entries using littlefs move state for cross-pair moves.
-/// Directory replacement is limited to an atomic same-pair predecessor update.
+/// Directory replacement uses orphan-marked predecessor updates when needed.
 /// A cross-pair directory move rejects paths whose intermediate prefixes cannot
 /// be resolved or intersect the moved directory; this conservatively prevents
 /// moving into a descendant.
@@ -514,6 +520,7 @@ pub fn rename<D: BlockDevice>(
         return Err(Error::Unsupported);
     }
     let mut replacement_tail = None;
+    let mut replacement = None;
     if let Some(dest_kind) = destination.entry_type {
         if same && destination.id == found.id {
             return Ok(dir);
@@ -536,19 +543,41 @@ pub fn rename<D: BlockDevice>(
             let source_pair = ns.entry_pair(io, cache, &source)?;
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, cache, &child, &mut share)?;
-            if !same
-                || target.split
-                || !same_pair(target.tail, child.pair)
-                || share != GlobalState::default()
-                || child.pair.iter().any(|block| source_pair.contains(block))
-                || child.pair.iter().any(|block| target.pair.contains(block))
+            if child.pair.iter().any(|block| source_pair.contains(block))
+                || child
+                    .pair
+                    .iter()
+                    .any(|block| target.pair.contains(block) || dir.pair.contains(block))
                 || source_pair.iter().any(|block| target.pair.contains(block))
-                || child.tail.iter().any(|block| child.pair.contains(block))
-                || child.tail.iter().any(|block| target.pair.contains(block))
+                || child
+                    .tail
+                    .iter()
+                    .any(|block| child.pair.contains(block) || target.pair.contains(block))
             {
                 return Err(Error::Unsupported);
             }
-            replacement_tail = Some(child.tail);
+            if same
+                && !target.split
+                && same_pair(target.tail, child.pair)
+                && share == GlobalState::default()
+            {
+                replacement_tail = Some(child.tail);
+            } else {
+                let pred = predecessor(io, cache, child.pair, config, seed)?;
+                if pred.split
+                    || pred
+                        .pair
+                        .iter()
+                        .any(|block| child.pair.contains(block) || child.tail.contains(block))
+                    || (pred.pair.iter().any(|b| target.pair.contains(b))
+                        && !same_pair(pred.pair, target.pair))
+                    || (pred.pair.iter().any(|b| dir.pair.contains(b))
+                        && !same_pair(pred.pair, dir.pair))
+                {
+                    return Err(Error::Unsupported);
+                }
+                replacement = Some((pred, child, share));
+            }
         }
     }
     if !same && kind == LFS_TYPE_DIR {
@@ -594,7 +623,8 @@ pub fn rename<D: BlockDevice>(
                 0
             }
             + if same { 4 } else { 16 }
-            + if replacement_tail.is_some() { 12 } else { 0 };
+            + if replacement_tail.is_some() { 12 } else { 0 }
+            + if same && replacement.is_some() { 16 } else { 0 };
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
         let source_required = if same { required } else { 20 };
         if !dir.erased
@@ -620,13 +650,36 @@ pub fn rename<D: BlockDevice>(
             tag: Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
             pair: dir.pair,
         };
+        let orphan_delta = GlobalState {
+            tag: 0x8000_0000,
+            pair: [0, 0],
+        };
         let mut dest_share = GlobalState::default();
         let mut source_share = GlobalState::default();
-        if !same {
+        if !same || replacement.is_some() {
             metadata::xor_global_state(io, cache, &target, &mut dest_share)?;
-            metadata::xor_global_state(io, cache, &dir, &mut source_share)?;
-            dest_share.xor(move_state);
-            source_share.xor(move_state);
+            if !same {
+                metadata::xor_global_state(io, cache, &dir, &mut source_share)?;
+                dest_share.xor(move_state);
+                source_share.xor(move_state);
+            }
+            if replacement.is_some() {
+                dest_share.xor(orphan_delta);
+            }
+        }
+        if let Some((pred, _, _)) = replacement {
+            let pred = metadata::fetch(io, cache, pred.pair, config.disk_version, seed)?;
+            file::commit_tail_and_state(
+                io,
+                pcache,
+                cache,
+                &pred,
+                None,
+                None,
+                GlobalState::default(),
+                config,
+                *seed,
+            )?;
         }
         let mut commit = Commit::append(io, pcache, &target, config.metadata_max)?;
         if destination.entry_type.is_some() {
@@ -674,6 +727,15 @@ pub fn rename<D: BlockDevice>(
                 Tag::new(LFS_TYPE_DELETE, old_id, 0).0,
                 Source::Memory(&[]),
             )?;
+            if replacement.is_some() {
+                commit.attr(
+                    io,
+                    pcache,
+                    cache,
+                    Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                    Source::Memory(&dest_share.to_le_bytes()),
+                )?;
+            }
             if let Some(tail) = replacement_tail {
                 let mut bytes = [0; 8];
                 bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
@@ -696,7 +758,7 @@ pub fn rename<D: BlockDevice>(
             )?;
         }
         commit.finish(io, pcache, cache, config.disk_version)?;
-        let updated = file::refresh_directory(io, cache, &target, config.disk_version, *seed)?;
+        let mut updated = file::refresh_directory(io, cache, &target, config.disk_version, *seed)?;
         if !same {
             let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
             commit.attr(
@@ -714,6 +776,24 @@ pub fn rename<D: BlockDevice>(
                 Source::Memory(&source_share.to_le_bytes()),
             )?;
             commit.finish(io, pcache, cache, config.disk_version)?;
+        }
+        if let Some((pred, child, mut share)) = replacement {
+            let pred = metadata::fetch(io, cache, pred.pair, config.disk_version, seed)?;
+            share.xor(orphan_delta);
+            let repaired = file::commit_tail_and_state(
+                io,
+                pcache,
+                cache,
+                &pred,
+                Some((child.tail, false)),
+                None,
+                share,
+                config,
+                *seed,
+            )?;
+            if same_pair(pred.pair, updated.pair) {
+                updated = repaired;
+            }
         }
         allocator.committed();
         Ok(updated)

@@ -128,8 +128,8 @@ moves reject operations that would empty a split segment. Directory creation
 supports existing split parent segments using an orphan-marked predecessor
 commit when necessary. Empty directory removal uses an atomic parent update or, when its predecessor
 differs from its parent, an orphan-marked unlink; local global-state shares
-are transferred during unlink. Directory
-replacement and cross-pair directory moves are supported with restrictions.
+are transferred during unlink. Directory replacement supports same- and cross-pair moves with orphan-marked
+predecessor updates; cross-pair directory moves remain restricted.
 Cross-pair rename returns the modified destination segment and uses littlefs move state;
 after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
