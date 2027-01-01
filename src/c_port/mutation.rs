@@ -875,8 +875,9 @@ pub fn remove<D: BlockDevice>(
 /// Create a directory in an existing parent segment, using an orphan marker
 /// when the containing segment is not the tail predecessor. Relocation and
 /// automatic splitting are not implemented. Corrupt
-/// freshly allocated child blocks are retried only when the allocator
-/// explicitly guarantees they remain reserved for the transaction.
+/// freshly allocated child blocks, including the initial child commit, are
+/// retried only when the allocator guarantees transaction-long reservations.
+/// Sync errors and errors after publication are never retried.
 pub fn mkdir<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -976,11 +977,29 @@ pub fn mkdir<D: BlockDevice>(
                 Err(error) => return Err(error),
             }
         }
-        let mut child = loop {
-            match Commit::new_block(io, pcache, rcache, a, 1, config.metadata_max) {
-                Ok(child) => break child,
+        loop {
+            let mut attempt = super::allocator::MetadataAttempt::new(&mut *io.device, [a, a]);
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                (|| {
+                    let mut child =
+                        Commit::new_block(&mut traced, pcache, rcache, a, 1, config.metadata_max)?;
+                    child.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+                        Source::Memory(&old_tail),
+                    )?;
+                    child.finish(&mut traced, pcache, rcache, config.disk_version)
+                })()
+            };
+            match outcome {
+                Ok(_) => break,
                 Err(Error::Corrupt)
-                    if retries < io.device.config().block_count && allocator.retry_bad_block(a) =>
+                    if attempt.can_retry()
+                        && retries < io.device.config().block_count
+                        && allocator.retry_bad_block(a) =>
                 {
                     retries += 1;
                     pcache.zero();
@@ -992,15 +1011,7 @@ pub fn mkdir<D: BlockDevice>(
                 }
                 Err(error) => return Err(error),
             }
-        };
-        child.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
-            Source::Memory(&old_tail),
-        )?;
-        child.finish(io, pcache, rcache, config.disk_version)?;
+        }
 
         let mut pair = [0; 8];
         pair[..4].copy_from_slice(&a.to_le_bytes());

@@ -1,0 +1,78 @@
+/* Interoperability oracle using unmodified littlefs v2.9.3 migration. */
+#define LFS_MIGRATE
+#include "lfs.c"
+#include <stdio.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+enum { BLOCK_SIZE = 512, BLOCK_COUNT = 16 };
+static unsigned char image[BLOCK_SIZE * BLOCK_COUNT];
+static unsigned char read_buffer[64], prog_buffer[64], lookahead_buffer[8];
+
+static int rd(const struct lfs_config *c, lfs_block_t b, lfs_off_t off,
+        void *buffer, lfs_size_t size) {
+    (void)c;
+    if (b >= BLOCK_COUNT || off > BLOCK_SIZE || size > BLOCK_SIZE - off) return LFS_ERR_IO;
+    memcpy(buffer, image + b * BLOCK_SIZE + off, size);
+    return 0;
+}
+static int prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t off,
+        const void *buffer, lfs_size_t size) {
+    (void)c;
+    if (b >= BLOCK_COUNT || off > BLOCK_SIZE || size > BLOCK_SIZE - off) return LFS_ERR_IO;
+    for (lfs_size_t i = 0; i < size; i++) image[b * BLOCK_SIZE + off + i] &= ((const unsigned char *)buffer)[i];
+    return 0;
+}
+static int erase(const struct lfs_config *c, lfs_block_t b) {
+    (void)c;
+    if (b >= BLOCK_COUNT) return LFS_ERR_IO;
+    memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE);
+    return 0;
+}
+static int sync_device(const struct lfs_config *c) { (void)c; return 0; }
+static int check(lfs_t *lfs, const char *path, const char *expected, int size) {
+    lfs_file_t file;
+    if (lfs_file_open(lfs, &file, path, LFS_O_RDONLY)) return 1;
+    unsigned char data[2001];
+    int n = lfs_file_read(lfs, &file, data, sizeof data);
+    if (n != size || lfs_file_close(lfs, &file)) return 2;
+    for (int i = 0; i < size; i++) {
+        unsigned char want = expected ? (unsigned char)expected[i] : (unsigned char)(i * 37 + 11);
+        if (data[i] != want) return 3;
+    }
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    if (fread(image, 1, sizeof image, stdin) != sizeof image) return 3;
+    struct lfs_config cfg = {
+        .read = rd, .prog = prog, .erase = erase, .sync = sync_device,
+        .read_size = 16, .prog_size = 16, .block_size = BLOCK_SIZE,
+        .block_count = BLOCK_COUNT, .block_cycles = -1,
+        .cache_size = 64, .lookahead_size = 8,
+        .read_buffer = read_buffer, .prog_buffer = prog_buffer,
+        .lookahead_buffer = lookahead_buffer,
+    };
+    lfs_t lfs;
+    if (!strcmp(argv[1], "migrate")) {
+        if (lfs_migrate(&lfs, &cfg)) return 4;
+        return fwrite(image, 1, sizeof image, stdout) == sizeof image ? 0 : 5;
+    }
+    if (strcmp(argv[1], "check") && strcmp(argv[1], "check-move")) return 2;
+    if (lfs_mount(&lfs, &cfg)) return 6;
+    if (!strcmp(argv[1], "check-move")) {
+        struct lfs_info info;
+        if (lfs_stat(&lfs, "alpha", &info) != LFS_ERR_NOENT ||
+                check(&lfs, "dir/nested", "v1-data", 7) || check(&lfs, "large", NULL, 2000)) return 7;
+        return lfs_unmount(&lfs) ? 8 : 0;
+    }
+    if (check(&lfs, "alpha", "v1-data", 7) || check(&lfs, "dir/nested", "nested", 6)
+            || check(&lfs, "large", NULL, 2000)) return 7;
+    return lfs_unmount(&lfs) ? 8 : 0;
+}
