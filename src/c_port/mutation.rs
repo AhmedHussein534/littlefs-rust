@@ -180,12 +180,10 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
         )?;
         active_ns.root = expanded.value.1.pair;
     } else if relocate {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            active_ns.root = relocated.pair;
-        }
+        active_ns.root = root.pair;
     }
     let mut finish = |registry: &mut Registry<'_, '_>| {
         let (head, name) = if relocate || expand {
@@ -239,12 +237,10 @@ fn prepare_rename_segment<const N: usize, D: BlockDevice>(
         return Ok(true);
     }
     if config.metadata_relocation_due(directory)? {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, cache, directory, global, config, seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            ns.root = relocated.pair;
-        }
+        ns.root = root.pair;
         return Ok(true);
     }
     if let Some(at) =
@@ -447,12 +443,10 @@ pub fn attribute_automatically<const N: usize, D: BlockDevice>(
         )?;
         active_ns.root = expanded.value.1.pair;
     } else if relocate {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            active_ns.root = relocated.pair;
-        }
+        active_ns.root = root.pair;
     }
     let mut finish = |registry: &mut Registry<'_, '_>| {
         let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
@@ -560,12 +554,10 @@ pub fn mkdir_automatically<const N: usize, D: BlockDevice>(
         )?;
         active_ns.root = expanded.value.1.pair;
     } else if relocate {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            active_ns.root = relocated.pair;
-        }
+        active_ns.root = root.pair;
     }
     let mut finish = |registry: &mut Registry<'_, '_>| {
         let current = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;

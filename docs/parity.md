@@ -101,12 +101,15 @@ update after compaction, preparation can now split it: each split commits its
 registered handle fixups before rediscovering the child, parent ID and tail
 predecessor. Erase and silent-program bad-block retry, C interoperability and
 erase/program/torn-program/sync cuts are tested with the child record on each
-side of the split. Superblock-bearing referring segments remain guarded.
-Expanded-root relocation during preparation also remains guarded: moving the
-superblock-bearing hard-tail segment requires updating the mounted root and all
-path/handle identities after the intermediate commit, including after power
-loss. The current preparation API returns only the original target's relocation
-and cannot report or install those intermediate mounted-root changes safely.
+side of the split. Splitting superblock-bearing referring segments remains
+guarded. Expanded-root wear relocation during preparation is now supported by
+`compact_directory_discovering_with_root`: it returns the rediscovered mounted
+root, and automatic namespace operations replace their cached root before
+resolving another path. Buffered and append publication remount after their
+transaction; registered file identities are fixed up for intermediate moves.
+The original `compact_directory_discovering` keeps its previous root guard.
+C/Rust recovery tests cover cuts, bad fresh blocks, open root and child handles,
+and both file publication and namespace attributes after the root moves.
 
 C v2.9 `lfs_dir_relocatingcommit` falls back from an active append returning
 `LFS_ERR_CORRUPT` to `lfs_dir_splittingcompact`; `lfs_dir_compact` retries a
