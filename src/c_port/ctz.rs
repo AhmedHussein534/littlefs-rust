@@ -6,7 +6,7 @@
 
 //! Bounded CTZ file-chain lookup and traversal.
 
-use super::{BlockIo, Cache};
+use super::{BlockIo, Cache, allocator::BlockAllocator, metadata::Directory};
 use crate::{
     block_device::BlockDevice,
     format::{LFS_NULL, npw2},
@@ -80,7 +80,13 @@ pub fn write_new<D: BlockDevice>(
     data: &[u8],
     mut allocate: impl FnMut() -> Result<u32>,
 ) -> Result<(u32, u32)> {
-    let mut allocate_block = |_: &mut BlockIo<'_, D>, _: &mut Cache<'_>| allocate();
+    let mut allocate_block = |_: &mut BlockIo<'_, D>, _: &mut Cache<'_>, bad: Option<u32>| {
+        if bad.is_some() {
+            Ok(None)
+        } else {
+            allocate().map(Some)
+        }
+    };
     write_new_inner(
         io,
         pcache,
@@ -95,6 +101,7 @@ pub fn write_new<D: BlockDevice>(
                 block_off,
                 &data[data_off..data_off + len],
             )
+            .map_err(WriteFailure::Target)
         },
         &mut allocate_block,
     )
@@ -114,6 +121,59 @@ pub fn write_new_from<D: BlockDevice>(
     mut read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
     mut allocate: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>) -> Result<u32>,
 ) -> Result<(u32, u32)> {
+    let mut allocate_block = |io: &mut BlockIo<'_, D>, rcache: &mut Cache<'_>, bad: Option<u32>| {
+        if bad.is_some() {
+            Ok(None)
+        } else {
+            allocate(io, rcache).map(Some)
+        }
+    };
+    write_new_from_inner(
+        io,
+        pcache,
+        rcache,
+        size,
+        scratch,
+        &mut read_data,
+        &mut allocate_block,
+    )
+}
+
+pub(super) fn write_new_from_retry<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    size: usize,
+    scratch: &mut [u8],
+    mut read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
+    allocator: &mut impl BlockAllocator<D>,
+    directory: &Directory,
+) -> Result<(u32, u32)> {
+    let mut allocate_block =
+        |io: &mut BlockIo<'_, D>, rcache: &mut Cache<'_>, bad: Option<u32>| match bad {
+            Some(block) => Ok(allocator.retry_bad_block(block).then_some(block)),
+            None => allocator.allocate(io, rcache, directory).map(Some),
+        };
+    write_new_from_inner(
+        io,
+        pcache,
+        rcache,
+        size,
+        scratch,
+        &mut read_data,
+        &mut allocate_block,
+    )
+}
+
+fn write_new_from_inner<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    size: usize,
+    scratch: &mut [u8],
+    read_data: &mut impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
+    allocate: &mut impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, Option<u32>) -> Result<Option<u32>>,
+) -> Result<(u32, u32)> {
     if size > 0 && scratch.is_empty() {
         return Err(Error::InvalidConfig);
     }
@@ -126,7 +186,8 @@ pub fn write_new_from<D: BlockDevice>(
             let mut copied = 0;
             while copied < len {
                 let count = core::cmp::min(scratch.len(), len - copied);
-                read_data(io, rcache, data_off + copied, &mut scratch[..count])?;
+                read_data(io, rcache, data_off + copied, &mut scratch[..count])
+                    .map_err(WriteFailure::Source)?;
                 io.prog(
                     pcache,
                     rcache,
@@ -134,13 +195,19 @@ pub fn write_new_from<D: BlockDevice>(
                     block,
                     block_off + copied,
                     &scratch[..count],
-                )?;
+                )
+                .map_err(WriteFailure::Target)?;
                 copied += count;
             }
             Ok(())
         },
-        &mut allocate,
+        allocate,
     )
+}
+
+enum WriteFailure {
+    Source(Error),
+    Target(Error),
 }
 
 fn write_new_inner<D: BlockDevice>(
@@ -156,8 +223,8 @@ fn write_new_inner<D: BlockDevice>(
         usize,
         usize,
         usize,
-    ) -> Result<()>,
-    allocate: &mut impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>) -> Result<u32>,
+    ) -> core::result::Result<(), WriteFailure>,
+    allocate: &mut impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, Option<u32>) -> Result<Option<u32>>,
 ) -> Result<(u32, u32)> {
     io.check_cache(pcache)?;
     io.check_cache(rcache)?;
@@ -177,37 +244,67 @@ fn write_new_inner<D: BlockDevice>(
     let mut logical_size = 0usize;
     let mut data_off = 0usize;
     let mut index = 0usize;
+    let mut retries = 0usize;
     while data_off < data_len {
-        let block = allocate(io, rcache)?;
+        let block = allocate(io, rcache, None)?.ok_or(Error::NoSpace)?;
         if block as usize >= io.device.config().block_count {
             return Err(Error::Corrupt);
         }
-        io.erase_validate(rcache, block)?;
 
-        if index > 0 {
-            let skips = index.trailing_zeros() as usize + 1;
-            for skip in 0..skips {
-                let target_index = index.checked_sub(1usize << skip).ok_or(Error::Corrupt)?;
-                let target_pos = block_start(target_index, block_size)?;
-                let (target, _) = find(
-                    io,
-                    None,
-                    rcache,
-                    head,
-                    u32::try_from(logical_size).map_err(|_| Error::NoSpace)?,
-                    target_pos,
-                )?;
-                io.prog(pcache, rcache, true, block, skip * 4, &target.to_le_bytes())?;
+        let attempt = (|| {
+            io.erase_validate(rcache, block)
+                .map_err(WriteFailure::Target)?;
+            if index > 0 {
+                let skips = index.trailing_zeros() as usize + 1;
+                for skip in 0..skips {
+                    let target_index = index
+                        .checked_sub(1usize << skip)
+                        .ok_or(WriteFailure::Source(Error::Corrupt))?;
+                    let target_pos =
+                        block_start(target_index, block_size).map_err(WriteFailure::Source)?;
+                    let (target, _) = find(
+                        io,
+                        None,
+                        rcache,
+                        head,
+                        u32::try_from(logical_size)
+                            .map_err(|_| WriteFailure::Source(Error::NoSpace))?,
+                        target_pos,
+                    )
+                    .map_err(WriteFailure::Source)?;
+                    io.prog(pcache, rcache, true, block, skip * 4, &target.to_le_bytes())
+                        .map_err(WriteFailure::Target)?;
+                }
             }
-        }
 
-        let start = data_start(index)?;
-        let capacity = block_size.checked_sub(start).ok_or(Error::InvalidConfig)?;
-        let chunk_len = core::cmp::min(capacity, data_len - data_off);
-        write_data(io, pcache, rcache, block, start, data_off, chunk_len)?;
+            let start = data_start(index).map_err(WriteFailure::Source)?;
+            let capacity = block_size
+                .checked_sub(start)
+                .ok_or(WriteFailure::Source(Error::InvalidConfig))?;
+            let chunk_len = core::cmp::min(capacity, data_len - data_off);
+            write_data(io, pcache, rcache, block, start, data_off, chunk_len)?;
+            io.flush(pcache, rcache, true)
+                .map_err(WriteFailure::Target)?;
+            Ok(chunk_len)
+        })();
+        let chunk_len = match attempt {
+            Ok(len) => len,
+            Err(WriteFailure::Target(Error::Corrupt)) => {
+                if retries >= io.device.config().block_count
+                    || allocate(io, rcache, Some(block))?.is_none()
+                {
+                    return Err(Error::Corrupt);
+                }
+                retries += 1;
+                pcache.zero();
+                rcache.drop_contents();
+                continue;
+            }
+            Err(WriteFailure::Source(error) | WriteFailure::Target(error)) => return Err(error),
+        };
+        io.sync(pcache, rcache, true)?;
         data_off += chunk_len;
         logical_size = logical_size.checked_add(chunk_len).ok_or(Error::NoSpace)?;
-        io.sync(pcache, rcache, true)?;
         head = block;
         index = index.checked_add(1).ok_or(Error::NoSpace)?;
     }
@@ -287,7 +384,107 @@ pub fn traverse<D: BlockDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{block_device::MemoryBlockDevice, types::Config};
+    use crate::{
+        block_device::MemoryBlockDevice, c_port::allocator::BlockAllocator, types::Config,
+    };
+    use alloc::vec::Vec;
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Erase,
+        Program,
+        SilentProgram,
+        Io,
+        Sync,
+    }
+
+    struct FaultDevice {
+        inner: MemoryBlockDevice,
+        fault: Fault,
+        bad: u32,
+        erases: Vec<u32>,
+    }
+
+    impl BlockDevice for FaultDevice {
+        fn config(&self) -> Config {
+            self.inner.config()
+        }
+
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+            self.inner.read(block, off, out)
+        }
+
+        fn erase(&mut self, block: u32) -> Result<()> {
+            self.erases.push(block);
+            if block == self.bad {
+                match self.fault {
+                    Fault::Erase => return Err(Error::Corrupt),
+                    Fault::Io => return Err(Error::Io),
+                    _ => {}
+                }
+            }
+            self.inner.erase(block)
+        }
+
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
+            if block == self.bad {
+                match self.fault {
+                    Fault::Program => return Err(Error::Corrupt),
+                    Fault::SilentProgram => {
+                        self.inner.prog(block, off, data)?;
+                        return self.inner.prog(block, off, &[0; 1]);
+                    }
+                    _ => {}
+                }
+            }
+            self.inner.prog(block, off, data)
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            if matches!(self.fault, Fault::Sync) {
+                Err(Error::Corrupt)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct Sequential {
+        next: u32,
+        retry: bool,
+        rejected: Vec<u32>,
+    }
+
+    impl BlockAllocator<FaultDevice> for Sequential {
+        fn allocate(
+            &mut self,
+            _: &mut BlockIo<'_, FaultDevice>,
+            _: &mut Cache<'_>,
+            _: &Directory,
+        ) -> Result<u32> {
+            let block = self.next;
+            self.next += 1;
+            Ok(block)
+        }
+
+        fn retry_bad_block(&mut self, block: u32) -> bool {
+            self.rejected.push(block);
+            self.retry
+        }
+    }
+
+    fn test_directory() -> Directory {
+        Directory {
+            pair: [0, 15],
+            revision: 0,
+            offset: 0,
+            etag: 0,
+            count: 0,
+            erased: true,
+            split: false,
+            tail: [LFS_NULL; 2],
+        }
+    }
 
     fn geometry() -> super::super::Geometry {
         super::super::Geometry {
@@ -370,5 +567,126 @@ mod tests {
             Ok((2, 300))
         );
         assert_eq!(allocations, 2);
+    }
+
+    #[test]
+    fn retries_only_corrupt_destination_blocks_and_preserves_chain() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 16,
+        };
+        let data: Vec<u8> = (0..800).map(|i| (i * 13 + 7) as u8).collect();
+        for fault in [Fault::Erase, Fault::Program, Fault::SilentProgram] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault,
+                bad: 2,
+                erases: Vec::new(),
+            };
+            let mut rb = [0; 128];
+            let mut pb = [0; 128];
+            let mut scratch = [0; 37];
+            let mut rcache = Cache::new(&mut rb);
+            let mut pcache = Cache::new(&mut pb);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let mut allocator = Sequential {
+                next: 1,
+                retry: true,
+                rejected: Vec::new(),
+            };
+            let (head, size) = write_new_from_retry(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                data.len(),
+                &mut scratch,
+                |_, _, off, out| {
+                    out.copy_from_slice(&data[off..off + out.len()]);
+                    Ok(())
+                },
+                &mut allocator,
+                &test_directory(),
+            )
+            .unwrap();
+            assert_eq!(allocator.rejected, [2]);
+            let mut blocks = Vec::new();
+            traverse(&mut io, None, &mut rcache, head, size, |block| {
+                blocks.push(block);
+                Ok(())
+            })
+            .unwrap();
+            assert!(!blocks.contains(&2));
+            let mut actual = alloc::vec![0; data.len()];
+            let mut pos = 0;
+            while pos < actual.len() {
+                let (block, off) =
+                    find(&mut io, None, &mut rcache, head, size, pos as u32).unwrap();
+                let len = core::cmp::min(actual.len() - pos, cfg.block_size - off);
+                io.read(
+                    None,
+                    &mut rcache,
+                    len,
+                    block,
+                    off,
+                    &mut actual[pos..pos + len],
+                )
+                .unwrap();
+                pos += len;
+            }
+            assert_eq!(actual, data);
+            assert_eq!(io.device.erases.iter().filter(|&&b| b == 2).count(), 1);
+        }
+    }
+
+    #[test]
+    fn does_not_retry_source_sync_or_io_failures() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 16,
+        };
+        for (fault, source_error, expected) in [
+            (Fault::Io, false, Error::Io),
+            (Fault::Sync, false, Error::Corrupt),
+            (Fault::Erase, true, Error::Corrupt),
+        ] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault,
+                bad: if source_error { 9 } else { 1 },
+                erases: Vec::new(),
+            };
+            let mut rb = [0; 128];
+            let mut pb = [0; 128];
+            let mut scratch = [0; 64];
+            let mut rcache = Cache::new(&mut rb);
+            let mut pcache = Cache::new(&mut pb);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let mut allocator = Sequential {
+                next: 1,
+                retry: true,
+                rejected: Vec::new(),
+            };
+            assert_eq!(
+                write_new_from_retry(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    300,
+                    &mut scratch,
+                    |_, _, _, out| {
+                        if source_error {
+                            return Err(Error::Corrupt);
+                        }
+                        out.fill(0x5a);
+                        Ok(())
+                    },
+                    &mut allocator,
+                    &test_directory(),
+                ),
+                Err(expected)
+            );
+            assert!(allocator.rejected.is_empty());
+            assert_eq!(allocator.next, 2);
+        }
     }
 }
