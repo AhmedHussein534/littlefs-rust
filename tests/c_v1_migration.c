@@ -7,27 +7,27 @@
 #include <io.h>
 #endif
 
-enum { BLOCK_SIZE = 512, BLOCK_COUNT = 16 };
-static unsigned char image[BLOCK_SIZE * BLOCK_COUNT];
+enum { BLOCK_SIZE = 512, MAX_BLOCK_COUNT = 32 };
+static unsigned char image[BLOCK_SIZE * MAX_BLOCK_COUNT];
 static unsigned char read_buffer[64], prog_buffer[64], lookahead_buffer[8];
 
 static int rd(const struct lfs_config *c, lfs_block_t b, lfs_off_t off,
         void *buffer, lfs_size_t size) {
     (void)c;
-    if (b >= BLOCK_COUNT || off > BLOCK_SIZE || size > BLOCK_SIZE - off) return LFS_ERR_IO;
+    if (b >= c->block_count || off > BLOCK_SIZE || size > BLOCK_SIZE - off) return LFS_ERR_IO;
     memcpy(buffer, image + b * BLOCK_SIZE + off, size);
     return 0;
 }
 static int prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t off,
         const void *buffer, lfs_size_t size) {
     (void)c;
-    if (b >= BLOCK_COUNT || off > BLOCK_SIZE || size > BLOCK_SIZE - off) return LFS_ERR_IO;
+    if (b >= c->block_count || off > BLOCK_SIZE || size > BLOCK_SIZE - off) return LFS_ERR_IO;
     for (lfs_size_t i = 0; i < size; i++) image[b * BLOCK_SIZE + off + i] &= ((const unsigned char *)buffer)[i];
     return 0;
 }
 static int erase(const struct lfs_config *c, lfs_block_t b) {
     (void)c;
-    if (b >= BLOCK_COUNT) return LFS_ERR_IO;
+    if (b >= c->block_count) return LFS_ERR_IO;
     memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE);
     return 0;
 }
@@ -50,11 +50,12 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
-    if (fread(image, 1, sizeof image, stdin) != sizeof image) return 3;
+    size_t image_size = fread(image, 1, sizeof image, stdin);
+    if (image_size < 2 * BLOCK_SIZE || image_size % BLOCK_SIZE) return 3;
     struct lfs_config cfg = {
         .read = rd, .prog = prog, .erase = erase, .sync = sync_device,
         .read_size = 16, .prog_size = 16, .block_size = BLOCK_SIZE,
-        .block_count = BLOCK_COUNT, .block_cycles = -1,
+        .block_count = (lfs_size_t)(image_size / BLOCK_SIZE), .block_cycles = -1,
         .cache_size = 64, .lookahead_size = 8,
         .read_buffer = read_buffer, .prog_buffer = prog_buffer,
         .lookahead_buffer = lookahead_buffer,
@@ -62,7 +63,7 @@ int main(int argc, char **argv) {
     lfs_t lfs;
     if (!strcmp(argv[1], "migrate")) {
         if (lfs_migrate(&lfs, &cfg)) return 4;
-        return fwrite(image, 1, sizeof image, stdout) == sizeof image ? 0 : 5;
+        return fwrite(image, 1, image_size, stdout) == image_size ? 0 : 5;
     }
     if (strcmp(argv[1], "check") && strcmp(argv[1], "check-move") &&
             strcmp(argv[1], "check-shared") && strcmp(argv[1], "check-shared-large") &&

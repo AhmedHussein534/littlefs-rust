@@ -2,7 +2,7 @@
 //!
 //! Every v1 metadata and CTZ block is reserved before allocating replacement
 //! directories. The inactive v1 superblock half is the final publication point.
-//! Split directories, cyclic or multiply referenced directory graphs and
+//! Cyclic or multiply referenced directory graphs and
 //! directories that require multiple v2 metadata blocks are not supported.
 
 use alloc::vec::Vec;
@@ -285,7 +285,7 @@ fn write_directory<D: BlockDevice>(
 /// error, while the stale v1 superblock is still readable. Never write that
 /// stale v1 view after v2 publication.
 ///
-/// This restricted implementation rejects splits, cyclic or multiply
+/// This restricted implementation rejects cyclic or multiply
 /// referenced directories, metadata/data overlap and oversized metadata. It
 /// requires two free blocks per non-root directory. The caller must exclusively
 /// own the filesystem and discard all old handles and caches on error.
@@ -336,37 +336,43 @@ pub fn migrate<D: BlockDevice>(
         if dirs.len() >= sb.block_count as usize / 2 {
             return Err(Error::Corrupt);
         }
-        reserve(&mut used, pair[0])?;
-        reserve(&mut used, pair[1])?;
-        let dir = legacy::fetch(&mut io, &mut rcache, pair)?;
-        if dir.split {
-            return Err(Error::Unsupported);
-        }
+        let head = pair;
         let mut entries = Vec::new();
-        let mut offset = 16;
-        while let Some(entry) = legacy::entry(&mut io, &mut rcache, &dir, offset)? {
-            if !legacy::entry_visible(&mut io, &mut rcache, &sb, &entry)? {
+        loop {
+            reserve(&mut used, pair[0])?;
+            reserve(&mut used, pair[1])?;
+            let dir = legacy::fetch(&mut io, &mut rcache, pair)?;
+            let mut offset = 16;
+            while let Some(entry) = legacy::entry(&mut io, &mut rcache, &dir, offset)? {
+                if !legacy::entry_visible(&mut io, &mut rcache, &sb, &entry)? {
+                    offset = entry.next_offset;
+                    continue;
+                }
+                let mut name = new_vec(entry.name_len as usize)?;
+                name.resize(entry.name_len as usize, 0);
+                legacy::read_name(&mut io, &mut rcache, &dir, &entry, &mut name)?;
+                entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                entries.push(Item {
+                    name,
+                    kind: entry.kind & 0x7f,
+                    words: entry.words,
+                });
                 offset = entry.next_offset;
-                continue;
             }
-            let mut name = new_vec(entry.name_len as usize)?;
-            name.resize(entry.name_len as usize, 0);
-            legacy::read_name(&mut io, &mut rcache, &dir, &entry, &mut name)?;
-            entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
-            entries.push(Item {
-                name,
-                kind: entry.kind & 0x7f,
-                words: entry.words,
-            });
-            offset = entry.next_offset;
+            pair = dir.tail;
+            if !dir.split {
+                break;
+            }
+            if pair == [LFS_NULL; 2] {
+                return Err(Error::Corrupt);
+            }
         }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         dirs.push(Directory {
-            old: pair,
+            old: head,
             new: [LFS_NULL; 2],
             entries,
         });
-        pair = dir.tail;
     }
     if dirs.is_empty() {
         return Err(Error::Corrupt);
