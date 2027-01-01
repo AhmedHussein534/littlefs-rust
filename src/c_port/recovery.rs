@@ -262,6 +262,7 @@ pub fn recover_orphans<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     loop {
         let mounted = lifecycle::mount(device, options, read, prog)?;
         if mounted.needs_superblock_upgrade || mounted.superblock.version != 0x0002_0001 {
@@ -383,6 +384,7 @@ pub fn recover_move<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     let mounted = lifecycle::mount(device, options, read, prog)?;
     let global = mounted.global_state;
     if mounted.needs_superblock_upgrade || mounted.superblock.version < 0x0002_0001 {
@@ -502,6 +504,7 @@ pub fn upgrade_superblock<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     let mounted = lifecycle::mount(device, options, read, prog)?;
     if !mounted.needs_superblock_upgrade {
         return Ok(());

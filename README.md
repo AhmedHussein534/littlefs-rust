@@ -400,8 +400,8 @@ threshold conventions are handled by `Options`. Block cycles and the GC
 threshold are validated; wear leveling and GC compaction are not implemented.
 C's compile-time default name/file/attribute limits are used.
 
-Configuration resolution alone is not mount validation: block count discovery,
-full per-file handle semantics, relocation, and locking across mounted operations
+Configuration resolution alone is not mount validation: full per-file handle
+semantics, relocation, and locking across mounted operations
 need filesystem-level implementation.
 For read-only use, `ReadOnly` wraps a shared device reference and rejects
 program and erase requests through that view. It does not exclude write code at
@@ -419,7 +419,9 @@ is not C's lock/unlock callback ABI.
 `c_port::lifecycle::{format, mount, Options, Limits}` uses caller-provided read
 and program buffers sized to `Options::geometry.cache_size`. The device's
 `Config` must specify the actual nonzero block count and a block size of at
-least 128 bytes; unlike C, autodetection of block count is not supported.
+least 128 bytes. `mount_with_block_count` separately accepts zero to detect the
+filesystem count within that capacity. For disk versions, zero selects v2.1;
+explicit v2.0 and v2.1 are also supported, subject to the guarded write subset.
 `format` destructively rewrites blocks 0 and 1, syncs its commits, and does not
 erase other blocks. It does not relocate bad blocks; a failed format may leave
 a partial filesystem. `mount` reports the decoded `Superblock`, effective
