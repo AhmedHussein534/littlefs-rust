@@ -12,6 +12,7 @@ default = ["std"]
 std = []
 # Opt out of the allocation-backed memory device in no_std builds.
 no-alloc = []
+c-oracle = ["std"]
 
 [lib]
 name = "littlefs_rust"
