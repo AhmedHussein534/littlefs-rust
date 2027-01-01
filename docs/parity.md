@@ -27,7 +27,7 @@ No row claims exhaustive behavioral equivalence.
 | User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** ID-addressed get/set/remove, configured stateful or low-level opens, and managed configured read opens | C-tested creation, data and attribute sync/close, clean resync, read/write reopen, missing and padded/truncated read buffers; C reads each injected Rust program/erase/sync interruption in one synchronized data/attribute update. Rust tests additionally cover CTZ copying, capacity errors, stale directories and compaction interruptions. Buffered mounted handles retain configured attributes and publish them with dirty data. Only explicitly tracked namespace mutations are supported; full C handle lifecycle remains missing. |
 | Global state, consistency, GC, growth and size: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, `lfs_fs_size` | **Partial:** state aggregation, bounded move and half-/full-orphan recovery, state-preserving superblock upgrade, and `admin::{mkconsistent,gc,grow,size,size_with_open_files}` | C differential tests exercise move recovery, C-generated half-orphan repair, including changed successor chains and balanced state shares, full-orphan cleanup, combined move/orphan transactions, upgrades with clean or synthetic pending state, GC same-pair compaction, and growth after root compaction, including interrupted writes. `mkconsistent` upgrades first, then repairs supported moves and orphans. GC and growth preserve local MOVESTATE shares during v2.1 compaction when normalized global state is clean; tests include synthetic shares, shares produced by C rename, and interrupted writes. Registry-backed size counts dirty/writing chains, including repeated references and program-cache overlays, but relies on caller-maintained complete tracking. Half-orphans that change aggregated global state, ambiguous topology, splitting and relocation remain unsupported. |
 | Errors, limits and config: `LFS_ERR_*`, `lfs_init`, `lfs_config` | **Different/partial:** `types::{CError,Error,Config}`, `c_port::config::Options` | All v2.9 error constants have Rust counterparts, but mapping does not establish operation-level equivalence; Rust-specific errors have no invented C codes. `lfs_init` asserts invalid parameters; `Options::resolve` returns `InvalidConfig` and additionally requires a nonzero physical block count, bounded lookahead and an aligned metadata limit of at least 128 bytes. `mount_with_block_count` and `mount_managed_with_block_count` accept a separate zero configured count to detect the filesystem count. They reject disks larger than the physical device. `block_cycles` is validated and explicit relocation-aware compaction/split wrappers honor the metadata revision trigger; automatic operation-level routing remains incomplete. `admin::gc` implements a guarded compaction threshold policy. |
-| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal, reads, `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. Combined C `LFS_READONLY`/`LFS_NO_MALLOC`/`LFS_MULTIVERSION` reads the same fixture with explicit buffers, and missing file buffers fail with `NOMEM`; Rust APIs require buffers. Read-only views reject writes but do not compile them out or protect aliases. Format, mount and tested low-level writes support disk versions 0 (default), 2.0 and 2.1; C and Rust cross-read both versions and the default, with interrupted default-version upgrades tested. Some v2.0 namespace/recovery transactions remain fail-closed, so this is not full `LFS_MULTIVERSION` operation parity. `legacy` inspects v1 metadata and CTZ file data but does not migrate. With `std`, `synchronized::Synchronized` serializes caller-defined complete operations, blocks reuse after any operation error until explicit successful recovery, and permanently rejects panic-poisoned state. Concurrent Rust writes and interrupted recovery are C-tested. It does not guard external aliases or provide C's lock callback ABI. |
+| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal, reads, `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. Combined C `LFS_READONLY`/`LFS_NO_MALLOC`/`LFS_MULTIVERSION` reads the same fixture with explicit buffers, and missing file buffers fail with `NOMEM`; Rust APIs require buffers. Read-only views reject writes but do not compile them out or protect aliases. Format, mount and tested low-level writes support disk versions 0 (default), 2.0 and 2.1; C and Rust cross-read both versions and the default, with interrupted default-version upgrades tested. Some v2.0 namespace/recovery transactions remain fail-closed, so this is not full `LFS_MULTIVERSION` operation parity. `legacy` inspects v1 metadata and CTZ data; heap-backed `migration::migrate` converts a restricted set of clean or pending-move v1 images. It preflights live blocks and publishes v2 before replacing the old superblock. It rejects split or oversized directories, orphans, overlapping blocks and insufficient free space; it is not full C migration parity. With `std`, `synchronized::Synchronized` serializes caller-defined complete operations, blocks reuse after any operation error until explicit successful recovery, and permanently rejects panic-poisoned state. Concurrent Rust writes and interrupted recovery are C-tested. It does not guard external aliases or provide C's lock callback ABI. |
 
 ### Recovery ambiguity boundaries
 
@@ -330,4 +330,37 @@ cargo test --features c-oracle --test legacy -- --ignored
 ```
 
 It compares three fixture pairs and selected CRC fallback and wrapping
-revision cases. Optional tests also compare pending-move visibility and file data when their separate C helpers are available. They do not test split traversal, interrupted migration, or a full migration implementation.
+revision cases. Optional tests also compare pending-move visibility and file data when their separate C helpers are available.
+
+## Restricted v1 migration
+
+`migration::migrate` requires allocation and exclusive access. It bounds all I/O
+by the v1 superblock count, validates metadata and CTZ references, resolves
+pending moves, reserves every live block and allocates new metadata only from
+free blocks. It writes the inactive v1 superblock half last to publish v2.1,
+then replaces the other half to prevent an ordinary v1 mount after success.
+Split directories, metadata that needs v2 splitting, orphaned or multiply
+referenced directories and overlapping file blocks fail closed; unlike C, two
+free blocks are required for every non-root directory. It does not retry bad
+blocks or migrate in `no-alloc` mode.
+
+After any error, discard caches and probe for a v2 mount **before** trying v1:
+publication may have completed even if a program or sync reported failure, and
+the old v1 superblock may remain temporarily mountable. If v2 is absent, a
+retry from v1 is supported. Never mount or write the stale v1 view after v2
+publication. An error may have changed otherwise unused blocks.
+
+The checked-in v1.7.2 image and pending-move variants are migrated by Rust and
+by the vendored v2.9.3 C `lfs_migrate`; both implementations read the resulting
+v2 data. Rust tests inject failures before, during and after each erase and
+program and at each sync, verify v1-or-v2 readability and retry, and check
+filesystem-size bounds. Build the optional C migration oracle with the same
+MSVC environment as above:
+
+```powershell
+cl /nologo /std:c11 /DLFS_NO_DEBUG /DLFS_NO_WARN /DLFS_NO_ERROR /Itests\c_oracle\littlefs /Fotarget\ tests\c_v1_migration.c tests\c_oracle\littlefs\lfs_util.c /Fetarget\c_v1_migration.exe
+$env:LFS_C_V1_MIGRATION_ORACLE = (Resolve-Path target\c_v1_migration.exe).Path
+cargo test --test legacy migration_tests
+```
+
+This is not a full implementation of C `lfs_migrate`.
