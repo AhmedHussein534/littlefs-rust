@@ -1317,6 +1317,155 @@ pub fn relocate_child_in_parent_tail<D: BlockDevice>(
     Ok((parent, relocated))
 }
 
+/// Relocate a directory head with distinct parent and soft-tail predecessor.
+///
+/// The caller must establish that the parent entry and predecessor tail are
+/// the only references to `child`, that all three snapshots are fresh and
+/// belong to a consistent filesystem with complete clean global state, and
+/// that all handles and concurrent writers are excluded. `replacement` must
+/// be unreachable and remain reserved until remount and traversal. This does
+/// not discover references, relocate either referring pair, retry bad blocks,
+/// or update handles.
+///
+/// The replacement preserves the child's successor tail and raw state share.
+/// The parent entry and a C-compatible orphan marker are committed together,
+/// then the predecessor tail and marker removal are committed together. The
+/// parent must have space for an append. On any failure discard caches and
+/// remount; a half-orphan may require `recovery::recover_orphans` before writes
+/// or block reclamation. Disk v2.1 is required.
+pub fn relocate_child_with_predecessor<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    predecessor: &Directory,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<(Directory, Directory, Directory)> {
+    global.require_no_pending_state()?;
+    config.metadata_relocation_due(child)?;
+    let same_pair = |a: [u32; 2], b: [u32; 2]| a == b || a == [b[1], b[0]];
+    let overlaps = |a: [u32; 2], b: [u32; 2]| a.iter().any(|block| b.contains(block));
+    if predecessor.split
+        || !same_pair(predecessor.tail, child.pair)
+        || child_id >= parent.count
+        || overlaps(parent.pair, predecessor.pair)
+        || overlaps(parent.pair, child.pair)
+        || overlaps(predecessor.pair, child.pair)
+        || child.pair.iter().any(|b| *b < 2)
+        || replacement < 2
+        || replacement as usize >= io.device.config().block_count
+        || parent.pair.contains(&replacement)
+        || predecessor.pair.contains(&replacement)
+        || child.pair.contains(&replacement)
+        || child.tail.contains(&replacement)
+    {
+        return Err(Error::InvalidConfig);
+    }
+    for directory in [parent, predecessor, child] {
+        commit_tail_and_state(
+            io,
+            pcache,
+            rcache,
+            directory,
+            None,
+            None,
+            GlobalState::default(),
+            config,
+            seed,
+        )?;
+    }
+    find_attribute(io, rcache, parent, None, LFS_TYPE_DIR, child_id)?;
+    let mut previous = [0; 8];
+    let tag = Tag(get_struct_tag(
+        io,
+        rcache,
+        parent,
+        None,
+        child_id,
+        0,
+        &mut previous,
+    )?);
+    if tag.type3() != LFS_TYPE_DIRSTRUCT || tag.size() != 8 {
+        return Err(Error::Corrupt);
+    }
+    let reference = [
+        u32::from_le_bytes(previous[..4].try_into().unwrap()),
+        u32::from_le_bytes(previous[4..].try_into().unwrap()),
+    ];
+    if !same_pair(reference, child.pair) {
+        return Err(Error::InvalidConfig);
+    }
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    if !parent.erased || metadata_capacity(limit, parent.offset, config.disk_version) < 28 {
+        return Err(Error::Unsupported);
+    }
+    let mut child_share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, child, &mut child_share)?;
+    let mut parent_share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, parent, &mut parent_share)?;
+    let orphan_delta = GlobalState {
+        tag: 0x8000_0000,
+        pair: [0, 0],
+    };
+    parent_share.xor(orphan_delta);
+    let mut candidate = *child;
+    candidate.pair[1] = replacement;
+    let relocated = compact_directory_inner(
+        io,
+        pcache,
+        rcache,
+        &candidate,
+        None,
+        FileConfig {
+            block_cycles: -1,
+            ..config
+        },
+        seed,
+        Some(RecoveryCompaction {
+            delete_id: None,
+            share: child_share,
+            superblock: None,
+        }),
+    )?;
+    let mut pair = [0; 8];
+    pair[..4].copy_from_slice(&relocated.pair[0].to_le_bytes());
+    pair[4..].copy_from_slice(&relocated.pair[1].to_le_bytes());
+    let mut commit = Commit::append(io, pcache, parent, config.metadata_max)?;
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        Tag::new(LFS_TYPE_DIRSTRUCT, child_id, 8).0,
+        Source::Memory(&pair),
+    )?;
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+        Source::Memory(&parent_share.to_le_bytes()),
+    )?;
+    commit.finish(io, pcache, rcache, config.disk_version)?;
+    let parent = refresh_directory(io, rcache, parent, config.disk_version, seed)?;
+    let predecessor = commit_tail_and_state(
+        io,
+        pcache,
+        rcache,
+        predecessor,
+        Some((relocated.pair, false)),
+        None,
+        orphan_delta,
+        config,
+        seed,
+    )?;
+    Ok((parent, predecessor, relocated))
+}
+
 /// Splits an existing segment at `split_id`, publishing the new tail before
 /// replacing the old segment. IDs in the tail are rebased to zero; the old
 /// pair's raw global-state share remains in the head.
