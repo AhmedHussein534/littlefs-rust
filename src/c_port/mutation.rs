@@ -628,45 +628,39 @@ pub fn remove_automatically<const N: usize, D: BlockDevice>(
     if found.entry_type.is_none() {
         return Err(Error::NotFound);
     }
-    let directory = found.directory;
-    let relocate = config.metadata_relocation_due(&directory)?;
-    if relocate {
-        // A relocated expanded root also changes Namespace::root; leave it to
-        // the mounted-root transaction until that interface is available.
-        if same_pair(directory.pair, ns.root) {
-            return Err(Error::Unsupported);
+    let mut active_ns = *ns;
+    registry.after_metadata_commit(|registry| {
+        for _ in 0..io.device.config().block_count {
+            let found = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+            let kind = found.entry_type.ok_or(Error::NotFound)?;
+            let required = if kind == LFS_TYPE_DIR { 32 } else { 4 };
+            if prepare_rename_segment::<N, D>(
+                &mut active_ns,
+                io,
+                pcache,
+                rcache,
+                &found.directory,
+                found.id,
+                required,
+                config,
+                *seed,
+                lookahead,
+                registry,
+                scratch,
+            )? {
+                continue;
+            }
+            let change = MetadataChange::Remove {
+                pair: found.directory.pair,
+                id: found.id,
+            };
+            return super::allocator::remove_path_registered::<N, D>(
+                &active_ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch,
+                change,
+            );
         }
-        super::allocator::compact_directory_discovering::<N, D>(
-            io,
-            pcache,
-            rcache,
-            &directory,
-            ns.global.unwrap(),
-            config,
-            *seed,
-            lookahead,
-            registry,
-            scratch,
-        )?;
-    }
-    let mut finish = |registry: &mut Registry<'_, '_>| {
-        let found = tracked_lookup(ns, io, rcache, path, config, *seed)?;
-        if found.entry_type.is_none() {
-            return Err(Error::NotFound);
-        }
-        let change = MetadataChange::Remove {
-            pair: found.directory.pair,
-            id: found.id,
-        };
-        super::allocator::remove_path_registered::<N, D>(
-            ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch, change,
-        )
-    };
-    if relocate {
-        registry.after_metadata_commit(finish)
-    } else {
-        finish(registry)
-    }
+        Err(Error::Unsupported)
+    })
 }
 
 /// Remove a file or an empty directory, using an orphan marker when its
