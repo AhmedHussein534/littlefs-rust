@@ -161,3 +161,108 @@ fn borrowed_device_mounts_c_fixture_and_formats_without_alloc_api() {
     let mounted = lifecycle::mount(&mut device, options, &mut read, &mut prog).unwrap();
     assert_eq!(mounted.root.pair, [0, 1]);
 }
+
+#[test]
+fn autodetected_count_is_bounded_by_physical_capacity_and_used_for_reads() {
+    use littlefs_rust::c_port::{
+        Geometry, config,
+        lifecycle::{self, Limits},
+    };
+
+    let geometry = Geometry {
+        read_size: 16,
+        prog_size: 16,
+        cache_size: 64,
+    };
+    let options = config::Options {
+        geometry,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let physical = Config {
+        block_size: 512,
+        block_count: 32,
+    };
+    let mut image = [0xff; 512 * 32];
+    image[..512 * 16].copy_from_slice(include_bytes!("c_v2_9_3.img"));
+    let mut device = SliceBlockDevice::new(physical, &mut image).unwrap();
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    let mut bitmap = [0; 8];
+    for configured in [0, 16] {
+        let mut mounted = lifecycle::mount_managed_with_block_count(
+            &mut device,
+            options,
+            configured,
+            &mut read,
+            &mut prog,
+            &mut bitmap,
+        )
+        .unwrap();
+        assert_eq!(mounted.superblock().block_count, 16);
+        let mut extra_read = [0; 64];
+        let mut extra_prog = [0; 64];
+        let mut extra_bitmap = [0; 8];
+        let (_, _, mut detected) = mounted
+            .config()
+            .buffers(&mut extra_read, &mut extra_prog, &mut extra_bitmap, 0)
+            .unwrap();
+        for expected in 0..16 {
+            assert_eq!(detected.allocate(|_| Ok(())), Ok(expected));
+        }
+        assert_eq!(detected.allocate(|_| Ok(())), Err(Error::NoSpace));
+        mounted
+            .with_read(|io, cache| {
+                assert_eq!(
+                    io.read(None, cache, 1, 16, 0, &mut [0]),
+                    Err(Error::Corrupt)
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    for configured in [1, 15, 17, 32, 33] {
+        assert!(matches!(
+            lifecycle::mount_managed_with_block_count(
+                &mut device,
+                options,
+                configured,
+                &mut read,
+                &mut prog,
+                &mut bitmap
+            ),
+            Err(Error::InvalidConfig)
+        ));
+    }
+    let opts = lifecycle::Options {
+        geometry,
+        disk_version: lifecycle::DISK_VERSION,
+        limits: Limits::default(),
+    };
+    assert!(matches!(
+        lifecycle::mount(&mut device, opts, &mut read, &mut prog),
+        Err(Error::InvalidConfig)
+    ));
+
+    let mut short_image = [0; 512 * 8];
+    short_image.copy_from_slice(&include_bytes!("c_v2_9_3.img")[..512 * 8]);
+    let mut short = SliceBlockDevice::new(
+        Config {
+            block_size: 512,
+            block_count: 8,
+        },
+        &mut short_image,
+    )
+    .unwrap();
+    assert!(matches!(
+        lifecycle::mount_with_block_count(&mut short, opts, 0, &mut read, &mut prog),
+        Err(Error::InvalidConfig)
+    ));
+}

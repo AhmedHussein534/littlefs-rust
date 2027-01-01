@@ -259,8 +259,8 @@ pub fn grow<D: BlockDevice>(
     if block_count < superblock.block_count {
         return Err(Error::InvalidConfig);
     }
-    let device = mounted.unmount();
-    let mut io = BlockIo::new(device, options.geometry)?;
+    let mut bounded = mounted.unmount_bounded();
+    let mut io = BlockIo::new(&mut bounded, options.geometry)?;
     let mut rcache = Cache::new(read);
     count(
         &mut io,
@@ -330,6 +330,7 @@ pub fn grow<D: BlockDevice>(
     )?;
     commit.finish(&mut io, &mut pcache, &mut rcache, superblock.version)?;
     drop(io);
+    drop(bounded);
     lifecycle::mount(device, options, read, prog)?;
     Ok(())
 }
