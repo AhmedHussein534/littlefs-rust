@@ -20,8 +20,8 @@ over `no-alloc`.
 - Sorted name lookup in a pair or across hard-tail directory chains.
 - Caller-owned caches and geometry, allocation-backed filesystem live-block
   traversal, and lookahead allocation primitives.
-- Read-only decoding and XOR aggregation of committed littlefs global-state
-  shares, with conservative pending-state detection.
+- Decoding and XOR aggregation of committed global-state shares, with
+  conservative pending-state detection and limited pending-move recovery.
 - File open, read, create, replace, append, write-at, truncate, and remove.
 - Regular-file stat into caller-owned name storage, and live-block counting
   when supplied a complete filesystem traversal.
@@ -39,10 +39,10 @@ a pair that is not part of a split directory; a final segment cannot be
 identified as such from its own tail alone. Name lookup does not support active
 global moves affecting the pair.
 
-Directory creation, splitting or mutating across pairs, relocation/bad-block
+Directory creation, general splitting or mutating across pairs, relocation/bad-block
 recovery, path-based mutations, and firmware integration are not yet part of
 this crate. Mount does not perform
-orphan/move recovery or upgrade older superblocks. The lifecycle handle does not
+orphan recovery or upgrade older superblocks. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
 live-block traversal first.
@@ -98,7 +98,19 @@ appends are ignored past the last verified commit; a failed write requires
 discarding caches and refetching from the device. A sync failure can leave
 either the old or the new commit durable, so callers must not assume rollback.
 
-These are **not** a mount or recovery implementation. `require_no_pending_state`
+`c_port::recovery::recover_move` remounts and aggregates the entire tail chain,
+then completes a pending cross-directory move only on disk v2.1, when there are no other
+pending state bits or superblock upgrade, the source pair is an exact,
+unambiguous chain member, and its metadata tail can be appended. It atomically
+commits the source deletion and the XOR-adjusted MOVESTATE share. It does not
+compact, relocate, repair orphans, or establish general consistency. If a
+commit is interrupted, discard caches and remount; a torn append may require C
+littlefs recovery because this function does not compact. An error from sync
+can mean either outcome. Disk v2.0 lacks the forward CRC used to verify an
+erased append tail after interruption. No other writers may access the device
+during recovery.
+
+`require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem
 consistency. The existing compaction `Unsupported` guard remains in place.
 Full writable recovery depends on:
@@ -284,11 +296,16 @@ creation/replacement read by C, and C updates to a Rust-created image. For
 replacement and metadata compaction, each observed Rust program/erase operation
 is interrupted before the operation and after a half-operation; both readers
 must recover the old or the complete new content. A bad data-block erase must
-be reported without publishing the replacement.
+be reported without publishing the replacement. A C-interrupted cross-directory
+rename is recovered by Rust and C; Rust recovery program and sync operations
+are interrupted, with before/half-program cuts, and the resulting images are
+checked by both implementations after C recovery.
+The tests also preserve a pre-existing nonzero source share and confirm that
+Rust refuses a C-interrupted orphan while C can repair it.
 
 These are deterministic in-memory simulations at one geometry, not physical
 power-failure tests. They do not model arbitrary bit-level tears, volatile
-controller caches/sync failures, interruptions during C writes, bad-block
+controller caches, arbitrary interruptions during C writes, bad-block
 relocation/retry, all allocation states, directories, or filesystem-wide
 traversal. The fixtures reserve a known-free block range rather than supplying
 a general live-block allocator.
