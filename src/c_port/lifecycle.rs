@@ -1618,6 +1618,7 @@ pub struct AppendManagedFile<'data, 'attrs> {
     dirty: bool,
     erred: bool,
     retry_data: bool,
+    retry_publish: bool,
     closed: bool,
 }
 
@@ -1792,6 +1793,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             dirty,
             erred: false,
             retry_data: false,
+            retry_publish: false,
             closed: false,
         })
     }
@@ -1905,8 +1907,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })
     }
 
-    fn recover_append_data_write(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
-        if !file.retry_data || !self.registry.contains_file(file.id) {
+    fn recover_append_failure(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
+        if !(file.retry_data || file.retry_publish) || !self.registry.contains_file(file.id) {
             return Err(Error::Unsupported);
         }
         let previous_root = self.managed.mounted.root;
@@ -1930,7 +1932,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             self.managed.read.buffer_mut(),
             self.managed._program.buffer_mut(),
         )?;
-        if mounted.root != previous_root
+        if (file.retry_data && mounted.root != previous_root)
             || mounted.superblock != previous_superblock
             || mounted.global_state != previous_global
             || mounted.needs_superblock_upgrade
@@ -1938,13 +1940,30 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         {
             return Err(Error::Unsupported);
         }
-        self.managed.mounted.seed = mounted.seed;
+        let root = mounted.root;
+        let limits = mounted.limits;
+        let global = mounted.global_state;
+        let seed = mounted.seed;
         mounted.unmount();
-        self.registry.resume_data_write(file.id)?;
+        let version = self.managed.config.file.disk_version;
+        let registry = &self.registry;
+        self.managed.with_read(|io, rcache| {
+            for identity in registry.recovery_identities() {
+                let directory = metadata::fetch(io, rcache, identity.pair, version, &mut 0)?;
+                super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
+            }
+            Ok(())
+        })?;
+        self.registry.resume_unchanged_identities(file.id)?;
+        self.managed.mounted.root = root;
+        self.managed.mounted.limits = limits;
+        self.managed.mounted.global_state = global;
+        self.managed.mounted.seed = seed;
         self.managed._lookahead.drop_window();
         self.managed.read.zero();
         self.managed._program.zero();
         file.retry_data = false;
+        file.retry_publish = false;
         Ok(())
     }
 
@@ -1960,7 +1979,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::BadFile);
         }
         if file.erred && self.registry.is_poisoned() {
-            self.recover_append_data_write(file)?;
+            self.recover_append_failure(file)?;
         }
         self.registry.identity(file.id)?;
         if !file.flags.writable() {
@@ -2141,6 +2160,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let config = self.managed.config.file;
             let global = self.managed.mounted.global_state;
             let seed = self.managed.mounted.seed;
+            let mut publishing = false;
             let result = self.with_write(|io, rcache, pcache, lookahead, registry| {
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
@@ -2211,6 +2231,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                     let current =
                         super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
+                    // Only this transaction is known to preserve every file ID.
+                    // A preceding relocation failure must remain poisoned.
+                    publishing = true;
                     current.publish_snapshot(
                         io,
                         pcache,
@@ -2225,6 +2248,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 })
             });
             if let Err(error) = result {
+                file.retry_publish = publishing;
                 file.erred = true;
                 self.registry.poison();
                 return Err(error);

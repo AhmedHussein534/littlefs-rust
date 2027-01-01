@@ -380,10 +380,10 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.index(id).is_ok()
     }
 
-    // Only the mounted data-write rollback path may call this, after verifying
-    // that no metadata transaction ran and a bounded remount is unchanged.
+    // Only identity-preserving mounted recovery paths may call this, after
+    // verifying the remount and all retained identities.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-    pub(super) fn resume_data_write(&mut self, id: FileId) -> Result<()> {
+    pub(super) fn resume_unchanged_identities(&mut self, id: FileId) -> Result<()> {
         if !self.poisoned || self.metadata_active {
             return Err(Error::Unsupported);
         }
@@ -393,6 +393,13 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.revision = revision;
         self.poisoned = false;
         Ok(())
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn recovery_identities(&self) -> impl Iterator<Item = Identity> + '_ {
+        self.files
+            .iter()
+            .filter_map(|slot| slot.file.as_ref().and_then(|file| file.identity))
     }
 
     fn valid_identity(&self, identity: Identity) -> bool {
