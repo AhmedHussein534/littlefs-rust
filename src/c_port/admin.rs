@@ -111,9 +111,9 @@ pub fn size<D: BlockDevice>(
     )
 }
 
-/// Repair a supported pending move or empty full-orphan, upgrading the
-/// superblock first if needed. Half-orphans, nonempty/split orphans,
-/// and relocation remain unsupported. Moves are repaired before orphans.
+/// Repair a supported pending move or full-orphan, upgrading the
+/// superblock first if needed. Half-orphans and relocation remain unsupported.
+/// Moves are repaired before orphans.
 /// On any error, remount before retrying; earlier steps may have committed.
 pub fn mkconsistent<D: BlockDevice>(
     device: &mut D,

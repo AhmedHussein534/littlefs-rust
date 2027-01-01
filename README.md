@@ -241,12 +241,12 @@ repair that state. It rejects unknown extension tags. Interrupted upgrades
 may be retried after remount. It does not relocate bad blocks or repair
 orphans.
 
-`recovery::recover_orphans` handles only empty, unsplit, unreferenced
-full-orphan heads. It repeatedly scans and validates the tail chain and every
+`recovery::recover_orphans` handles unambiguous unreferenced full-orphan heads,
+including nonempty and split heads. It repeatedly scans and validates the tail chain and every
 directory reference, unlinks one orphan per same-pair commit while transferring
 its raw MOVESTATE share, then clears the orphan count in a separate commit.
-Half-orphans, overlapping pairs, ambiguous references, nonempty/split orphans,
-simultaneous moves, relocation and splitting remain guarded. The repeated scans
+Half-orphans, overlapping pairs, ambiguous references, simultaneous moves,
+relocation and new metadata splitting remain guarded. The repeated scans
 are bounded but may be expensive. Serialize access and discard caches and
 rebuild allocation state after errors. Interrupted repairs can be retried.
 

@@ -75,9 +75,9 @@ fn reference_head<D: BlockDevice>(
     Err(Error::Corrupt)
 }
 
-// Inspect the whole chain before each write. Deliberately refuse half-orphans,
-// overlapping pairs, nonempty or split orphan heads, and ambiguous references.
-fn empty_orphan<D: BlockDevice>(
+// Inspect the whole chain before each write. Refuse half-orphans,
+// overlapping pairs and ambiguous references.
+fn full_orphan<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     cache: &mut Cache<'_>,
     version: u32,
@@ -192,9 +192,6 @@ fn empty_orphan<D: BlockDevice>(
                     return Err(Error::Unsupported);
                 }
                 if parent_count == 0 {
-                    if dir.count != 0 || dir.split {
-                        return Err(Error::Unsupported);
-                    }
                     if orphan.is_none() {
                         orphan = Some((pred, dir));
                     }
@@ -209,12 +206,12 @@ fn empty_orphan<D: BlockDevice>(
     Err(Error::Corrupt)
 }
 
-/// Repair unambiguous empty full-orphans using same-pair transactions.
+/// Repair unambiguous full-orphans using same-pair transactions.
 ///
 /// The caller must exclude all writers and handles. The complete v2.1 tail
 /// chain and every directory reference are revalidated before each commit.
-/// Half-orphans, nonempty or split orphan heads, simultaneous moves, metadata
-/// relocation and splitting are rejected. A failure may have committed; discard
+/// Half-orphans, simultaneous moves, metadata relocation and new metadata
+/// splitting are rejected. A failure may have committed; discard
 /// caches, remount and rebuild allocation state before retrying.
 pub fn recover_orphans<D: BlockDevice>(
     device: &mut D,
@@ -241,7 +238,7 @@ pub fn recover_orphans<D: BlockDevice>(
         let mut io = BlockIo::new(device, options.geometry)?;
         let mut rcache = Cache::new(read);
         let mut pcache = Cache::new(prog);
-        let orphan = empty_orphan(&mut io, &mut rcache, options.disk_version)?;
+        let orphan = full_orphan(&mut io, &mut rcache, options.disk_version)?;
         let config = FileConfig {
             disk_version: options.disk_version,
             file_max: limits.file_max,

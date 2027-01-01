@@ -1305,50 +1305,139 @@ fn half_orphan_remains_guarded_without_writes() {
 }
 
 #[test]
-fn nonempty_orphan_remains_guarded_without_writes() {
-    let image = unlinked_orphan_fixture();
-    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
-    {
-        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
-        let mut rb = [0; 128];
-        let mut pb = [0; 128];
-        let mut rc = Cache::new(&mut rb);
-        let mut pc = Cache::new(&mut pb);
-        let root =
-            metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0).unwrap();
-        let orphan = metadata::fetch(
-            &mut io,
-            &mut rc,
-            root.tail,
-            FILE_CONFIG.disk_version,
-            &mut 0,
-        )
-        .unwrap();
-        File::create(
-            &mut io,
-            &mut pc,
-            &mut rc,
-            &orphan,
-            b"unreachable",
-            b"data",
-            &mut [0; 128],
-            FILE_CONFIG,
-            0,
-            || Err(Error::NoSpace),
-        )
-        .unwrap();
-    }
-    let before = device.as_bytes().to_vec();
-    assert_eq!(
+fn nonempty_and_split_full_orphans_match_c_at_every_recovery_cut() {
+    for split in [false, true] {
+        let image = unlinked_orphan_fixture();
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        {
+            let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+            let mut rb = [0; 128];
+            let mut pb = [0; 128];
+            let mut rc = Cache::new(&mut rb);
+            let mut pc = Cache::new(&mut pb);
+            let root = metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0)
+                .unwrap();
+            let mut orphan = metadata::fetch(
+                &mut io,
+                &mut rc,
+                root.tail,
+                FILE_CONFIG.disk_version,
+                &mut 0,
+            )
+            .unwrap();
+            for name in [b"alpha".as_slice(), b"zeta".as_slice()] {
+                File::create(
+                    &mut io,
+                    &mut pc,
+                    &mut rc,
+                    &orphan,
+                    name,
+                    b"data",
+                    &mut [0; 128],
+                    FILE_CONFIG,
+                    0,
+                    || Err(Error::NoSpace),
+                )
+                .unwrap();
+                orphan = metadata::fetch(
+                    &mut io,
+                    &mut rc,
+                    orphan.pair,
+                    FILE_CONFIG.disk_version,
+                    &mut 0,
+                )
+                .unwrap();
+            }
+            if split {
+                // Synthesize a split orphan; this is not a supported mounted write.
+                split_directory(
+                    &mut io,
+                    &mut pc,
+                    &mut rc,
+                    &orphan,
+                    GlobalState::default(),
+                    1,
+                    [60, 61],
+                    FILE_CONFIG,
+                    0,
+                )
+                .unwrap();
+            }
+        }
+        let fixture = device.as_bytes().to_vec();
+        let expected = oracle("consistent", Some("-1"), &fixture, &[]);
+        let expected_size = oracle("size", Some("-"), &expected, &[]);
+        let expected_zeta = oracle("exists", Some("/zeta"), &expected, &[]);
+        let mut complete = RecoveryCut {
+            device,
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
         recovery::recover_orphans(
-            &mut device,
+            &mut complete,
             recovery_options(),
             &mut [0; 128],
-            &mut [0; 128]
-        ),
-        Err(Error::Unsupported)
-    );
-    assert_eq!(device.as_bytes(), before);
+            &mut [0; 128],
+        )
+        .unwrap();
+        assert_eq!(mounted_state(&mut complete.device), GlobalState::default());
+        assert_eq!(
+            oracle("size", Some("-"), complete.device.as_bytes(), &[]),
+            expected_size
+        );
+        assert_eq!(
+            oracle("exists", Some("/zeta"), complete.device.as_bytes(), &[]),
+            expected_zeta
+        );
+        assert_eq!(
+            oracle("read", Some("/src/file"), complete.device.as_bytes(), &[]),
+            b"move data"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert_eq!(
+                    recovery::recover_orphans(
+                        &mut failed,
+                        recovery_options(),
+                        &mut [0; 128],
+                        &mut [0; 128]
+                    ),
+                    Err(Error::Io),
+                    "split {split} cut {cut} torn {torn}"
+                );
+                let c = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+                assert_eq!(oracle("size", Some("-"), &c, &[]), expected_size);
+                assert_eq!(oracle("exists", Some("/zeta"), &c, &[]), expected_zeta);
+                recovery::recover_orphans(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_eq!(mounted_state(&mut failed.device), GlobalState::default());
+                assert_eq!(
+                    oracle("size", Some("-"), failed.device.as_bytes(), &[]),
+                    expected_size
+                );
+                assert_eq!(
+                    oracle("exists", Some("/zeta"), failed.device.as_bytes(), &[]),
+                    expected_zeta
+                );
+                assert_eq!(
+                    oracle("read", Some("/src/file"), failed.device.as_bytes(), &[]),
+                    b"move data"
+                );
+            }
+        }
+    }
 }
 
 #[test]
