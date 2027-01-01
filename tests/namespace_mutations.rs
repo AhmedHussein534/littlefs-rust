@@ -54,6 +54,147 @@ fn setup() -> (MemoryBlockDevice, Namespace) {
 }
 
 #[test]
+fn automatic_splits_keep_sorted_root_chain_and_file_contents() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    let mut next = 2;
+    let mut alloc = || {
+        let block = next;
+        next += 1;
+        Ok(block)
+    };
+    for i in (0..60).map(|i| (i * 17) % 60) {
+        let name = format!("entry-{i:02}");
+        let root = metadata::fetch(&mut io, &mut rc, ns.root, FC.disk_version, &mut seed).unwrap();
+        File::create_in_chain_with_split(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &root,
+            GlobalState::default(),
+            name.as_bytes(),
+            name.as_bytes(),
+            &mut scratch,
+            FC,
+            seed,
+            &mut alloc,
+        )
+        .unwrap_or_else(|error| panic!("creating {name}: {error:?}"));
+    }
+    let root = metadata::fetch(&mut io, &mut rc, ns.root, FC.disk_version, &mut seed).unwrap();
+    assert!(root.split);
+    for i in 0..60 {
+        let name = format!("entry-{i:02}");
+        let entry = ns
+            .resolve(&mut io, &mut rc, name.as_bytes(), &mut seed)
+            .unwrap();
+        let dir = entry.parent.unwrap();
+        let file = File::open(&mut io, &mut rc, &dir, ns.global, entry.id).unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(file.read_at(&mut io, &mut rc, &dir, 0, &mut bytes), Ok(8));
+        assert_eq!(&bytes, name.as_bytes());
+    }
+    drop(io);
+    let before = device.as_bytes().to_vec();
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    assert!(matches!(
+        File::create_in_chain_with_split(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &root,
+            GlobalState::default(),
+            b"entry-17",
+            b"",
+            &mut scratch,
+            FC,
+            seed,
+            &mut alloc,
+        ),
+        Err(Error::AlreadyExists)
+    ));
+    assert!(matches!(
+        File::create_in_chain_with_split(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &root,
+            GlobalState {
+                tag: 1,
+                pair: [0; 2]
+            },
+            b"new",
+            b"",
+            &mut scratch,
+            FC,
+            seed,
+            &mut alloc,
+        ),
+        Err(Error::Unsupported)
+    ));
+    drop(io);
+    assert_eq!(device.as_bytes(), before);
+    let mounted = lifecycle::mount(
+        &mut device,
+        Options {
+            geometry: GEO,
+            disk_version: FC.disk_version,
+            limits: Limits::default(),
+        },
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    assert_eq!(mounted.global_state, GlobalState::default());
+}
+
+#[test]
+fn automatic_split_rejects_unsplittable_entry_without_writes_or_allocations() {
+    let (mut device, _) = setup();
+    let before = device.as_bytes().to_vec();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    let root = metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+    let mut allocated = false;
+    assert!(matches!(
+        File::create_in_chain_with_split(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &root,
+            GlobalState::default(),
+            &[b'x'; 100],
+            b"",
+            &mut scratch,
+            FileConfig {
+                metadata_max: Some(128),
+                ..FC
+            },
+            seed,
+            || {
+                allocated = true;
+                Ok(2)
+            },
+        ),
+        Err(Error::NoSpace)
+    ));
+    assert!(!allocated);
+    drop(io);
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
 fn nested_mutations_preserve_sorted_entries_data_attributes_and_tail_chain() {
     let (mut device, ns) = setup();
     let mut r = [0; 128];

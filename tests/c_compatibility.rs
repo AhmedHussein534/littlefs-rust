@@ -12,7 +12,7 @@ use littlefs_rust::{
         attributes,
         commit::{Commit, Source},
         config::DISABLED,
-        file::{File, FileConfig, split_directory},
+        file::{File, FileConfig, drop_empty_segment, split_directory},
         file_handle::{FileHandle, HandleTracker, OpenFlags, SeekFrom},
         lifecycle::{self, Limits, Options},
         metadata::{self, GlobalState},
@@ -1259,6 +1259,300 @@ fn interrupted_split_remains_readable_by_c() {
                 );
             }
         }
+    }
+}
+
+fn automatic_split_create<D: BlockDevice>(device: &mut D) -> littlefs_rust::types::Result<()> {
+    let mut read_buffer = [0; 128];
+    let mut prog_buffer = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rcache = Cache::new(&mut read_buffer);
+    let mut pcache = Cache::new(&mut prog_buffer);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let mut seed = 0;
+    let root = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )?;
+    let mut next = 40;
+    File::create_in_chain_with_split(
+        &mut io,
+        &mut pcache,
+        &mut rcache,
+        &root,
+        GlobalState::default(),
+        b"entry-10",
+        &[0x5a; 100],
+        &mut scratch,
+        FileConfig {
+            metadata_max: Some(256),
+            ..FILE_CONFIG
+        },
+        seed,
+        || {
+            let block = next;
+            next += 1;
+            Ok(block)
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn c_reads_automatic_split_and_interrupted_creation() {
+    let mut image = c_format();
+    for i in 0..10 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"value");
+    }
+    let mut complete = CutDevice::new(&image, None, false);
+    automatic_split_create(&mut complete).unwrap();
+    assert_eq!(
+        oracle("read", Some("entry-10"), complete.inner.as_bytes(), &[]),
+        &[0x5a; 100]
+    );
+    let c_updated = oracle(
+        "write",
+        Some("entry-11"),
+        complete.inner.as_bytes(),
+        b"from-c",
+    );
+    assert_eq!(oracle("read", Some("entry-11"), &c_updated, &[]), b"from-c");
+    assert_eq!(
+        oracle("read", Some("entry-10"), &c_updated, &[]),
+        &[0x5a; 100]
+    );
+    let mut check_buffer = [0; 128];
+    let mut cache = Cache::new(&mut check_buffer);
+    let mut io = BlockIo::new(&mut complete.inner, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let root = metadata::fetch(
+        &mut io,
+        &mut cache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    assert!(root.split);
+    drop(io);
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = CutDevice::new(&image, Some(cut), torn);
+            assert!(automatic_split_create(&mut device).is_err());
+            let exists = oracle("exists", Some("entry-10"), device.inner.as_bytes(), &[]);
+            assert!(exists == [0] || exists == [1]);
+            if exists == [1] {
+                assert_eq!(
+                    oracle("read", Some("entry-10"), device.inner.as_bytes(), &[]),
+                    &[0x5a; 100]
+                );
+            }
+            for i in 0..10 {
+                assert_eq!(
+                    oracle(
+                        "read",
+                        Some(&format!("entry-{i:02}")),
+                        device.inner.as_bytes(),
+                        &[]
+                    ),
+                    b"value",
+                    "cut {cut}, torn {torn}, entry {i}"
+                );
+            }
+        }
+    }
+}
+
+fn drop_empty_root_tail<D: BlockDevice>(device: &mut D) -> littlefs_rust::types::Result<()> {
+    let mut read_buffer = [0; 128];
+    let mut prog_buffer = [0; 128];
+    let mut rcache = Cache::new(&mut read_buffer);
+    let mut pcache = Cache::new(&mut prog_buffer);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let mut seed = 0;
+    let root = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )?;
+    drop_empty_segment(
+        &mut io,
+        &mut pcache,
+        &mut rcache,
+        &root,
+        GlobalState::default(),
+        FILE_CONFIG,
+        seed,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn c_reads_dropped_empty_segment_after_interruption() {
+    let image = oracle("write", Some("alpha"), &c_format(), b"first");
+    let image = oracle("write", Some("zulu"), &image, b"last");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    split_image(&mut device).unwrap();
+    {
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let mut seed = 0;
+        let root = metadata::fetch(
+            &mut io,
+            &mut rcache,
+            [0, 1],
+            FILE_CONFIG.disk_version,
+            &mut seed,
+        )
+        .unwrap();
+        assert!(matches!(
+            drop_empty_segment(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &root,
+                GlobalState::default(),
+                FILE_CONFIG,
+                seed
+            ),
+            Err(Error::Unsupported)
+        ));
+        let tail = metadata::fetch(
+            &mut io,
+            &mut rcache,
+            root.tail,
+            FILE_CONFIG.disk_version,
+            &mut seed,
+        )
+        .unwrap();
+        let file = File::open(&mut io, &mut rcache, &tail, None, 0).unwrap();
+        file.remove(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &tail,
+            FILE_CONFIG,
+            seed,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+    }
+    let image = device.as_bytes().to_vec();
+    let mut complete = CutDevice::new(&image, None, false);
+    drop_empty_root_tail(&mut complete).unwrap();
+    assert_eq!(
+        oracle("read", Some("alpha"), complete.inner.as_bytes(), &[]),
+        b"first"
+    );
+    let mut read_buffer = [0; 128];
+    let mut rcache = Cache::new(&mut read_buffer);
+    let mut io = BlockIo::new(&mut complete.inner, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let root = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    assert!(!root.split);
+    drop(io);
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = CutDevice::new(&image, Some(cut), torn);
+            assert!(drop_empty_root_tail(&mut device).is_err());
+            assert_eq!(
+                oracle("read", Some("alpha"), device.inner.as_bytes(), &[]),
+                b"first"
+            );
+        }
+    }
+}
+
+#[test]
+fn c_reads_chain_after_empty_middle_segment_is_dropped() {
+    let mut image = c_format();
+    for name in ["alpha", "middle", "zulu"] {
+        image = oracle("write", Some(name), &image, name.as_bytes());
+    }
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    {
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let mut seed = 0;
+        let root = metadata::fetch(
+            &mut io,
+            &mut rcache,
+            [0, 1],
+            FILE_CONFIG.disk_version,
+            &mut seed,
+        )
+        .unwrap();
+        let (root, tail) = split_directory(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &root,
+            GlobalState::default(),
+            2,
+            [32, 33],
+            FILE_CONFIG,
+            seed,
+        )
+        .unwrap();
+        let (middle, _) = split_directory(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &tail,
+            GlobalState::default(),
+            1,
+            [34, 35],
+            FILE_CONFIG,
+            seed,
+        )
+        .unwrap();
+        let file = File::open(&mut io, &mut rcache, &middle, None, 0).unwrap();
+        file.remove(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &middle,
+            FILE_CONFIG,
+            seed,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+        let root = drop_empty_segment(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &root,
+            GlobalState::default(),
+            FILE_CONFIG,
+            seed,
+        )
+        .unwrap();
+        assert!(root.split);
+        assert!(root.tail.contains(&34) && root.tail.contains(&35));
+    }
+    for name in ["alpha", "zulu"] {
+        assert_eq!(
+            oracle("read", Some(name), device.as_bytes(), &[]),
+            name.as_bytes()
+        );
     }
 }
 

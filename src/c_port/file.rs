@@ -346,6 +346,196 @@ impl File {
         )
     }
 
+    /// Create in a chain, splitting the selected segment when compaction alone
+    /// cannot fit the new entry. The root superblock remains in the head.
+    ///
+    /// In addition to `create_in_chain`'s requirements, the caller must ensure
+    /// that metadata contains only the supported v2.9 tags and that the
+    /// allocator reserves every allocation until the transaction completes.
+    /// No handles or cursors may be active. After any error discard caches and
+    /// remount/rebuild allocation state; the split may already be committed.
+    /// This does not relocate bad blocks or repair pending global state.
+    pub fn create_in_chain_with_split<D: BlockDevice>(
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        validate_name(name, config.name_max)?;
+        global.require_no_pending_state()?;
+        if data.len() > config.file_max as usize {
+            return Err(Error::FileTooLarge);
+        }
+        let mut lookup_seed = seed;
+        let found = metadata::lookup_name_chain(
+            io,
+            rcache,
+            directory,
+            Some(global),
+            name,
+            config.disk_version,
+            &mut lookup_seed,
+        )?;
+        if found.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let current = found.directory;
+        let block_size = io.device.config().block_size;
+        let limit = config.metadata_max.unwrap_or(block_size);
+        if block_size < 128
+            || limit < 128
+            || limit > block_size
+            || limit % io.geometry.prog_size != 0
+        {
+            return Err(Error::InvalidConfig);
+        }
+        let fixed = 8usize.checked_add(name.len()).ok_or(Error::NoSpace)?;
+        let inline = data.is_empty()
+            || (data.len() <= config.inline_max.min(MAX_TAG_PAYLOAD)
+                && data.len() <= scratch.len());
+        let needed = if data.is_empty() {
+            fixed.checked_add(4)
+        } else if inline {
+            fixed.checked_add(4 + data.len().min(8))
+        } else {
+            if scratch.is_empty() {
+                return Err(Error::InvalidConfig);
+            }
+            fixed.checked_add(12)
+        }
+        .ok_or(Error::NoSpace)?;
+        let has_attrs = metadata::has_user_attributes(io, rcache, &current)?;
+        let total = split_copy_range(
+            io,
+            pcache,
+            rcache,
+            &current,
+            0,
+            current.count,
+            has_attrs,
+            None,
+        )?;
+        let capacity = metadata_capacity(limit, 4, config.disk_version);
+        let old_tail = usize::from(current.tail[0] != LFS_NULL) * 12;
+        let prog_size = io.geometry.prog_size;
+        let fits_append = |size: usize| {
+            size <= capacity
+                && size
+                    .checked_add(24)
+                    .and_then(|n| n.checked_add(prog_size - 1))
+                    .map(|n| n / prog_size * prog_size)
+                    .is_some_and(|offset| {
+                        metadata_capacity(limit, offset, config.disk_version) >= needed
+                    })
+        };
+        if current.count < 0x3ff && total.checked_add(old_tail).is_some_and(fits_append) {
+            return publish(
+                io,
+                pcache,
+                rcache,
+                &current,
+                found.id,
+                Some(name),
+                data.len(),
+                scratch,
+                config,
+                seed,
+                Some(global),
+                &[],
+                |_, _, offset, out| {
+                    let end = offset.checked_add(out.len()).ok_or(Error::NoSpace)?;
+                    out.copy_from_slice(data.get(offset..end).ok_or(Error::Corrupt)?);
+                    Ok(())
+                },
+                &mut allocate,
+            );
+        }
+
+        let mut choice: Option<(usize, u16)> = None;
+        let mut head = 0usize;
+        for split in 1..current.count {
+            head = head
+                .checked_add(split_copy_range(
+                    io,
+                    pcache,
+                    rcache,
+                    &current,
+                    split - 1,
+                    split,
+                    has_attrs,
+                    None,
+                )?)
+                .ok_or(Error::NoSpace)?;
+            let tail = total.checked_sub(head).ok_or(Error::Corrupt)?;
+            let head_size = head.checked_add(12).ok_or(Error::NoSpace)?;
+            let tail_size = tail.checked_add(old_tail).ok_or(Error::NoSpace)?;
+            let score = head_size.max(tail_size);
+            if score <= capacity
+                && fits_append(if found.id < split {
+                    head_size
+                } else {
+                    tail_size
+                })
+                && choice.is_none_or(|(best, _)| score < best)
+            {
+                choice = Some((score, split));
+            }
+        }
+        let split = choice.ok_or(Error::NoSpace)?.1;
+        allocate.begin()?;
+        let result = (|| {
+            let a = allocate.allocate(io, rcache, &current)?;
+            let b = allocate.allocate(io, rcache, &current)?;
+            let (head, tail) = split_directory(
+                io,
+                pcache,
+                rcache,
+                &current,
+                global,
+                split,
+                [a, b],
+                config,
+                seed,
+            )?;
+            let (selected, id) = if found.id < split {
+                (head, found.id)
+            } else {
+                (tail, found.id - split)
+            };
+            publish_inner(
+                io,
+                pcache,
+                rcache,
+                &selected,
+                id,
+                Some(name),
+                data.len(),
+                scratch,
+                config,
+                seed,
+                Some(global),
+                &[],
+                |_, _, offset, out| {
+                    let end = offset.checked_add(out.len()).ok_or(Error::NoSpace)?;
+                    out.copy_from_slice(data.get(offset..end).ok_or(Error::Corrupt)?);
+                    Ok(())
+                },
+                &mut allocate,
+            )
+        })();
+        if result.is_err() {
+            allocate.failed();
+        }
+        result
+    }
+
     /// Replaces all file contents with `data`.
     pub fn replace<D: BlockDevice>(
         &self,
@@ -614,6 +804,94 @@ impl File {
             allocate,
         )
     }
+}
+
+/// Unlinks the empty hard-tail successor of a freshly fetched predecessor.
+///
+/// The caller must guarantee a consistent filesystem, supported metadata,
+/// no other references to the successor, and no active handles or cursors.
+/// A failed commit requires cache discard and remount before reclaiming blocks.
+/// State-share transfer, relocation and orphan repair are not implemented.
+pub fn drop_empty_segment<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    predecessor: &Directory,
+    global: GlobalState,
+    config: FileConfig,
+    seed: u32,
+) -> Result<Directory> {
+    global.require_no_pending_state()?;
+    if !predecessor.split
+        || predecessor.tail.contains(&LFS_NULL)
+        || predecessor.tail[0] == predecessor.tail[1]
+        || predecessor
+            .tail
+            .iter()
+            .any(|b| predecessor.pair.contains(b))
+    {
+        return Err(Error::InvalidConfig);
+    }
+    let mut fetch_seed = seed;
+    let successor = metadata::fetch(
+        io,
+        rcache,
+        predecessor.tail,
+        config.disk_version,
+        &mut fetch_seed,
+    )?;
+    if successor.count != 0 {
+        return Err(Error::Unsupported);
+    }
+    if (successor.tail[0] == LFS_NULL) != (successor.tail[1] == LFS_NULL)
+        || (successor.split && successor.tail[0] == LFS_NULL)
+        || (successor.tail[0] != LFS_NULL
+            && (successor.tail[0] == successor.tail[1]
+                || successor.tail.iter().any(|b| {
+                    *b as usize >= io.device.config().block_count
+                        || successor.pair.contains(b)
+                        || predecessor.pair.contains(b)
+                })))
+    {
+        return Err(Error::Corrupt);
+    }
+    for dir in [predecessor, &successor] {
+        match find_attribute(io, rcache, dir, None, LFS_TYPE_MOVESTATE, 0x3ff) {
+            Ok(_) => return Err(Error::Unsupported),
+            Err(Error::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut current = *predecessor;
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+        current = compact_directory(io, pcache, rcache, &current, Some(global), config, seed)?;
+    }
+    if metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+        return Err(Error::NoSpace);
+    }
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&successor.tail[0].to_le_bytes());
+    bytes[4..].copy_from_slice(&successor.tail[1].to_le_bytes());
+    let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        Tag::new(
+            if successor.split {
+                LFS_TYPE_HARDTAIL
+            } else {
+                LFS_TYPE_SOFTTAIL
+            },
+            0x3ff,
+            8,
+        )
+        .0,
+        Source::Memory(&bytes),
+    )?;
+    commit.finish(io, pcache, rcache, config.disk_version)?;
+    refresh_directory(io, rcache, &current, config.disk_version, seed)
 }
 
 /// Splits an existing segment at `split_id`, publishing the new tail before

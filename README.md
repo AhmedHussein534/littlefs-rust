@@ -36,8 +36,8 @@ matching operation errors.
 - Serialized, caller-buffered stateful file handles for one unsplit directory.
 - Regular-file stat into caller-owned name storage, and live-block counting
   when supplied a complete filesystem traversal.
-- Same-pair metadata compaction, explicit segment splitting, and sorted
-  file creation across existing hard-tail chains.
+- Same-pair metadata compaction, explicit segment splitting and empty-segment
+  unlinking, and sorted file creation across hard-tail chains.
 - littlefs v2.0/v2.1 disk formatting, superblock validation and read-only
   mount/unmount with metadata-tail scanning and global-state reporting. The
   optional `lifecycle::mount_managed` retains caller-owned read/program caches
@@ -67,8 +67,21 @@ before the head; after any error, discard caches and remount/rebuild allocation
 state before reusing reserved blocks. The split rejects local MOVESTATE shares,
 including zero shares, and does not process global-state deltas.
 
-Automatic splitting during a mutation, C's split-size policy, dropping empty
-segments, directory removal, replacement or cross-pair rename, metadata
+`File::create_in_chain_with_split` additionally selects a split point and
+allocates a pair when a compacted segment cannot accommodate the new entry.
+It can split the root while keeping its superblock in the head; it does not
+implement C's general root expansion or exact split policy. The same supported
+metadata, serialization, complete global state, and handle-invalidation
+requirements apply, and allocator reservations must span the entire operation.
+It cannot split a segment with fewer than two existing entries. An interrupted
+operation may leave the split published without the new file.
+`file::drop_empty_segment` unlinks an empty hard-tail successor, provided it
+has no other references and neither pair contains a MOVESTATE share. It does
+not transfer global state or discover references; the caller must establish
+these prerequisites and remount after any failure before reclaiming blocks.
+
+Automatic splitting for other mutations, C's split-size policy, automatic
+empty-segment removal, directory removal, replacement or cross-pair rename, metadata
 relocation, and production firmware integration are not yet part of this crate. Mount does not perform
 orphan or move recovery or upgrade older superblocks. A separate bounded
 move-recovery primitive is described below. The lifecycle handle does not
