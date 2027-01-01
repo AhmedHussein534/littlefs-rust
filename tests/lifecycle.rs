@@ -1,3 +1,5 @@
+#![cfg(any(feature = "std", not(feature = "no-alloc")))]
+
 use littlefs_rust::{
     BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
@@ -44,6 +46,53 @@ fn mounts_c_2_9_3_filesystem_with_directories() {
     assert_eq!(mounted.global_state.tag, 0);
     let device = mounted.unmount();
     assert!(mount_result(device, options()).is_ok());
+}
+
+#[test]
+fn mounted_c_image_supports_namespace_reads_and_live_traversal() {
+    use littlefs_rust::c_port::{
+        allocator::{BlockTraversal, FilesystemTraversal},
+        file::File,
+        namespace::{EntryKind, Namespace},
+    };
+
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let namespace = Namespace {
+        root: mounted.root.pair,
+        disk_version: mounted.superblock.version,
+        global: Some(mounted.global_state),
+    };
+    let root = mounted.root;
+    let mut seed = mounted.seed;
+    let device = mounted.unmount();
+    let mut io = BlockIo::new(device, options().geometry).unwrap();
+    let mut read = [0; 64];
+    let mut cache = Cache::new(&mut read);
+    let entry = namespace
+        .resolve(&mut io, &mut cache, b"/dir/data", &mut seed)
+        .unwrap();
+    assert_eq!(entry.kind, EntryKind::File);
+    let parent = entry.parent.unwrap();
+    let file = File::open(&mut io, &mut cache, &parent, namespace.global, entry.id).unwrap();
+    let mut data = [0; 6];
+    assert_eq!(
+        file.read_at(&mut io, &mut cache, &parent, 0, &mut data),
+        Ok(6)
+    );
+    assert_eq!(&data, b"oracle");
+
+    let mut blocks = Vec::new();
+    FilesystemTraversal::new(DISK_VERSION)
+        .traverse(&mut io, &mut cache, &root, &mut |block| {
+            blocks.push(block);
+            Ok(())
+        })
+        .unwrap();
+    blocks.sort_unstable();
+    blocks.dedup();
+    assert!(root.pair.iter().all(|block| blocks.contains(block)));
+    assert!(parent.pair.iter().all(|block| blocks.contains(block)));
 }
 
 #[test]

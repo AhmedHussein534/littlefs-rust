@@ -5,7 +5,7 @@ reference examined is the unpatched `littlefs/` in `littlefs2-sys` 0.4.1:
 `lfs.h` defines `LFS_VERSION = 0x00020009` and
 `LFS_DISK_VERSION = 0x00020001`. References below are functions in that
 directory's `lfs.c` and `lfs.h`. The separate `littlefs-patched/` is not the
-oracle. No reference sources or Rust dependencies are vendored here.
+oracle. The v2.9.3 reference is also vendored under `tests/c_oracle/littlefs`.
 
 Status means **partial** (a related primitive exists, not full C behavior),
 **missing** (no corresponding standalone API), or **different** (a known
@@ -16,18 +16,18 @@ No row claims exhaustive behavioral equivalence.
 |---|---|---|
 | Block caching, compare, CRC, program, flush, sync, erase: `lfs_bd_*` | **Partial:** `c_port::BlockIo`, `Cache` | Unit tests cover overlay, padding, validation and errors. No callback trace, alignment, fault-injection or exhaustive cache-state differential. `BlockDevice` is a Rust interface, not C's callback/error ABI. |
 | Metadata tags, revision selection, CRC/FCRC commits: `lfs_dir_fetch`, `lfs_dir_getslice`, `lfs_dir_commit*` | **Partial:** `metadata::{fetch,find_tag,get_slice}`, `commit::Commit` | C-formatted root fetched and read; C mounts Rust commits in the baseline below. Unit tests cover revision wrap, bad CRC fallback and failed commits. `fetch` is the no-match case, not `lfs_dir_fetchmatch`; no exhaustive corrupted/torn commit or power-loss comparison. |
-| Directory search, splitting, compaction, relocation: `lfs_dir_find`, `lfs_dir_splittingcompact`, `lfs_dir_relocatingcommit` | **Partial:** metadata queries and same-pair file-mutation compaction | No path lookup, sorted insertion before existing entries, directory split, wear-level relocation, bad-block recovery or orphan repair. Compaction rejects move state. Rust unit tests exercise same-pair compaction, not its complete C semantics. |
+| Directory search, splitting, compaction, relocation: `lfs_dir_find`, `lfs_dir_splittingcompact`, `lfs_dir_relocatingcommit` | **Partial:** sorted insertion, chain lookup and same-pair file-mutation compaction | No directory split, cross-pair mutation, wear-level relocation, bad-block recovery or orphan repair. Compaction rejects move state. |
 | CTZ indexing, read, extension and traversal: `lfs_ctz_*` | **Partial:** `ctz::{find,write_new,write_new_from,traverse}` | Baseline reads a C 1300-byte multi-block file and C reads a Rust-written one. Rust rewrites a new chain rather than providing C's stateful incremental extension/relocation behavior; no bad-block/fault differential. |
-| Allocation: `lfs_alloc_*`, `lfs_fs_traverse` | **Partial:** `Lookahead`, `LookaheadAllocator`, `BlockTraversal` | Bitmap/window behavior has unit tests. A caller must traverse **all** reachable blocks, including directories and metadata; the crate does not implement filesystem-wide traversal. Harness uses C's `lfs_fs_traverse` bitmap for its one allocation transaction, not a production allocator. |
+| Allocation: `lfs_alloc_*`, `lfs_fs_traverse` | **Partial:** `Lookahead`, `LookaheadAllocator`, `FilesystemTraversal` | The allocation-backed walker visits reachable metadata and file chains; callers must supply in-flight chains and reserved blocks. Recovery, relocation and complete open-file tracking remain unimplemented. |
 | File open/read/close/sync/seek/tell/size: `lfs_file_*` | **Partial:** `File::open`, `read_at`, `size`, `id`, `is_inline` | Open is by metadata ID and supplied directory/global state, not path or flags. No stateful cursor, access modes, open handles, file sync or close API. Baseline covers inline and CTZ read, offset and EOF. |
-| Create, write, append, truncate, remove: `lfs_file_*`, `lfs_remove` | **Partial:** `File::{create,replace,write_at,append,truncate,remove}` | Caller supplies caches, scratch, limits, allocator and sorted append-only name; mutations return a new directory/descriptor. Baseline C reads Rust inline replacement and CTZ create. Rust-only tests cover other mutations. No full C flags, namespace or concurrent-handle semantics. |
-| Write beyond EOF and truncate extension: `lfs_file_write_`, `lfs_file_truncate_` | **Different:** `File::write_at`, `truncate` | C fills with `0x00`; Rust fills with `0xff`. Baseline explicitly checks both results and cross-reads the images. Do not equate these operations. |
-| Format, mount/unmount, superblock validation: `lfs_format`, `lfs_mount`, `lfs_unmount` | **Missing:** no mounted filesystem | C formats and mounts the baseline image; Rust fetches its root pair directly. Rust does not validate mount compatibility or implement format. |
-| Paths, stat, rename, mkdir, directory iteration: `lfs_stat`, `lfs_rename`, `lfs_mkdir`, `lfs_dir_*` | **Missing** | No path namespace or public directory handle/iteration implementation. |
-| User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** low-level metadata query and compaction preservation | No user attribute API or C differential coverage. |
-| Global state, consistency and recovery: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, orphan/move repair | **Partial:** caller-provided `GlobalState` affects metadata lookup | No mounted-state reconstruction, recovery, GC, growth or power-loss consistency guarantee. No recovery differential. |
+| Create, write, append, truncate, remove: `lfs_file_*`, `lfs_remove` | **Partial:** `File::{create,replace,write_at,append,truncate,remove}` | Caller supplies caches, scratch, limits and allocator; mutations return a new directory/descriptor. Creation supports sorted IDs in an unsplit directory. No full C flags, path mutations or concurrent-handle semantics. |
+| Write beyond EOF and truncate extension: `lfs_file_write_`, `lfs_file_truncate_` | **Partial:** `File::write_at`, `truncate` | Extensions fill with zero; the differential baseline cross-reads the resulting images. Stateful file-handle semantics remain missing. |
+| Format, mount/unmount, superblock validation: `lfs_format`, `lfs_mount`, `lfs_unmount` | **Partial:** `lifecycle::{format,mount}`, `Mounted::unmount` | C reads Rust-formatted images and Rust mounts a C fixture. Mount is read-only and does not perform recovery or superblock upgrades. |
+| Paths, stat, rename, mkdir, directory iteration: `lfs_stat`, `lfs_rename`, `lfs_mkdir`, `lfs_dir_*` | **Partial:** read-only `namespace` operations | Path mutations, directory creation, removal and rename remain missing. The allocation-backed namespace requires a stable filesystem. |
+| User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** ID-addressed attribute get/set/remove and read-open loading | Writable open attributes and atomic file sync/close remain missing. |
+| Global state, consistency and recovery: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, orphan/move repair | **Partial:** aggregation and pending-state detection | No mounted writable recovery, GC, growth or complete power-loss consistency guarantee. |
 | Errors, limits and config: `LFS_ERR_*`, `lfs_config` | **Different/partial:** `types::{Error,Config}`, `Geometry`, `FileConfig` | No complete numeric error mapping or C parameter/limit validation equivalence. Caller supplies disk version, maxima, geometry and allocation policy; unsupported cases must not be interpreted as C-complete behavior. |
-| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Missing/untested** | No migration or cross-version matrix. Rust supports `no_std + alloc`, not the same contract as these C build modes. |
+| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/untested** | Core primitives can build with `no-alloc`; traversal and namespace require allocation. Read-only device views are available, but are not C compile-time read-only mode. No migration or complete mode matrix. |
 
 ## Running the differential baseline
 
@@ -39,7 +39,7 @@ equality (valid allocation and commit layouts need not be identical).
 The bitmap is valid only for this fixed seed and transaction; it is not a
 replacement for live traversal. The geometry is 64 × 512-byte blocks, 16-byte
 read/program units, 128-byte caches and a 64-byte inline limit. The test
-intentionally characterizes the gap-fill difference above rather than hiding it.
+checks zero-filled sparse extensions in both directions.
 Failures from the oracle fail the test; absence of the executable never silently
 passes an explicitly requested run. Normal `cargo test` reports it as ignored.
 
@@ -57,6 +57,9 @@ Pop-Location
 $env:LFS_C_ORACLE = (Resolve-Path target\oracle\oracle.exe).Path
 cargo test --test c_differential -- --ignored --nocapture
 ```
+
+The separate `c_compatibility` tests use a different oracle protocol and must
+be run with the executable described in the README, not this oracle.
 
 For another C compiler, compile `tests/oracle/oracle.c`, `lfs.c` and
 `lfs_util.c` together with the reference directory in its include path and

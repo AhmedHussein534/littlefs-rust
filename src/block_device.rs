@@ -1,7 +1,9 @@
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 use alloc::{boxed::Box, vec::Vec};
 
-use crate::types::{Config, Error, Result};
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+use crate::types::Error;
+use crate::types::{Config, Result};
 
 #[cfg(feature = "std")]
 use std::{
@@ -31,38 +33,7 @@ pub trait BlockDevice {
     }
 }
 
-/// A borrowed device view that rejects program and erase operations.
-///
-/// This prevents writes through this view, not through other device handles or
-/// interior mutability. Synchronization across filesystem instances remains
-/// the caller's responsibility.
-pub struct ReadOnly<'a, D: ?Sized> {
-    device: &'a D,
-}
-
-impl<'a, D: BlockDevice + ?Sized> ReadOnly<'a, D> {
-    pub fn new(device: &'a D) -> Self {
-        Self { device }
-    }
-}
-
-impl<D: BlockDevice + ?Sized> BlockDevice for ReadOnly<'_, D> {
-    fn config(&self) -> Config {
-        self.device.config()
-    }
-
-    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
-        self.device.read(block, off, out)
-    }
-
-    fn prog(&mut self, _block: u32, _off: usize, _data: &[u8]) -> Result<()> {
-        Err(Error::Unsupported)
-    }
-
-    fn erase(&mut self, _block: u32) -> Result<()> {
-        Err(Error::Unsupported)
-    }
-}
+pub use crate::c_port::read_only::ReadOnly;
 
 /// In-memory NOR-flash block device used by tests and early integrations.
 ///

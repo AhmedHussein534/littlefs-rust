@@ -1,3 +1,4 @@
+#![cfg(any(feature = "std", not(feature = "no-alloc")))]
 //! Opt-in interoperability test with a separately built C oracle.
 use std::io::Write;
 use std::process::{Command, Stdio};

@@ -25,7 +25,9 @@ pub mod ctz;
 pub mod file;
 pub mod lifecycle;
 pub mod metadata;
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod namespace;
+pub mod read_only;
 
 /// Sentinel for an inline-file program cache, matching littlefs.
 pub const BLOCK_INLINE: u32 = u32::MAX - 1;
@@ -467,7 +469,7 @@ mod tests {
     fn read_only_device_rejects_writes_without_touching_storage() {
         let mut device = Device::new();
         device.inner.prog(0, 0, &[0x5a]).unwrap();
-        let mut view = crate::ReadOnly::new(&device);
+        let mut view = crate::c_port::read_only::ReadOnly::new(&device);
         let mut read = [0; 128];
         let mut program = [0; 128];
         let mut rcache = Cache::new(&mut read);

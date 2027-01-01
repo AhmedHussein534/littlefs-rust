@@ -8,16 +8,18 @@ does not yet provide a mounted path-based filesystem.
 
 The crate has no Cargo dependencies. Its core supports `no_std + alloc`; the
 default `std` feature also provides a file-backed block device. Disable default
-features and enable `no-alloc` for a core-only build without an allocator or
-the allocation-backed memory device. `std` takes precedence over `no-alloc`.
+features and enable `no-alloc` for a core-only build without an allocator.
+The memory device, filesystem-wide traversal and namespace APIs require
+allocation and are unavailable in that configuration. `std` takes precedence
+over `no-alloc`.
 
 ## Current surface
 
 - Synchronous `BlockDevice` API with memory and optional file-backed devices.
 - Metadata commit encoding, metadata lookup, and CTZ traversal.
 - Sorted name lookup in a pair or across hard-tail directory chains.
-- Caller-owned caches and geometry, filesystem live-block traversal, and
-  lookahead allocation primitives.
+- Caller-owned caches and geometry, allocation-backed filesystem live-block
+  traversal, and lookahead allocation primitives.
 - Read-only decoding and XOR aggregation of committed littlefs global-state
   shares, with conservative pending-state detection.
 - File open, read, create, replace, append, write-at, truncate, and remove.
@@ -50,8 +52,9 @@ live-block traversal first.
 `c_port::allocator::FilesystemTraversal` walks the superblock pair `[0, 1]`,
 metadata tails (including split segments), the supplied directory, directory
 references, and committed CTZ chains. It follows orphaned references without
-applying synthetic moves. It uses fallible `alloc` storage; `no_std + alloc`
-remains supported. Cyclic tails, malformed references, and overlapping
+applying synthetic moves. It uses fallible `alloc` storage, including a
+one-bit-per-block bitmap to avoid duplicate visits; `no_std + alloc` remains
+supported. Cyclic tails, malformed references, and overlapping
 nonidentical metadata pairs fail closed. Half-orphan relocation states that
 share a block between pairs therefore require external recovery.
 
@@ -80,9 +83,9 @@ file descriptor and directory for subsequent operations. The descriptor is not
 a stateful C file handle: open modes, file position/seek, buffered writes,
 per-handle sync/close, and coordination of concurrent handles are not provided.
 
-  The namespace cursor requires stable metadata: callers must not mutate the
-  filesystem while it is in use. Directory seek follows the littlefs v2.9 offset
-  convention, which assumes ordinary directory state rather than a pending move.
+The namespace cursor requires stable metadata: callers must not mutate the
+filesystem while it is in use. Directory seek follows the littlefs v2.9 offset
+convention, which assumes ordinary directory state rather than a pending move.
 
 ## Global state and recovery limits
 
@@ -131,8 +134,9 @@ current low-level model:
   caller-provided `BlockTraversal`. The existing `ctz::traverse` walks one
   CTZ chain, but a correct filesystem-size result additionally depends on a
   complete directory walk over metadata pairs, directory tails, child
-  directories, and each live file chain. No such filesystem-wide traversal is
-  included.
+  directories, and each live file chain. `FilesystemTraversal` provides such a
+  walk with caller-supplied in-flight state; its visits must be unique for
+  counting.
 - `metadata::fetch` verifies committed metadata-pair CRCs and can fall back to
   an older valid commit. Filesystem-wide consistency repair (`lfs_fs_mkconsistent`)
   depends on global move/orphan state and directory traversal, so this crate
@@ -181,9 +185,9 @@ threshold conventions are handled by `Options`. Block cycles and the GC
 threshold are validated only: wear leveling and filesystem GC are not
 implemented. C's compile-time default name/file/attribute limits are used.
 
-This is not mount validation: superblock version and stored limits, block count
-discovery, per-file attributes, a complete live-block traversal, relocation,
-and locking across mounted operations need filesystem-level implementation.
+Configuration resolution alone is not mount validation: block count discovery,
+per-file writable attributes, relocation, and locking across mounted operations
+need filesystem-level implementation.
 For read-only use, `ReadOnly` wraps a shared device reference and rejects
 program and erase requests through that view. It does not exclude write code at
 compile time like C `LFS_READONLY`, nor prevent writes through other handles.

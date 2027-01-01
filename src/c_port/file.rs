@@ -1465,21 +1465,45 @@ mod tests {
         let mut allocate = || Ok(2);
         assert_eq!(
             File::create(
-                &mut io, &mut pcache, &mut rcache, &directory, b"long", b"x",
-                &mut scratch, resolved.file, seed, &mut allocate
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                b"long",
+                b"x",
+                &mut scratch,
+                resolved.file,
+                seed,
+                &mut allocate
             ),
             Err(Error::NameTooLong)
         );
         assert_eq!(
             File::create(
-                &mut io, &mut pcache, &mut rcache, &directory, b"ok", b"big",
-                &mut scratch, resolved.file, seed, &mut allocate
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                b"ok",
+                b"big",
+                &mut scratch,
+                resolved.file,
+                seed,
+                &mut allocate
             ),
             Err(Error::FileTooLarge)
         );
         let (_, file) = File::create(
-            &mut io, &mut pcache, &mut rcache, &directory, b"ok", b"hi",
-            &mut scratch, resolved.file, seed, &mut allocate,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"ok",
+            b"hi",
+            &mut scratch,
+            resolved.file,
+            seed,
+            &mut allocate,
         )
         .unwrap();
         assert!(!file.is_inline());

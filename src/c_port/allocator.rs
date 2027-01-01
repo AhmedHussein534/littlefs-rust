@@ -6,15 +6,19 @@
 
 //! Bounded littlefs lookahead allocation using caller-owned bitmap storage.
 
+use super::{BlockIo, Cache, metadata::Directory};
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 use super::{
-    BlockIo, Cache, ctz,
-    metadata::{self, Directory, Query},
+    ctz,
+    metadata::{self, Query},
 };
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+use crate::format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag};
 use crate::{
     block_device::BlockDevice,
-    format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag},
     types::{Error, Result},
 };
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 use alloc::vec::Vec;
 use core::cmp::min;
 
@@ -138,13 +142,16 @@ pub struct InFlightChain<'a> {
 /// applied, so old entries can remain reserved until recovery completes.
 /// Callers must supply every externally held dirty/writing chain and reserved
 /// block, and must not mutate the filesystem outside the allocator transaction.
-/// The traversal uses fallible `alloc` storage proportional to metadata pairs.
+/// The traversal uses fallible `alloc` storage for metadata pairs and a
+/// block-count-sized bitmap to report each live physical block once.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub struct FilesystemTraversal<'a> {
     pub disk_version: u32,
     pub in_flight: &'a [InFlightChain<'a>],
     pub reserved: &'a [u32],
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl FilesystemTraversal<'_> {
     pub fn new(disk_version: u32) -> Self {
         Self {
@@ -155,11 +162,13 @@ impl FilesystemTraversal<'_> {
     }
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 struct PairNode {
     pair: [u32; 2],
     tail: Option<usize>,
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 fn queue_pair(nodes: &mut Vec<PairNode>, pair: [u32; 2], count: usize) -> Result<usize> {
     if pair[0] == pair[1] || pair.iter().any(|&block| block as usize >= count) {
         return Err(Error::Corrupt);
@@ -179,6 +188,7 @@ fn queue_pair(nodes: &mut Vec<PairNode>, pair: [u32; 2], count: usize) -> Result
     Ok(nodes.len() - 1)
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
     fn traverse(
         &mut self,
@@ -188,14 +198,33 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
         visit: &mut dyn FnMut(u32) -> Result<()>,
     ) -> Result<()> {
         let count = io.device.config().block_count;
+        let bitmap_len = count / 8 + usize::from(count % 8 != 0);
+        let mut visited = Vec::new();
+        visited
+            .try_reserve_exact(bitmap_len)
+            .map_err(|_| Error::NoSpace)?;
+        visited.resize(bitmap_len, 0u8);
+        let mut visit_once = |block: u32| -> Result<()> {
+            let block_index = block as usize;
+            if block_index >= count {
+                return Err(Error::Corrupt);
+            }
+            let mask = 1u8 << (block_index % 8);
+            let byte = &mut visited[block_index / 8];
+            if *byte & mask == 0 {
+                *byte |= mask;
+                visit(block)?;
+            }
+            Ok(())
+        };
         let mut nodes = Vec::new();
         queue_pair(&mut nodes, [0, 1], count)?;
         queue_pair(&mut nodes, directory.pair, count)?;
         let mut index = 0;
         while index < nodes.len() {
             let pair = nodes[index].pair;
-            visit(pair[0])?;
-            visit(pair[1])?;
+            visit_once(pair[0])?;
+            visit_once(pair[1])?;
             let dir = metadata::fetch(io, rcache, pair, self.disk_version, &mut 0)?;
             if dir.count > 0x3ff {
                 return Err(Error::Corrupt);
@@ -228,7 +257,7 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
                         let first = u32::from_le_bytes(payload[..4].try_into().unwrap());
                         let second = u32::from_le_bytes(payload[4..].try_into().unwrap());
                         if Tag(found.tag).type3() == LFS_TYPE_CTZSTRUCT {
-                            ctz::traverse(io, None, rcache, first, second, &mut *visit)?;
+                            ctz::traverse(io, None, rcache, first, second, &mut visit_once)?;
                         } else {
                             queue_pair(&mut nodes, [first, second], count)?;
                         }
@@ -259,14 +288,14 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
                 rcache,
                 chain.head,
                 chain.size,
-                &mut *visit,
+                &mut visit_once,
             )?;
         }
         for &block in self.reserved {
             if block as usize >= count {
                 return Err(Error::Corrupt);
             }
-            visit(block)?;
+            visit_once(block)?;
         }
         Ok(())
     }
@@ -597,15 +626,22 @@ mod tests {
         io.prog(&mut pcache, &mut rcache, false, 11, 0, &12u32.to_le_bytes())
             .unwrap();
         let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
-        let chains = [InFlightChain {
-            head: 11,
-            size: 600,
-            pcache: Some(&pcache),
-        }];
+        let chains = [
+            InFlightChain {
+                head: 11,
+                size: 600,
+                pcache: Some(&pcache),
+            },
+            InFlightChain {
+                head: 9,
+                size: 600,
+                pcache: None,
+            },
+        ];
         let mut traversal = FilesystemTraversal {
             disk_version: 0x0002_0001,
             in_flight: &chains,
-            reserved: &[13],
+            reserved: &[13, 9, 13],
         };
         let mut blocks = Vec::new();
         traversal
@@ -616,6 +652,10 @@ mod tests {
             .unwrap();
         blocks.sort_unstable();
         assert_eq!(blocks, (0..14).collect::<Vec<_>>());
+        assert_eq!(
+            count_live_blocks(&mut traversal, &mut io, &mut rcache, &dir),
+            Ok(14)
+        );
 
         let mut bitmap = [0; 1];
         let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();

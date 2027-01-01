@@ -14,10 +14,7 @@ use super::{
 };
 use crate::{
     BlockDevice,
-    format::{
-        LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_INLINESTRUCT, LFS_TYPE_MOVESTATE, LFS_TYPE_SUPERBLOCK,
-        Tag,
-    },
+    format::{LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_INLINESTRUCT, LFS_TYPE_SUPERBLOCK, Tag},
     types::{Error, Result},
 };
 
@@ -313,37 +310,12 @@ pub fn mount<'a, D: BlockDevice>(
             Err(Error::NotFound) => {}
             Err(e) => return Err(e),
         }
-        match metadata::find_tag(
-            &mut io,
-            &mut rcache,
-            &dir,
-            None,
-            Query {
-                mask: 0x7ff0_0000,
-                tag: Tag::new(LFS_TYPE_MOVESTATE, 0, 0).0,
-                offset: 0,
-            },
-        ) {
-            Ok(found) => {
-                if found.size != 12 {
-                    return Err(Error::Corrupt);
-                }
-                let mut raw = [0; 12];
-                io.read(None, &mut rcache, 12, found.block, found.offset, &mut raw)?;
-                global.tag ^= u32::from_le_bytes(raw[0..4].try_into().unwrap());
-                global.pair[0] ^= u32::from_le_bytes(raw[4..8].try_into().unwrap());
-                global.pair[1] ^= u32::from_le_bytes(raw[8..12].try_into().unwrap());
-            }
-            Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
-        }
+        metadata::xor_global_state(&mut io, &mut rcache, &dir, &mut global)?;
         pair = dir.tail;
     }
     let root = root.ok_or(Error::Corrupt)?;
     let superblock = superblock.ok_or(Error::Corrupt)?;
-    global.tag = global
-        .tag
-        .wrapping_add(u32::from(global.tag & 0x8000_0000 != 0));
+    global.normalize_after_mount();
     let needs_superblock_upgrade = superblock.version < options.disk_version;
     Ok(Mounted {
         device,

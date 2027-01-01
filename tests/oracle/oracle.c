@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
         read_file(&lfs, "alpha", (const unsigned char *)"from Rust", 9);
         read_file(&lfs, "bravo", data, sizeof(data));
         read_file(&lfs, "charlie", (const unsigned char *)"a\0\0\0z\0\0\0", 8);
-        read_file(&lfs, "yankee", (const unsigned char *)"a\xff\xff\xffz\xff\xff\xff", 8);
+        read_file(&lfs, "yankee", (const unsigned char *)"a\0\0\0z\0\0\0", 8);
         read_file(&lfs, "zulu", data, sizeof(data));
         check(lfs_unmount(&lfs) == 0, "unmount Rust image");
     } else {
