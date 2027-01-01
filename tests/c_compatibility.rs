@@ -3872,6 +3872,86 @@ fn mounted_unlinked_dirty_file_remains_readable_without_resurrection() {
 }
 
 #[test]
+fn mounted_writes_with_more_than_64_open_ctz_chains() {
+    let old = vec![0x31; 700];
+    let image = c_write(&c_format(), &old);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 71];
+    let mut reservations = [const { ReservationSlot::empty() }; 64];
+    let mut mount = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        210,
+    )
+    .unwrap();
+    let mut caches = [[0; 128]; 70];
+    let mut readers = Vec::new();
+    for cache in &mut caches {
+        readers.push(
+            mount
+                .open_append_file(b"/record", OpenFlags::RDONLY, cache)
+                .unwrap(),
+        );
+    }
+    let mut cache = [0; 128];
+    let mut writer = mount
+        .open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)
+        .unwrap();
+    let mut reserved = [0; 64];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 64];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    mount.mkdir_path(b"/newdir").unwrap();
+    mount.rename_path(b"/record", b"/renamed").unwrap();
+    assert_eq!(
+        mount.write_append_file::<0>(&mut writer, b"tail", &mut scratch),
+        Ok(4)
+    );
+    mount.close_append_file(&mut writer).unwrap();
+    for reader in &mut readers {
+        let mut snapshot = vec![0; old.len()];
+        assert_eq!(mount.read_append_file(reader, &mut snapshot), Ok(old.len()));
+        assert_eq!(snapshot, old);
+        mount.close_append_file(reader).unwrap();
+    }
+    let device = mount.try_unmount().ok().unwrap();
+    let mut expected = old;
+    expected.extend_from_slice(b"tail");
+    assert_eq!(
+        oracle("read", Some("renamed"), device.as_bytes(), &[]),
+        expected
+    );
+    assert_eq!(
+        oracle("exists", Some("newdir"), device.as_bytes(), &[]),
+        [2]
+    );
+}
+
+#[test]
 fn first_block_data_error_can_retry_with_other_open_handles() {
     let mut expected = vec![0x31; 400];
     let image = c_write(&c_format(), &expected);
@@ -4353,6 +4433,94 @@ fn partial_append_retries_with_pinned_chains_like_c() {
         if !renamed {
             assert_eq!(c_read(&c_image), expected);
         }
+    }
+}
+
+#[test]
+fn partial_gap_fill_retries_at_c_position() {
+    for (size, failure, position, command) in [
+        (400, 1, 400, "gap-first-erase-retry"),
+        (400, 4, 512, "gap-erase-retry"),
+        (20, 11, 512, "gap-erase-retry"),
+    ] {
+        let old = vec![0x31; size];
+        let image = c_write(&c_format(), &old);
+        let c_image = oracle(command, Some("record"), &image, &[]);
+        let fail = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut device = RetryFault {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            fail: fail.clone(),
+        };
+        let options = littlefs_rust::c_port::config::Options {
+            geometry: GEOMETRY,
+            lookahead_size: 8,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 0,
+            file_max: 0,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: 0,
+            disk_version: 0,
+        };
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut lookahead = [0; 8];
+        let mut slots = [const { FileSlot::empty() }; 2];
+        let mut reservations = [const { ReservationSlot::empty() }; 48];
+        let mut mount = lifecycle::mount_managed_writable(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut slots,
+            &mut reservations,
+            211,
+        )
+        .unwrap();
+        let mut reader_cache = [0; 128];
+        let mut cache = [0; 128];
+        let mut reader = mount
+            .open_append_file(b"/record", OpenFlags::RDONLY, &mut reader_cache)
+            .unwrap();
+        let mut file = mount
+            .open_append_file(b"/record", OpenFlags::RDWR, &mut cache)
+            .unwrap();
+        let mut reserved = [0; 48];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        assert_eq!(file.seek(1400, SeekFrom::Start), Ok(1400));
+        fail.set(failure);
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, b"target", &mut scratch),
+            Err(Error::Io)
+        );
+        assert_eq!(file.tell(), position);
+        assert_eq!(mount.sync_append_file(&mut file), Ok(()));
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
+            Ok(4)
+        );
+        mount.close_append_file(&mut file).unwrap();
+        let mut snapshot = vec![0; old.len()];
+        assert_eq!(
+            mount.read_append_file(&mut reader, &mut snapshot),
+            Ok(old.len())
+        );
+        assert_eq!(snapshot, old);
+        mount.close_append_file(&mut reader).unwrap();
+        let device = mount.try_unmount().ok().unwrap();
+        let mut expected = old;
+        expected.resize(position as usize, 0);
+        expected.extend_from_slice(b"tail");
+        assert_eq!(c_read(device.device.as_bytes()), expected);
+        assert_eq!(c_read(&c_image), expected);
     }
 }
 
@@ -9436,7 +9604,7 @@ fn c_size_counts_registered_dirty_and_writing_chains() {
             &registry,
             &mut [0; 1],
         ),
-        Err(Error::NoMemory)
+        Ok(expected)
     );
     assert_eq!(
         admin::size_with_open_files::<_, 2>(

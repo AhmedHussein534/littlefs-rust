@@ -146,6 +146,7 @@ where
 /// An unpublished CTZ chain. Supply its program cache when it contains
 /// unflushed pointers. Separate newly allocated blocks not yet in a chain must
 /// be supplied in `FilesystemTraversal::reserved`.
+#[derive(Clone, Copy)]
 pub struct InFlightChain<'a> {
     pub head: u32,
     pub size: u32,
@@ -269,7 +270,7 @@ pub struct RegisteredTraversalScratch<'a> {
 
 /// Allocate and register one block before returning it to the caller.
 ///
-/// `N` bounds the total dirty and writing chains in the registry. The registry,
+/// `N` is retained for API compatibility and does not limit tracked chains. The registry,
 /// lookahead, device, and filesystem must belong to the same serialized mount,
 /// and all open files and unlinked allocations must be registered. No caller
 /// may reset the lookahead checkpoint or mutate the filesystem externally while
@@ -305,16 +306,10 @@ pub fn allocate_registered<const N: usize, D: BlockDevice>(
         registry.poison();
         return Err(error);
     }
-    let result = registry.with_snapshot::<N, _>(scratch.reserved, |snapshot| {
-        let traversal = BufferedFilesystemTraversal {
-            disk_version,
-            in_flight: snapshot.chains,
-            reserved: snapshot.reserved,
-            bitmap: scratch.bitmap,
-            pairs: scratch.pairs,
-        };
+    let result = (|| {
+        let traversal = registered_traversal(registry, scratch, disk_version)?;
         LookaheadAllocator::new(lookahead, traversal).allocate(io, rcache, directory)
-    });
+    })();
     let block = match result {
         Ok(block) => block,
         Err(error) => {
@@ -334,7 +329,7 @@ pub fn allocate_registered<const N: usize, D: BlockDevice>(
 
 /// Block allocator backed by a registry snapshot and caller-owned scratch.
 ///
-/// `N` bounds the total dirty and writing chains in the registry. Allocations
+/// `N` is retained for API compatibility and does not limit tracked chains. Allocations
 /// are reserved immediately; publication and registry chain updates remain the
 /// caller's responsibility. A failed operation poisons both allocator and
 /// registry until remount and recovery.
@@ -415,14 +410,7 @@ impl<D: BlockDevice, const N: usize> BlockAllocator<D>
         {
             return false;
         }
-        let mut reserved = false;
-        self.registry
-            .with_snapshot::<N, _>(&mut self.scratch.reserved, |snapshot| {
-                reserved = snapshot.reserved.contains(&block);
-                Ok(())
-            })
-            .is_ok()
-            && reserved
+        self.registry.has_reservation(block).unwrap_or(false)
     }
 
     fn committed(&mut self) {
@@ -678,16 +666,8 @@ fn allocate_from_registry_snapshot<const N: usize, D: BlockDevice>(
         lookahead.failed = true;
         return Err(error);
     }
-    registry.with_snapshot::<N, _>(scratch.reserved, |snapshot| {
-        let traversal = BufferedFilesystemTraversal {
-            disk_version,
-            in_flight: snapshot.chains,
-            reserved: snapshot.reserved,
-            bitmap: scratch.bitmap,
-            pairs: scratch.pairs,
-        };
-        LookaheadAllocator::new(lookahead, traversal).allocate(io, rcache, directory)
-    })
+    let traversal = registered_traversal(registry, scratch, disk_version)?;
+    LookaheadAllocator::new(lookahead, traversal).allocate(io, rcache, directory)
 }
 
 fn commit_lookahead(lookahead: &mut Lookahead<'_>) {
@@ -802,16 +782,8 @@ pub(super) fn root_expansion_due<const N: usize, D: BlockDevice>(
         return Ok(false);
     }
     let count = registry.block_count();
-    let live = registry.with_snapshot::<N, _>(scratch.reserved, |snapshot| {
-        let mut traversal = BufferedFilesystemTraversal {
-            disk_version: config.disk_version,
-            in_flight: snapshot.chains,
-            reserved: snapshot.reserved,
-            bitmap: scratch.bitmap,
-            pairs: scratch.pairs,
-        };
-        count_live_blocks(&mut traversal, io, rcache, root)
-    })?;
+    let mut traversal = registered_traversal(registry, scratch, config.disk_version)?;
+    let live = count_live_blocks(&mut traversal, io, rcache, root)?;
     let free = count.checked_sub(live).ok_or(Error::Corrupt)?;
     Ok(free > count / 8 && free >= 2)
 }
@@ -1926,6 +1898,55 @@ pub fn split_directory_with_relocation<const N: usize, D: BlockDevice>(
         }
     }
 }
+pub(crate) struct RegisteredFilesystemTraversal<'a, 'slots, 'cache> {
+    registry: &'a Registry<'slots, 'cache>,
+    disk_version: u32,
+    reserved: &'a [u32],
+    bitmap: &'a mut [u8],
+    pairs: &'a mut [TraversalPair],
+}
+
+pub(crate) fn registered_traversal<'a, 'slots, 'cache>(
+    registry: &'a Registry<'slots, 'cache>,
+    scratch: &'a mut RegisteredTraversalScratch<'_>,
+    disk_version: u32,
+) -> Result<RegisteredFilesystemTraversal<'a, 'slots, 'cache>> {
+    let reserved = registry.copy_reservations(scratch.reserved)?;
+    Ok(RegisteredFilesystemTraversal {
+        registry,
+        disk_version,
+        reserved,
+        bitmap: scratch.bitmap,
+        pairs: scratch.pairs,
+    })
+}
+
+impl<D: BlockDevice> BlockTraversal<D> for RegisteredFilesystemTraversal<'_, '_, '_> {
+    fn traverse(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        visit: &mut dyn FnMut(u32) -> Result<()>,
+    ) -> Result<()> {
+        let mut nodes = PairSlice {
+            storage: self.pairs,
+            len: 0,
+        };
+        traverse_filesystem(
+            io,
+            rcache,
+            directory,
+            visit,
+            self.disk_version,
+            self.registry.traversal_chains()?,
+            self.reserved,
+            self.bitmap,
+            &mut nodes,
+        )
+    }
+}
+
 impl<D: BlockDevice> BlockTraversal<D> for BufferedFilesystemTraversal<'_> {
     fn traverse(
         &mut self,
@@ -1944,7 +1965,7 @@ impl<D: BlockDevice> BlockTraversal<D> for BufferedFilesystemTraversal<'_> {
             directory,
             visit,
             self.disk_version,
-            self.in_flight,
+            self.in_flight.iter().copied(),
             self.reserved,
             self.bitmap,
             &mut nodes,
@@ -1975,7 +1996,7 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
             directory,
             visit,
             self.disk_version,
-            self.in_flight,
+            self.in_flight.iter().copied(),
             self.reserved,
             &mut visited,
             &mut nodes,
@@ -1983,13 +2004,13 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
     }
 }
 
-fn traverse_filesystem<D: BlockDevice>(
+fn traverse_filesystem<'a, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     rcache: &mut Cache<'_>,
     directory: &Directory,
     visit: &mut dyn FnMut(u32) -> Result<()>,
     disk_version: u32,
-    in_flight: &[InFlightChain<'_>],
+    in_flight: impl IntoIterator<Item = InFlightChain<'a>>,
     reserved: &[u32],
     visited: &mut [u8],
     nodes: &mut impl PairStorage,
@@ -2511,6 +2532,92 @@ mod tests {
     }
 
     #[test]
+    fn registered_traversal_streams_more_than_64_chains_with_overlays() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        write_metadata(&mut io, &mut pcache, &mut rcache, 0, &[]);
+        let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let mut slots = [const { FileSlot::empty() }; 70];
+        let mut reservations = [const { ReservationSlot::empty() }; 16];
+        let mut caches = [[0; 128]; 70];
+        let mut registry = Registry::new(&mut slots, &mut reservations, 16, 1).unwrap();
+        let mut first = None;
+        for cache in &mut caches {
+            let file = registry
+                .register(
+                    Identity {
+                        pair: [0, 1],
+                        id: 0,
+                    },
+                    Cache::new(cache),
+                )
+                .unwrap();
+            io.prog(
+                registry.cache_mut(file).unwrap(),
+                &mut rcache,
+                false,
+                11,
+                0,
+                &12u32.to_le_bytes(),
+            )
+            .unwrap();
+            registry
+                .set_chains(
+                    file,
+                    Some(Chain { head: 7, size: 1 }),
+                    Some(Chain {
+                        head: 11,
+                        size: 600,
+                    }),
+                )
+                .unwrap();
+            if first.is_none() {
+                first = Some(file);
+            }
+        }
+        let first = first.unwrap();
+        registry.reserve(first, 13).unwrap();
+        let mut reserved = [0; 16];
+        let mut bitmap = [0; 2];
+        let mut pairs = [TraversalPair::default(); 2];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let mut traversal = registered_traversal(&registry, &mut scratch, 0x0002_0001).unwrap();
+        assert_eq!(
+            count_live_blocks(&mut traversal, &mut io, &mut rcache, &dir),
+            Ok(6)
+        );
+        let mut window = [0; 1];
+        let mut lookahead = Lookahead::new(16, 0, &mut window).unwrap();
+        for expected in [2, 3, 4, 5, 6, 8, 9, 10, 14, 15] {
+            assert_eq!(
+                allocate_registered::<0, _>(
+                    &mut io,
+                    &mut rcache,
+                    &dir,
+                    0x0002_0001,
+                    &mut lookahead,
+                    &mut registry,
+                    first,
+                    &mut scratch
+                ),
+                Ok(expected)
+            );
+        }
+    }
+
+    #[test]
     fn registered_allocations_track_both_chains_and_new_reservations() {
         let mut device = MemoryBlockDevice::new_erased(Config {
             block_size: 512,
@@ -2672,20 +2779,6 @@ mod tests {
         };
         assert_eq!(
             allocate_registered::<0, _>(
-                &mut io,
-                &mut rcache,
-                &dir,
-                0x0002_0001,
-                &mut lookahead,
-                &mut registry,
-                file,
-                &mut scratch,
-            ),
-            Err(Error::NoMemory)
-        );
-        assert!(!registry.is_poisoned());
-        assert_eq!(
-            allocate_registered::<1, _>(
                 &mut io,
                 &mut rcache,
                 &dir,

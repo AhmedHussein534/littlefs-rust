@@ -1139,7 +1139,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::create_automatically::<64, _>(
+            super::mutation::create_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1177,7 +1177,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::rename_automatically::<64, _>(
+            super::mutation::rename_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1226,7 +1226,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let attr_max = self.managed.config.attr_max as usize;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::attribute_automatically::<64, _>(
+            super::mutation::attribute_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1267,7 +1267,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::mkdir_automatically::<64, _>(
+            super::mutation::mkdir_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1307,7 +1307,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let global = self.managed.mounted.global_state;
         let seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::allocator::expand_root_registered::<64, _>(
+            super::allocator::expand_root_registered::<0, _>(
                 io,
                 pcache,
                 rcache,
@@ -1347,7 +1347,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::remove_automatically::<64, _>(
+            super::mutation::remove_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -2077,16 +2077,19 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let inline = core::mem::take(&mut file.inline);
         let was_dirty = file.dirty;
         file.chain = prefix;
+        let mut filling_gap = false;
         let result = (|| {
             if original.is_none() {
                 self.append_bytes::<N>(file, &inline[..prefix_size as usize], scratch)?;
             }
             let mut remaining = gap as usize;
+            filling_gap = remaining != 0;
             while remaining != 0 {
                 let count = core::cmp::min(remaining, chunk.len());
                 self.append_bytes::<N>(file, &chunk[..count], scratch)?;
                 remaining -= count;
             }
+            filling_gap = false;
             self.append_bytes::<N>(file, data, scratch)?;
             if let Some(source) = original {
                 let mut offset = suffix_start;
@@ -2105,7 +2108,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             // Completed append blocks are flushed and remain reserved.
             let partial_append = file
                 .chain
-                .filter(|chain| start == old_size && chain.size > old_size);
+                .filter(|chain| start >= old_size && chain.size > old_size);
             file.retry_data = file.chain == prefix || partial_append.is_some();
             if let Some(chain) = partial_append {
                 file.position = chain.size;
@@ -2113,6 +2116,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.chain = original;
                 file.inline = inline;
                 file.dirty = was_dirty;
+                if filling_gap && original.is_some() {
+                    file.position = old_size;
+                }
             }
             self.registry.poison();
             file.erred = true;
@@ -2244,7 +2250,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         bitmap: &mut bitmap,
                         pairs: &mut pairs,
                     };
-                    if super::allocator::root_expansion_due::<64, _>(
+                    if super::allocator::root_expansion_due::<0, _>(
                         io,
                         rcache,
                         &directory,
@@ -2252,7 +2258,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         registry,
                         &mut traversal,
                     )? {
-                        super::allocator::expand_root_registered::<64, _>(
+                        super::allocator::expand_root_registered::<0, _>(
                             io,
                             pcache,
                             rcache,
@@ -2265,7 +2271,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                             &mut traversal,
                         )?;
                     } else if !fixed_root {
-                        super::allocator::compact_directory_discovering_with_root::<64, _>(
+                        super::allocator::compact_directory_discovering_with_root::<0, _>(
                             io,
                             pcache,
                             rcache,
