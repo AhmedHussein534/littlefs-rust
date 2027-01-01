@@ -134,7 +134,7 @@ re-resolves its registered identity before publishing. Other buffered handles
 are fixed up by the same registry transaction. C and Rust recovery are tested
 at each observed write/sync cut. `TrackedManaged::sync_append_file` likewise
 relocates before publishing a CTZ chain when compaction is due, using fallible
-traversal scratch and a 64-chain snapshot. Its registered identities are
+traversal scratch and streamed registry chains. Its registered identities are
 re-resolved after relocation; C and Rust recover each tested interruption.
 The registered namespace routing below does not split every full segment;
 unsupported relocation remains guarded.
@@ -142,8 +142,8 @@ unsupported relocation remains guarded.
 `TrackedManaged::open_buffered_file` and `open_append_file` now create missing
 empty entries through registered snapshot allocation and automatic splitting,
 including wear-triggered relocation before a split. The mount supplies traversal
-scratch and applies all registry identity changes; it currently bounds snapshots
-to 64 live CTZ chain records. C remounts every tested write/sync cut and Rust
+scratch and applies all registry identity changes; registry traversal streams
+all live CTZ chain records without a fixed count or allocation. C remounts every tested write/sync cut and Rust
 recovery handles combined relocation/split interruptions. This does not yet
 automatically split every metadata mutation or bypass unsupported topology.
 `TrackedManaged::remove_path` and `mutation::remove_automatically` relocate a
@@ -156,8 +156,10 @@ expansion; subsequent expanded-root relocation is also interruption-tested. `Tra
 registered identity changes before directory creation, and perform supported
 wear relocation or root expansion first. C and Rust recovery exercise head and
 tail insertions at every observed interruption. Predecessor commits and
-unsupported topologies still fail closed. Registry snapshots are limited to
-64 chains. `TrackedManaged::{set_attribute,remove_attribute}` and
+unsupported topologies still fail closed. Allocator and size traversal stream
+registry chains; reservation, bitmap and pair scratch remain caller-bounded.
+The legacy explicit `with_snapshot::<N>` API still uses a caller-selected
+stack bound. `TrackedManaged::{set_attribute,remove_attribute}` and
 `mutation::attribute_automatically` route path attributes through registered
 split, root expansion and supported relocation. C and Rust recovery exercise
 root and file attributes across split interruptions. `TrackedManaged::rename_path`

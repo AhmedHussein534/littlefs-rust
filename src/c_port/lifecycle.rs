@@ -1139,7 +1139,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::create_automatically::<64, _>(
+            super::mutation::create_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1177,7 +1177,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::rename_automatically::<64, _>(
+            super::mutation::rename_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1226,7 +1226,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let attr_max = self.managed.config.attr_max as usize;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::attribute_automatically::<64, _>(
+            super::mutation::attribute_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1267,7 +1267,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::mkdir_automatically::<64, _>(
+            super::mutation::mkdir_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -1307,7 +1307,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let global = self.managed.mounted.global_state;
         let seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::allocator::expand_root_registered::<64, _>(
+            super::allocator::expand_root_registered::<0, _>(
                 io,
                 pcache,
                 rcache,
@@ -1347,7 +1347,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let config = self.managed.config.file;
         let mut seed = self.managed.mounted.seed;
         self.with_write(|io, rcache, pcache, lookahead, registry| {
-            super::mutation::remove_automatically::<64, _>(
+            super::mutation::remove_automatically::<0, _>(
                 &namespace,
                 io,
                 pcache,
@@ -2244,7 +2244,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         bitmap: &mut bitmap,
                         pairs: &mut pairs,
                     };
-                    if super::allocator::root_expansion_due::<64, _>(
+                    if super::allocator::root_expansion_due::<0, _>(
                         io,
                         rcache,
                         &directory,
@@ -2252,7 +2252,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         registry,
                         &mut traversal,
                     )? {
-                        super::allocator::expand_root_registered::<64, _>(
+                        super::allocator::expand_root_registered::<0, _>(
                             io,
                             pcache,
                             rcache,
@@ -2265,7 +2265,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                             &mut traversal,
                         )?;
                     } else if !fixed_root {
-                        super::allocator::compact_directory_discovering::<64, _>(
+                        super::allocator::compact_directory_discovering::<0, _>(
                             io,
                             pcache,
                             rcache,
