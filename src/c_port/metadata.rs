@@ -419,6 +419,9 @@ pub fn fetch<D: BlockDevice>(
                     count = count.wrapping_add_signed(splice as i16);
                 }
                 0x600 => {
+                    if tag.size() != 8 {
+                        return Err(Error::Corrupt);
+                    }
                     split = tag.type3() & 1 != 0;
                     let mut raw_tail = [0; 8];
                     match io.read(
@@ -492,7 +495,15 @@ pub fn fetch<D: BlockDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{block_device::MemoryBlockDevice, c_port::Geometry, types::Config};
+    use crate::{
+        block_device::MemoryBlockDevice,
+        c_port::{
+            Geometry,
+            commit::{Commit, Source},
+        },
+        format::LFS_TYPE_SOFTTAIL,
+        types::Config,
+    };
 
     fn write_empty_commit(device: &mut MemoryBlockDevice, block: u32, revision: u32) {
         let revision = revision.to_le_bytes();
@@ -571,5 +582,49 @@ mod tests {
     #[test]
     fn propagates_read_errors_instead_of_treating_them_as_corruption() {
         assert_eq!(fetch_test(&mut ReadError, [0, 1]), Err(Error::Io));
+    }
+
+    #[test]
+    fn rejects_commit_with_short_tail_payload() {
+        let cfg = Config {
+            block_size: 512,
+            block_count: 2,
+        };
+        let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
+        let mut rb = [0; 16];
+        let mut pb = [0; 16];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(
+            &mut device,
+            Geometry {
+                read_size: 16,
+                prog_size: 16,
+                cache_size: 16,
+            },
+        )
+        .unwrap();
+        Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 0, None)
+            .unwrap()
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let first = fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let mut commit = Commit::append(&io, &pcache, &first, None).unwrap();
+        commit
+            .attr(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 4).0,
+                Source::Memory(&[0; 4]),
+            )
+            .unwrap();
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        assert_eq!(
+            fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0),
+            Err(Error::Corrupt)
+        );
     }
 }
