@@ -29,7 +29,9 @@ over `no-alloc`.
 - Same-pair metadata compaction, explicit segment splitting, and sorted
   file creation across existing hard-tail chains.
 - littlefs v2.0/v2.1 disk formatting, superblock validation and read-only
-  mount/unmount with metadata-tail scanning and global-state reporting.
+  mount/unmount with metadata-tail scanning and global-state reporting. The
+  optional `lifecycle::mount_managed` retains caller-owned read/program caches
+  and lookahead storage, with C-style configuration and disk limit resolution.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
 - User-attribute get, set, remove, and limited writable file-open transactions
@@ -60,6 +62,13 @@ orphan/move recovery or upgrade older superblocks. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
 live-block traversal first.
+
+`mount_managed` borrows the device and all three buffers until unmount or drop.
+Its `with_read` callback uses a write-rejecting device view and resets the read
+cache between calls; it does not expose the program cache or allocator. It
+reports pending global state and older superblocks rather than repairing them.
+External aliases and interior mutability must not change the underlying device
+while mounted. Unmount releases resources without a device sync, matching C.
 
 ## Traversal and allocation
 
