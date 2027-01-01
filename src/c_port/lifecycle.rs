@@ -1476,11 +1476,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         if self.registry.is_poisoned() {
             return Err(Error::Unsupported);
         }
-        if flags.0 & 3 == 0
-            || flags.0 & !0xf03 != 0
-            || (!flags.writable()
-                && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::TRUNC.0 | OpenFlags::APPEND.0) != 0)
-        {
+        if flags.0 & 3 == 0 || flags.0 & !0xf03 != 0 {
             return Err(Error::Unsupported);
         }
         if cache.len() != self.managed.config.geometry().cache_size {
@@ -1495,15 +1491,18 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         {
             return Err(Error::NoSpace);
         }
-        if flags.writable() {
+        if flags.writable() || flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::TRUNC)
+        {
             self.prepare_write()?;
         }
-        if flags.contains(OpenFlags::CREATE) {
+        let mut created = false;
+        if flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::EXCL) {
             match self.managed.stat(path) {
                 Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
                 Ok(_) => {}
-                Err(Error::NotFound) => {
+                Err(Error::NotFound) if flags.contains(OpenFlags::CREATE) => {
                     self.create_empty_automatically(path)?;
+                    created = true;
                 }
                 Err(error) => return Err(error),
             }
@@ -1557,7 +1556,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 return Err(error);
             }
         }
-        let truncate = flags.contains(OpenFlags::TRUNC);
+        let truncate = flags.contains(OpenFlags::TRUNC) && !created;
         let dirty = truncate || (flags.writable() && attrs.as_ref().is_some_and(|a| !a.is_empty()));
         let chain = if truncate {
             inline.clear();

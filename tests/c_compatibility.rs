@@ -1508,6 +1508,92 @@ fn c_read(image: &[u8]) -> Vec<u8> {
     oracle("read", Some("record"), image, &[])
 }
 
+#[test]
+fn mounted_open_flags_match_c() {
+    let cases = [
+        (false, 0x101, OpenFlags::RDONLY | OpenFlags::CREATE),
+        (
+            false,
+            0x301,
+            OpenFlags::RDONLY | OpenFlags::CREATE | OpenFlags::EXCL,
+        ),
+        (true, 0x401, OpenFlags::RDONLY | OpenFlags::TRUNC),
+        (true, 0x801, OpenFlags::RDONLY | OpenFlags::APPEND),
+        (true, 0x203, OpenFlags::RDWR | OpenFlags::EXCL),
+        (false, 0x203, OpenFlags::RDWR | OpenFlags::EXCL),
+        (
+            true,
+            0x303,
+            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::EXCL,
+        ),
+        (
+            false,
+            0x703,
+            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::EXCL | OpenFlags::TRUNC,
+        ),
+    ];
+    for (exists, bits, flags) in cases {
+        let image = if exists {
+            c_write(&c_format(), b"original")
+        } else {
+            c_format()
+        };
+        let value = format!("{bits}");
+        let c_result = oracle_args("open-flags", &["record", &value], &image, &[]);
+        let c_error = i32::from_le_bytes(c_result[..4].try_into().unwrap());
+        let c_image = &c_result[4..];
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let options = littlefs_rust::c_port::config::Options {
+            geometry: GEOMETRY,
+            lookahead_size: 8,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 0,
+            file_max: 0,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: 0,
+            disk_version: 0,
+        };
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut lookahead = [0; 8];
+        let mut slots = [const { FileSlot::empty() }; 1];
+        let mut reservations = [const { ReservationSlot::empty() }; 16];
+        let mut mounted = lifecycle::mount_managed_writable(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut slots,
+            &mut reservations,
+            186,
+        )
+        .unwrap();
+        let mut cache = [0; 128];
+        let error = match mounted.open_append_file(b"/record", flags, &mut cache) {
+            Ok(mut file) => {
+                mounted.close_append_file(&mut file).unwrap();
+                0
+            }
+            Err(error) => error.c_error().unwrap().code(),
+        };
+        assert_eq!(error, c_error, "flags {bits:#x}, exists {exists}");
+        let device = mounted.try_unmount().ok().unwrap();
+        let c_exists = oracle("exists", Some("record"), c_image, &[]);
+        let rust_exists = oracle("exists", Some("record"), device.as_bytes(), &[]);
+        assert_eq!(c_exists, rust_exists);
+        if c_exists != [0] {
+            assert_eq!(
+                c_read(device.as_bytes()),
+                c_read(c_image),
+                "flags {bits:#x}"
+            );
+        }
+    }
+}
+
 fn configured_append_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
     let options = littlefs_rust::c_port::config::Options {
         geometry: GEOMETRY,
