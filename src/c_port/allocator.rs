@@ -49,7 +49,8 @@ where
 ///
 /// A filesystem-wide implementation must include metadata pairs, directory
 /// tails, child directories, and every live CTZ chain. Omitting a reachable
-/// block can cause allocation to erase live data.
+/// block can cause allocation to erase live data. Visit each physical live
+/// block exactly once; [`count_live_blocks`] relies on this contract.
 pub trait BlockTraversal<D: BlockDevice> {
     fn traverse(
         &mut self,
@@ -58,6 +59,33 @@ pub trait BlockTraversal<D: BlockDevice> {
         directory: &Directory,
         visit: &mut dyn FnMut(u32) -> Result<()>,
     ) -> Result<()>;
+}
+
+/// Counts live physical blocks reported by a complete filesystem traversal.
+///
+/// The traversal must visit every live block exactly once, including metadata
+/// pairs and all reachable file chains. This helper does not provide or infer
+/// directory traversal.
+pub fn count_live_blocks<D, T>(
+    traversal: &mut T,
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+) -> Result<u32>
+where
+    D: BlockDevice,
+    T: BlockTraversal<D>,
+{
+    let mut count = 0u32;
+    let block_count = io.device.config().block_count;
+    traversal.traverse(io, rcache, directory, &mut |block| {
+        if block as usize >= block_count {
+            return Err(Error::Corrupt);
+        }
+        count = count.checked_add(1).ok_or(Error::NoSpace)?;
+        Ok(())
+    })?;
+    Ok(count)
 }
 
 impl<D, F> BlockTraversal<D> for F
@@ -225,6 +253,11 @@ impl<'a> Lookahead<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        block_device::MemoryBlockDevice,
+        c_port::{Geometry, metadata::Directory},
+        types::Config,
+    };
 
     fn traverse(used: &[u32], visit: &mut dyn FnMut(u32) -> Result<()>) -> Result<()> {
         for &block in used {
@@ -276,5 +309,58 @@ mod tests {
         let mut lookahead = Lookahead::new(8, 0, &mut bitmap).unwrap();
         assert_eq!(lookahead.allocate(|visit| visit(8)), Err(Error::Corrupt));
         assert_eq!(lookahead.allocate(|visit| traverse(&[0], visit)), Ok(1));
+    }
+
+    #[test]
+    fn counts_exactly_the_live_blocks_reported_by_traversal() {
+        let config = Config {
+            block_size: 512,
+            block_count: 8,
+        };
+        let mut device = MemoryBlockDevice::new_erased(config).unwrap();
+        let mut cache_bytes = [0; 16];
+        let mut cache = Cache::new(&mut cache_bytes);
+        let mut io = BlockIo::new(
+            &mut device,
+            Geometry {
+                read_size: 16,
+                prog_size: 16,
+                cache_size: 16,
+            },
+        )
+        .unwrap();
+        let directory = Directory {
+            pair: [0, 1],
+            revision: 0,
+            offset: 0,
+            etag: 0,
+            count: 0,
+            erased: false,
+            split: false,
+            tail: [u32::MAX; 2],
+        };
+        let used = [0, 1, 4, 7];
+        let mut traversal = |_: &mut BlockIo<'_, MemoryBlockDevice>,
+                             _: &mut Cache<'_>,
+                             _: &Directory,
+                             visit: &mut dyn FnMut(u32) -> Result<()>| {
+            for &block in &used {
+                visit(block)?;
+            }
+            Ok(())
+        };
+        assert_eq!(
+            count_live_blocks(&mut traversal, &mut io, &mut cache, &directory),
+            Ok(4)
+        );
+        let mut invalid =
+            |_: &mut BlockIo<'_, MemoryBlockDevice>,
+             _: &mut Cache<'_>,
+             _: &Directory,
+             visit: &mut dyn FnMut(u32) -> Result<()>| visit(8);
+        assert_eq!(
+            count_live_blocks(&mut invalid, &mut io, &mut cache, &directory),
+            Err(Error::Corrupt)
+        );
     }
 }

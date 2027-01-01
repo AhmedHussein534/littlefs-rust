@@ -35,6 +35,23 @@ pub struct FileConfig {
     pub metadata_max: Option<usize>,
 }
 
+/// The kind of entry described by [`FileStat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Regular,
+}
+
+/// Stat information for a regular file in a fetched metadata directory.
+///
+/// The file name is copied into the buffer supplied to [`File::stat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    pub id: u16,
+    pub kind: FileKind,
+    pub size: u32,
+    pub name_len: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Storage {
     Inline,
@@ -117,6 +134,51 @@ impl File {
 
     pub fn is_inline(self) -> bool {
         matches!(self.storage, Storage::Inline)
+    }
+
+    /// Reads this file's name and returns its stat information.
+    ///
+    /// Returns [`Error::OutOfBounds`](crate::types::Error::OutOfBounds) without
+    /// modifying `name` if it cannot hold the complete name. Directory entries
+    /// and path-based lookup are not available in this low-level API.
+    pub fn stat<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        name: &mut [u8],
+    ) -> Result<FileStat> {
+        let tag = get_tag(
+            io,
+            rcache,
+            directory,
+            self.global,
+            LFS_TYPE_REG,
+            self.id,
+            &mut [],
+        )?;
+        let name_len = Tag(tag).size() as usize;
+        if name_len > name.len() {
+            return Err(Error::OutOfBounds);
+        }
+        let copied_tag = get_tag(
+            io,
+            rcache,
+            directory,
+            self.global,
+            LFS_TYPE_REG,
+            self.id,
+            &mut name[..name_len],
+        )?;
+        if copied_tag != tag || Tag(copied_tag).type3() != LFS_TYPE_REG {
+            return Err(Error::Corrupt);
+        }
+        Ok(FileStat {
+            id: self.id,
+            kind: FileKind::Regular,
+            size: self.size,
+            name_len,
+        })
     }
 
     /// Reads up to `out.len()` bytes starting at `offset`.
@@ -994,6 +1056,26 @@ mod tests {
         directory = updated;
         assert!(file.is_inline());
         assert!(directory.erased, "{directory:?}");
+        let mut stat_name = [0; 16];
+        let stat = file
+            .stat(&mut io, &mut rcache, &directory, &mut stat_name)
+            .unwrap();
+        assert_eq!(
+            stat,
+            FileStat {
+                id: file.id(),
+                kind: FileKind::Regular,
+                size: 7,
+                name_len: b"record.bin".len(),
+            }
+        );
+        assert_eq!(&stat_name[..stat.name_len], b"record.bin");
+        let mut short_name = [0x5a; 4];
+        assert_eq!(
+            file.stat(&mut io, &mut rcache, &directory, &mut short_name),
+            Err(Error::OutOfBounds)
+        );
+        assert_eq!(short_name, [0x5a; 4]);
         let mut bytes = [0; 16];
         assert_eq!(
             file.read_at(&mut io, &mut rcache, &directory, 0, &mut bytes)

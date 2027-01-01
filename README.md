@@ -14,11 +14,40 @@ default `std` feature also provides a file-backed block device.
 - Metadata commit encoding, metadata lookup, and CTZ traversal.
 - Caller-owned caches and geometry, plus lookahead allocation primitives.
 - File open, read, create, replace, append, write-at, truncate, and remove.
+- Regular-file stat into caller-owned name storage, and live-block counting
+  when supplied a complete filesystem traversal.
 - Same-pair metadata compaction for supported file mutations.
 
-Directory splitting, relocation/bad-block recovery, filesystem-wide live-block
-traversal, path namespace support, and firmware integration are not yet part of
-this crate.
+## Filesystem-administration boundary
+
+The administrative APIs intentionally stop at the primitives supported by the
+current low-level model:
+
+- `File::stat` reports a previously opened regular file's ID and size and
+  copies its name into caller storage. The buffer must fit the full name.
+  Directory stat and path-based lookup require directory-entry iteration and a
+  path namespace, neither of which exists here.
+- `allocator::count_live_blocks` counts the unique live-block visits from a
+  caller-provided `BlockTraversal`. The existing `ctz::traverse` walks one
+  CTZ chain, but a correct filesystem-size result additionally depends on a
+  complete directory walk over metadata pairs, directory tails, child
+  directories, and each live file chain. No such filesystem-wide traversal is
+  included.
+- `metadata::fetch` verifies committed metadata-pair CRCs and can fall back to
+  an older valid commit. Filesystem-wide consistency repair (`lfs_fs_mkconsistent`)
+  depends on global move/orphan state and directory traversal, so this crate
+  does not claim to repair a filesystem.
+- Garbage collection depends on complete live-block discovery, relocation and
+  bad-block recovery, and mount-level metadata policy. Those lifecycle and
+  recovery operations are not implemented; the existing same-pair compaction
+  applies only to supported file mutations.
+- Growing a filesystem requires a resizable block device and mutable mounted
+  geometry. `BlockDevice::config` is immutable, so `lfs_fs_grow` is blocked
+  until that contract and its allocation/traversal state can be updated safely.
+
+These limits are deliberate: allocator callbacks require callers to exclude
+every reachable block, and incomplete traversal or recovery must not be
+silently treated as safe for allocation or repair.
 
 ## Use
 
