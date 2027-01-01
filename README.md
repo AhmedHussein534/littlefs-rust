@@ -469,6 +469,11 @@ refetch the pair before further writes.
 
 ## Validation
 
+On Windows, `.\scripts\build-oracles.ps1` builds the C test oracles only when
+their sources change and sets their environment variables, replacing the manual
+`cl` commands below. Contributors and coding agents should follow
+[AGENTS.md](AGENTS.md).
+
 ```sh
 cargo fmt -- --check
 cargo check
