@@ -133,8 +133,7 @@ pub fn remove<D: BlockDevice>(
             }
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, rcache, &child, &mut share)?;
-            if head.split
-                || !same_pair(head.pair, dir.pair)
+            if ((head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1)
                 || !same_pair(dir.tail, child.pair)
                 || share != GlobalState::default()
                 || same_pair(child.tail, child.pair)
@@ -359,8 +358,10 @@ fn attributes<D: BlockDevice>(
     Ok(result)
 }
 
-/// Rename entries, using the littlefs move state for cross-pair regular files.
-/// Directory replacement and cross-pair directory moves remain unsupported.
+/// Rename entries using littlefs move state for cross-pair moves.
+/// Directory replacement remains unsupported. A cross-pair directory move
+/// rejects paths whose intermediate prefixes cannot be resolved or intersect
+/// the moved directory; this conservatively prevents moving into a descendant.
 pub fn rename<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -414,8 +415,29 @@ pub fn rename<D: BlockDevice>(
             return Err(Error::Unsupported);
         }
     }
-    if !same && kind != LFS_TYPE_REG {
-        return Err(Error::Unsupported);
+    if !same && kind == LFS_TYPE_DIR {
+        let entry = ns.resolve(io, cache, old, seed)?;
+        let moved = ns.entry_pair(io, cache, &entry)?;
+        if moved.iter().any(|block| ns.root.contains(block)) {
+            return Err(Error::Unsupported);
+        }
+        for (index, _) in new.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            let ancestor =
+                ns.resolve(io, cache, &new[..index], seed)
+                    .map_err(|error| match error {
+                        Error::NotFound | Error::NotDir => Error::Unsupported,
+                        other => other,
+                    })?;
+            let pair = ns
+                .entry_pair(io, cache, &ancestor)
+                .map_err(|error| match error {
+                    Error::NotDir => Error::Unsupported,
+                    other => other,
+                })?;
+            if moved.iter().any(|block| pair.contains(block)) {
+                return Err(Error::Unsupported);
+            }
+        }
     }
     if !same && (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
         return Err(Error::Unsupported);
