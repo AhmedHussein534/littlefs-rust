@@ -617,6 +617,105 @@ pub fn mkdir_automatically<const N: usize, D: BlockDevice>(
     }
 }
 
+struct OptionalRemove(Option<MetadataChange>);
+
+impl AsRef<[MetadataChange]> for OptionalRemove {
+    fn as_ref(&self) -> &[MetadataChange] {
+        self.0.as_slice()
+    }
+}
+
+fn remove_regular_automatically<const N: usize, D: BlockDevice>(
+    ns: &mut Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    directory: &Directory,
+    id: u16,
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    let global = ns.global.unwrap();
+    File::open(io, rcache, directory, Some(global), id)?;
+    let change = MetadataChange::Remove {
+        pair: directory.pair,
+        id,
+    };
+    let (result, _) = registry.metadata_reported_transaction(|_| {
+        let mut needs_relocation = false;
+        let result = file::commit_metadata_attrs_signalling(
+            io,
+            pcache,
+            rcache,
+            directory,
+            Some(global),
+            config,
+            *seed,
+            &[(Tag::new(LFS_TYPE_DELETE, id, 0).0, Source::Memory(&[]))],
+            &mut needs_relocation,
+        );
+        if needs_relocation {
+            Ok((None, OptionalRemove(None)))
+        } else {
+            Ok((Some(result?), OptionalRemove(Some(change))))
+        }
+    })?;
+    if let Some(directory) = result {
+        return Ok(directory);
+    }
+    registry.after_metadata_commit(|registry| {
+        let current = tracked_lookup(ns, io, rcache, path, config, *seed)?;
+        if current.entry_type.is_none() {
+            let fresh = metadata::fetch(io, rcache, directory.pair, config.disk_version, seed)?;
+            return registry.metadata_transaction(&[change], |_| Ok(fresh));
+        }
+        if current.entry_type != Some(LFS_TYPE_REG) {
+            return Err(Error::Corrupt);
+        }
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
+            io,
+            pcache,
+            rcache,
+            &current.directory,
+            global,
+            config,
+            *seed,
+            lookahead,
+            registry,
+            scratch,
+        )?;
+        ns.root = root.pair;
+        let current = tracked_lookup(ns, io, rcache, path, config, *seed)?;
+        if current.entry_type != Some(LFS_TYPE_REG) {
+            return Err(Error::Corrupt);
+        }
+        File::open(io, rcache, &current.directory, Some(global), current.id)?;
+        let change = MetadataChange::Remove {
+            pair: current.directory.pair,
+            id: current.id,
+        };
+        registry.metadata_transaction(&[change], |_| {
+            file::commit_metadata_attrs(
+                io,
+                pcache,
+                rcache,
+                &current.directory,
+                Some(global),
+                config,
+                *seed,
+                &[(
+                    Tag::new(LFS_TYPE_DELETE, current.id, 0).0,
+                    Source::Memory(&[]),
+                )],
+            )
+        })
+    })
+}
+
 /// Remove a path with registered identity fixups and discovered wear relocation.
 /// Unsupported predecessor commits remain fail-closed. All writers and open
 /// files must be represented by the supplied registry and lookahead snapshot.
@@ -658,6 +757,25 @@ pub fn remove_automatically<const N: usize, D: BlockDevice>(
                 scratch,
             )? {
                 continue;
+            }
+            if kind == LFS_TYPE_REG {
+                let (head, _) = parent(&active_ns, io, rcache, path, seed)?;
+                if found.directory.count > 1 || same_pair(head.pair, found.directory.pair) {
+                    return remove_regular_automatically::<N, D>(
+                        &mut active_ns,
+                        io,
+                        pcache,
+                        rcache,
+                        path,
+                        &found.directory,
+                        found.id,
+                        config,
+                        seed,
+                        lookahead,
+                        registry,
+                        scratch,
+                    );
+                }
             }
             let change = MetadataChange::Remove {
                 pair: found.directory.pair,
