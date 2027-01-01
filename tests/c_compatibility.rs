@@ -1619,6 +1619,148 @@ fn mounted_attribute_splits_and_recovers_each_cut() {
     }
 }
 
+fn mounted_rename_split<D: BlockDevice>(
+    device: &mut D,
+    old: &[u8],
+    new: &[u8],
+) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        116,
+    )?;
+    let mut cache = [0; 128];
+    let mut data = [0; 128];
+    let mut file =
+        mount.open_buffered_file(old, OpenFlags::RDONLY, &mut data, &mut cache, &mut [])?;
+    mount.rename_path(old, new)?;
+    let mut new_cache = [0; 128];
+    let mut new_data = [0; 128];
+    let mut reopened = mount.open_buffered_file(
+        new,
+        OpenFlags::RDONLY,
+        &mut new_data,
+        &mut new_cache,
+        &mut [],
+    )?;
+    let identities: Vec<_> = mount
+        .registry_mut()
+        .identities()?
+        .map(|(_, identity)| identity.unwrap())
+        .collect();
+    assert_eq!(identities.len(), 2);
+    assert_eq!(identities[0], identities[1]);
+    let mut reserved = [0; 8];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    mount.close_buffered_file::<4>(
+        &mut reopened,
+        &mut [0; 128],
+        RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        },
+    )?;
+    mount.close_buffered_file::<4>(
+        &mut file,
+        &mut [0; 128],
+        RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        },
+    )?;
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn mounted_rename_splits_and_recovers_each_cut() {
+    let mut same = c_format();
+    for i in 0..10 {
+        same = oracle("write", Some(&format!("entry-{i:02}")), &same, b"value");
+    }
+    let mut cross = oracle("mkdir", Some("src"), &c_format(), &[]);
+    cross = oracle("mkdir", Some("dst"), &cross, &[]);
+    cross = oracle("write", Some("src/a"), &cross, b"value");
+    for i in 0..9 {
+        cross = oracle(
+            "write",
+            Some(&format!("dst/entry-{i:02}")),
+            &cross,
+            b"other",
+        );
+    }
+    for (image, old, new) in [
+        (same, "entry-05", "z-renamed"),
+        (cross, "src/a", "dst/z-renamed"),
+    ] {
+        let make = |cut, torn| RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        };
+        let mut complete = make(None, false);
+        mounted_rename_split(&mut complete, old.as_bytes(), new.as_bytes()).unwrap();
+        assert_eq!(
+            oracle("exists", Some(old), complete.device.as_bytes(), &[]),
+            [0]
+        );
+        assert_eq!(
+            oracle("read", Some(new), complete.device.as_bytes(), &[]),
+            b"value"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = make(Some(cut), torn);
+                assert!(mounted_rename_split(&mut failed, old.as_bytes(), new.as_bytes()).is_err());
+                let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                let source = oracle("exists", Some(old), &repaired, &[]) == [1];
+                let destination = oracle("exists", Some(new), &repaired, &[]) == [1];
+                assert_ne!(source, destination, "cut {cut}, torn {torn}");
+                assert_eq!(
+                    oracle("read", Some(if source { old } else { new }), &repaired, &[]),
+                    b"value"
+                );
+                admin::mkconsistent(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                let source = oracle("exists", Some(old), failed.device.as_bytes(), &[]) == [1];
+                let destination = oracle("exists", Some(new), failed.device.as_bytes(), &[]) == [1];
+                assert_ne!(source, destination, "cut {cut}, torn {torn}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mounted_relocation_sync_recovers_at_every_write_cut() {
     let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");

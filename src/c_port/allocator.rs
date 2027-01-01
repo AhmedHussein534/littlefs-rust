@@ -1003,6 +1003,32 @@ pub(super) fn mkdir_path_registered<const N: usize, D: BlockDevice>(
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn rename_path_registered<const N: usize, D: BlockDevice>(
+    ns: &super::namespace::Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    old: &[u8],
+    new: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    change: MetadataChange,
+) -> Result<Directory> {
+    registry.metadata_transaction(&[change], |registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        super::mutation::rename(ns, io, pcache, rcache, old, new, config, seed, allocator)
+    })
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn remove_path_registered<const N: usize, D: BlockDevice>(
     ns: &super::namespace::Namespace,
     io: &mut BlockIo<'_, D>,
