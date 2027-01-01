@@ -1344,13 +1344,13 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     }
 }
 
-/// A registered CTZ snapshot with append-only writes and no whole-file buffer.
+/// A registered snapshot with copy-on-write CTZ writes and no whole-file buffer.
 ///
 /// Operations use the mount explicitly. New blocks remain reserved until sync,
 /// and the source chain remains pinned while the handle is open. Inline data
 /// is independently buffered until the first write converts it to CTZ. The caller
-/// must close every handle and use only tracked metadata mutations. In-place
-/// writes, truncate and configured attributes
+/// must close every handle and use only tracked metadata mutations. Truncate
+/// and configured attributes
 /// are not supported by this restricted handle.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
@@ -1395,7 +1395,7 @@ impl AppendManagedFile {
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
-    /// Open or create a CTZ or inline file as an append-only snapshot.
+    /// Open or create a CTZ or inline file as an independent snapshot.
     /// Creation automatically splits or relocates supported metadata.
     pub fn open_append_file(
         &mut self,
@@ -1409,7 +1409,6 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         }
         if flags.0 & 3 == 0
             || flags.0 & !0xb03 != 0
-            || (flags.writable() && !flags.contains(OpenFlags::APPEND))
             || (!flags.writable() && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::APPEND.0) != 0)
         {
             return Err(Error::Unsupported);
@@ -1511,8 +1510,73 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(copied)
     }
 
-    /// Append without buffering the whole file. Each replacement block is
-    /// flushed and retained in the registry until verified publication.
+    fn append_bytes<const N: usize>(
+        &mut self,
+        file: &mut AppendManagedFile,
+        data: &[u8],
+        scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        let mut written = 0;
+        while written < data.len() {
+            let root = self.managed.root();
+            let version = self.managed.config.file.disk_version;
+            let chain = file.chain;
+            let (head, size, count) = self.with_write(|io, rcache, _, lookahead, registry| {
+                super::ctz::append_registered_with_lookahead::<N, _>(
+                    io,
+                    rcache,
+                    registry,
+                    file.id,
+                    chain.map_or(LFS_NULL, |c| c.head),
+                    chain.map_or(0, |c| c.size),
+                    &data[written..],
+                    &root,
+                    version,
+                    lookahead,
+                    scratch,
+                )
+            })?;
+            file.chain = Some(super::open_files::Chain { head, size });
+            file.dirty = true;
+            written += count;
+        }
+        Ok(())
+    }
+
+    fn read_chain_exact(
+        &mut self,
+        chain: super::open_files::Chain,
+        position: u32,
+        out: &mut [u8],
+    ) -> Result<()> {
+        self.managed.with_read(|io, rcache| {
+            let mut copied = 0;
+            while copied < out.len() {
+                let (block, off) = super::ctz::find(
+                    io,
+                    None,
+                    rcache,
+                    chain.head,
+                    chain.size,
+                    position + copied as u32,
+                )?;
+                let count = core::cmp::min(out.len() - copied, io.device.config().block_size - off);
+                io.read(
+                    None,
+                    rcache,
+                    count,
+                    block,
+                    off,
+                    &mut out[copied..copied + count],
+                )?;
+                copied += count;
+            }
+            Ok(())
+        })
+    }
+
+    /// Write at the current position, preserving a CTZ prefix and copying the
+    /// untouched suffix with bounded scratch. APPEND follows C's seek rule.
     pub fn write_append_file<const N: usize>(
         &mut self,
         file: &mut AppendManagedFile,
@@ -1526,46 +1590,77 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         if !file.flags.writable() {
             return Err(Error::Unsupported);
         }
+        let old_size = file.size();
+        let start = if file.flags.contains(super::file_handle::OpenFlags::APPEND) {
+            core::cmp::max(file.position, old_size)
+        } else {
+            file.position
+        };
         let len = u32::try_from(data.len()).map_err(|_| Error::FileTooLarge)?;
-        if file
-            .size()
+        let end = start
             .checked_add(len)
-            .is_none_or(|size| size > file.max)
-        {
-            return Err(Error::FileTooLarge);
-        }
-        if data.is_empty() {
+            .filter(|&n| n <= file.max)
+            .ok_or(Error::FileTooLarge)?;
+        if data.is_empty() && start <= old_size {
+            file.position = start;
             return Ok(0);
         }
-        let inline = core::mem::take(&mut file.inline);
-        for data in [inline.as_slice(), data] {
-            let mut written = 0;
-            while written < data.len() {
-                let root = self.managed.root();
-                let version = self.managed.config.file.disk_version;
-                let chain = file.chain;
-                let (head, size, count) =
-                    self.with_write(|io, rcache, _, lookahead, registry| {
-                        super::ctz::append_registered_with_lookahead::<N, _>(
-                            io,
-                            rcache,
-                            registry,
-                            file.id,
-                            chain.map_or(LFS_NULL, |c| c.head),
-                            chain.map_or(0, |c| c.size),
-                            &data[written..],
-                            &root,
-                            version,
-                            lookahead,
-                            scratch,
-                        )
-                    })?;
-                file.chain = Some(super::open_files::Chain { head, size });
-                file.position = size;
-                file.dirty = true;
-                written += count;
+        let original = file.chain;
+        let prefix_size = core::cmp::min(start, old_size);
+        let prefix = match (original, prefix_size) {
+            (Some(source), n) if n != 0 => {
+                let block = self.managed.with_read(|io, rcache| {
+                    super::ctz::find(io, None, rcache, source.head, source.size, n - 1)
+                        .map(|(block, _)| block)
+                })?;
+                Some(super::open_files::Chain {
+                    head: block,
+                    size: n,
+                })
             }
+            _ => None,
+        };
+        let suffix_start = core::cmp::min(end, old_size);
+        let gap = start.saturating_sub(old_size);
+        let suffix = old_size - suffix_start;
+        let block_size = self.managed.mounted.device.config().block_size;
+        let chunk_size = core::cmp::min(block_size, core::cmp::max(gap, suffix) as usize);
+        let mut chunk = alloc::vec::Vec::new();
+        chunk
+            .try_reserve_exact(chunk_size)
+            .map_err(|_| Error::NoMemory)?;
+        chunk.resize(chunk_size, 0);
+        let inline = core::mem::take(&mut file.inline);
+        file.chain = prefix;
+        let result = (|| {
+            if original.is_none() {
+                self.append_bytes::<N>(file, &inline[..prefix_size as usize], scratch)?;
+            }
+            let mut remaining = gap as usize;
+            while remaining != 0 {
+                let count = core::cmp::min(remaining, chunk.len());
+                self.append_bytes::<N>(file, &chunk[..count], scratch)?;
+                remaining -= count;
+            }
+            self.append_bytes::<N>(file, data, scratch)?;
+            if let Some(source) = original {
+                let mut offset = suffix_start;
+                while offset < old_size {
+                    let count = core::cmp::min((old_size - offset) as usize, chunk.len());
+                    self.read_chain_exact(source, offset, &mut chunk[..count])?;
+                    self.append_bytes::<N>(file, &chunk[..count], scratch)?;
+                    offset += count as u32;
+                }
+            } else {
+                self.append_bytes::<N>(file, &inline[suffix_start as usize..], scratch)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.registry.poison();
+            return Err(error);
         }
+        file.position = end;
         Ok(data.len())
     }
 
