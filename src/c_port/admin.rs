@@ -11,16 +11,66 @@ use super::{
     BlockIo, Cache,
     allocator::{BlockTraversal, Lookahead},
     commit::{Commit, Source},
-    ctz, file,
+    ctz,
+    file::{self, RecoveryCompaction},
     lifecycle::{self, Options},
     metadata::{self, GlobalState, Query},
     recovery,
 };
 use crate::{
     BlockDevice,
-    format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag},
+    format::{
+        LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT,
+        LFS_TYPE_MOVESTATE, Tag,
+    },
     types::{Error, Result},
 };
+
+fn compact_clean_directory<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    dir: &metadata::Directory,
+    config: file::FileConfig,
+    seed: u32,
+) -> Result<metadata::Directory> {
+    let tag = Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 0);
+    match metadata::find_tag(
+        io,
+        rcache,
+        dir,
+        None,
+        Query {
+            mask: tag.lookup_mask().0,
+            tag: tag.0,
+            offset: 0,
+        },
+    ) {
+        Err(Error::NotFound) => {
+            file::compact_directory(io, pcache, rcache, dir, None, config, seed)
+        }
+        Err(error) => Err(error),
+        Ok(_) if config.disk_version == 0x0002_0001 => {
+            let mut share = GlobalState::default();
+            metadata::xor_global_state(io, rcache, dir, &mut share)?;
+            file::compact_directory_inner(
+                io,
+                pcache,
+                rcache,
+                dir,
+                None,
+                config,
+                seed,
+                Some(RecoveryCompaction {
+                    delete_id: None,
+                    share,
+                    superblock: None,
+                }),
+            )
+        }
+        Ok(_) => Err(Error::Unsupported),
+    }
+}
 
 fn count<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
@@ -140,7 +190,8 @@ pub fn mkconsistent<D: BlockDevice>(
 /// Repair supported pending moves, compact eligible metadata in the same pair,
 /// and populate the lookahead window. Compaction requires supported v2.9
 /// metadata without extension tags and a consistent, non-overlapping tail list.
-/// Local MOVESTATE shares, relocation, and bad-block retries are unsupported.
+/// On v2.1, compaction preserves local MOVESTATE shares on a clean filesystem.
+/// Relocation and bad-block retries are unsupported.
 /// The traversal must reserve every live and externally held block, and the
 /// lookahead must not contain allocations from an uncommitted transaction.
 /// On error after a write, discard caches and remount before further operations.
@@ -165,6 +216,7 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
     mounted.unmount();
     mkconsistent(device, options, read, prog)?;
     let mounted = lifecycle::mount(device, options, read, prog)?;
+    mounted.global_state.require_no_pending_state()?;
     let root = mounted.root;
     let block_count = mounted.superblock.block_count;
     let version = mounted.superblock.version;
@@ -191,15 +243,7 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
         while pair != [LFS_NULL; 2] {
             let dir = metadata::fetch(&mut io, &mut cache, pair, version, &mut 0)?;
             if !dir.erased || dir.offset > threshold {
-                file::compact_directory(
-                    &mut io,
-                    &mut pcache,
-                    &mut cache,
-                    &dir,
-                    None,
-                    config,
-                    seed,
-                )?;
+                compact_clean_directory(&mut io, &mut pcache, &mut cache, &dir, config, seed)?;
             }
             pair = dir.tail;
         }
@@ -212,8 +256,9 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
 
 /// Grow to the device's current physical block count, compacting the root in
 /// its existing pair if needed. Supported v2.9 metadata without extension tags
-/// and a consistent, non-overlapping tail list are required. Relocation,
-/// local MOVESTATE shares during compaction, and recovery are unsupported.
+/// and a consistent, non-overlapping tail list are required. Relocation
+/// and recovery are unsupported. On v2.1, compaction preserves local MOVESTATE
+/// shares on a clean filesystem.
 /// Discard old allocation windows after growth. On any write or verification
 /// error, discard caches and remount before further operations; either geometry
 /// may be durable.
@@ -261,12 +306,11 @@ pub fn grow<D: BlockDevice>(
             superblock.version,
         ) < 28
     {
-        root = file::compact_directory(
+        root = compact_clean_directory(
             &mut io,
             &mut pcache,
             &mut rcache,
             &root,
-            None,
             file::FileConfig {
                 disk_version: superblock.version,
                 file_max: limits.file_max,

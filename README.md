@@ -280,8 +280,9 @@ uncommitted allocations, using caller-provided caches. Serialize access.
   allocation windows after growth.
 
 GC and growth compaction require consistent, non-overlapping metadata pairs
-with supported v2.9 tags and no extension tags. Compaction rejects local
-MOVESTATE shares and does not split, relocate, or retry bad blocks. A failed
+with supported v2.9 tags and no extension tags. On v2.1, compaction preserves
+local MOVESTATE shares when the normalized global state is clean; v2.0 local
+shares remain guarded. It does not split, relocate, or retry bad blocks. A failed
 operation can already have compacted earlier pairs or committed a write;
 discard caches and remount/recover before retrying. Growth may leave either
 the old or new geometry durable.

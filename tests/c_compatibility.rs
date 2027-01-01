@@ -415,6 +415,198 @@ fn c_gc_and_growth_compact_full_roots() {
     }
 }
 
+fn append_local_share(device: &mut MemoryBlockDevice, pair: [u32; 2], share: GlobalState) {
+    let mut io = BlockIo::new(device, GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let dir = metadata::fetch(&mut io, &mut rc, pair, FILE_CONFIG.disk_version, &mut 0).unwrap();
+    let mut commit = Commit::append(&io, &pc, &dir, None).unwrap();
+    commit
+        .attr(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            (0x7ff << 20) | (0x3ff << 10) | 12,
+            Source::Memory(&share.to_le_bytes()),
+        )
+        .unwrap();
+    commit
+        .finish(&mut io, &mut pc, &mut rc, FILE_CONFIG.disk_version)
+        .unwrap();
+}
+
+fn assert_local_shares(device: &mut MemoryBlockDevice, expected: GlobalState) {
+    let mut io = BlockIo::new(device, GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let root = metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0).unwrap();
+    let child = metadata::fetch(
+        &mut io,
+        &mut rc,
+        root.tail,
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    for dir in [root, child] {
+        let mut share = GlobalState::default();
+        metadata::xor_global_state(&mut io, &mut rc, &dir, &mut share).unwrap();
+        assert_eq!(share, expected);
+    }
+}
+
+#[test]
+fn c_gc_and_growth_preserve_cancelled_local_shares_through_interruptions() {
+    let image = oracle(
+        "write-nested",
+        Some("dir/record"),
+        &c_format(),
+        b"preserved",
+    );
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let root = lifecycle::mount(&mut device, admin_options(), &mut [0; 128], &mut [0; 128])
+        .unwrap()
+        .root;
+    let share = GlobalState {
+        tag: (0x4ff << 20) | (1 << 10),
+        pair: root.tail,
+    };
+    append_local_share(&mut device, root.pair, share);
+    append_local_share(&mut device, root.tail, share);
+    assert_eq!(mounted_state(&mut device), GlobalState::default());
+    fill_pair_tail(&mut device, root.pair, 480);
+    fill_pair_tail(&mut device, root.tail, 464);
+    let fixture = device.as_bytes().to_vec();
+    let c_gc = oracle("gc-auto", Some("-"), &fixture, &[]);
+    let mut c_device = MemoryBlockDevice::from_bytes(CONFIG, &c_gc).unwrap();
+    assert_local_shares(&mut c_device, share);
+    assert_eq!(oracle("read", Some("dir/record"), &c_gc, &[]), b"preserved");
+    let mut complete = RecoveryCut {
+        device,
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    admin::gc(
+        &mut complete,
+        admin_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        0,
+        &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
+        &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
+    )
+    .unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert_eq!(
+                admin::gc(
+                    &mut device,
+                    admin_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                    0,
+                    &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
+                    &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
+                ),
+                Err(Error::Io)
+            );
+            assert_local_shares(&mut device.device, share);
+            assert_eq!(mounted_state(&mut device.device), GlobalState::default());
+            assert_eq!(
+                oracle("read", Some("dir/record"), device.device.as_bytes(), &[]),
+                b"preserved"
+            );
+        }
+    }
+    assert_local_shares(&mut complete.device, share);
+    assert_eq!(
+        oracle("size", Some("-"), complete.device.as_bytes(), &[]),
+        oracle("size", Some("-"), &c_gc, &[])
+    );
+
+    let image = oracle(
+        "write-nested-small",
+        Some("dir/record"),
+        &oracle("format-small", None, &[], &[]),
+        b"preserved",
+    );
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let root = metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0).unwrap();
+    drop(io);
+    let share = GlobalState {
+        tag: (0x4ff << 20) | (1 << 10),
+        pair: root.tail,
+    };
+    append_local_share(&mut device, root.pair, share);
+    append_local_share(&mut device, root.tail, share);
+    fill_pair_tail(&mut device, root.pair, 480);
+    let fixture = device.as_bytes().to_vec();
+    let c_grown = oracle("grow", Some("-"), &fixture, &[]);
+    let mut c_device = MemoryBlockDevice::from_bytes(CONFIG, &c_grown).unwrap();
+    assert_local_shares(&mut c_device, share);
+    let mut complete = RecoveryCut {
+        device,
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    admin::grow(
+        &mut complete,
+        admin_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        64,
+    )
+    .unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert_eq!(
+                admin::grow(
+                    &mut device,
+                    admin_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                    64,
+                ),
+                Err(Error::Io)
+            );
+            assert_local_shares(&mut device.device, share);
+            let image = device.device.as_bytes();
+            let count =
+                u32::from_le_bytes(oracle("count", Some("-"), image, &[]).try_into().unwrap());
+            assert!(count == 32 || count == 64);
+            let grown = oracle("grow", Some("-"), image, &[]);
+            assert_eq!(
+                oracle("read", Some("dir/record"), &grown, &[]),
+                b"preserved"
+            );
+        }
+    }
+    assert_local_shares(&mut complete.device, share);
+    assert_eq!(
+        oracle("read", Some("dir/record"), complete.device.as_bytes(), &[]),
+        b"preserved"
+    );
+}
+
 #[test]
 fn move_recovery_compacts_dirty_tail_and_preserves_shifted_entries() {
     let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);

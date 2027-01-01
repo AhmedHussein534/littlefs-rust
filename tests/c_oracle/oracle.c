@@ -167,7 +167,8 @@ int main(int argc, char **argv) {
                     && !(argc == 6 && !strcmp(argv[1], "fault-write")))
                 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
         if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count")) config.block_count = 0;
-        if (!strcmp(argv[1], "write-small")) config.block_count = 32;
+        if (!strcmp(argv[1], "write-small") ||
+                !strcmp(argv[1], "write-nested-small")) config.block_count = 32;
         if (!strcmp(argv[1], "gc")) config.compact_thresh = (lfs_size_t)-1;
         if (lfs_mount(&lfs, &config) < 0) return 5;
         if (!strcmp(argv[1], "move-setup") || !strcmp(argv[1], "shared-setup")) {
@@ -226,10 +227,11 @@ int main(int argc, char **argv) {
             if (fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
             return 0;
         } else if (!strcmp(argv[1], "write") || !strcmp(argv[1], "write-small") ||
-                !strcmp(argv[1], "write-nested")) {
+                !strcmp(argv[1], "write-nested") || !strcmp(argv[1], "write-nested-small")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin)) return 6;
-            if (!strcmp(argv[1], "write-nested") && lfs_mkdir(&lfs, "dir") < 0) return 19;
+            if ((!strcmp(argv[1], "write-nested") || !strcmp(argv[1], "write-nested-small"))
+                    && lfs_mkdir(&lfs, "dir") < 0) return 19;
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;
             if (lfs_file_write(&lfs, &file, data, (lfs_size_t)n) != (lfs_ssize_t)n) return 8;
             if (lfs_file_close(&lfs, &file) < 0) return 9;
