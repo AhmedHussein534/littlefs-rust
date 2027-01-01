@@ -62,12 +62,22 @@ impl Limits {
     }
 }
 
-/// Configuration shared by format and mount. Version 2.0 and 2.1 are supported.
+/// Configuration shared by format and mount. Zero selects the current version;
+/// explicit disk versions 2.0 and 2.1 are supported.
 #[derive(Clone, Copy)]
 pub struct Options {
     pub geometry: Geometry,
     pub disk_version: u32,
     pub limits: Limits,
+}
+
+impl Options {
+    pub(crate) fn normalized(mut self) -> Self {
+        if self.disk_version == 0 {
+            self.disk_version = DISK_VERSION;
+        }
+        self
+    }
 }
 
 /// Decoded on-disk superblock.
@@ -141,6 +151,7 @@ pub fn format<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     let limits = validate(device, options, read, prog)?;
     let cfg = device.config();
     let superblock = Superblock {
@@ -261,6 +272,7 @@ fn mount_count_inner<'a, D: BlockDevice>(
     prog: &mut [u8],
     expected_count: Option<u32>,
 ) -> Result<Mounted<'a, D>> {
+    let options = options.normalized();
     let mut limits = validate(device, options, read, prog)?;
     let cfg = device.config();
     if expected_count
