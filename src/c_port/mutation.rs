@@ -1029,33 +1029,36 @@ pub fn mkdir<D: BlockDevice>(
                 *seed,
             )?;
         }
-        let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
-        for (tag, data) in [
-            (Tag::new(LFS_TYPE_CREATE, found.id, 0), &[][..]),
-            (Tag::new(LFS_TYPE_DIR, found.id, name.len() as u16), name),
-            (Tag::new(LFS_TYPE_DIRSTRUCT, found.id, 8), &pair[..]),
-        ] {
-            commit.attr(io, pcache, rcache, tag.0, Source::Memory(data))?;
-        }
-        if dir.split {
-            commit.attr(
-                io,
-                pcache,
-                rcache,
-                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-                Source::Memory(&parent_share.to_le_bytes()),
-            )?;
+        let share_bytes = parent_share.to_le_bytes();
+        let (extra_tag, extra_data): (Tag, &[u8]) = if dir.split {
+            (Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12), &share_bytes)
         } else {
-            commit.attr(
-                io,
-                pcache,
-                rcache,
-                Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
-                Source::Memory(&pair),
-            )?;
-        }
-        commit.finish(io, pcache, rcache, config.disk_version)?;
-        let updated = file::refresh_directory(io, rcache, &dir, config.disk_version, *seed)?;
+            (Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8), &pair)
+        };
+        let updated = file::commit_metadata_attrs(
+            io,
+            pcache,
+            rcache,
+            &dir,
+            ns.global,
+            config,
+            *seed,
+            &[
+                (
+                    Tag::new(LFS_TYPE_CREATE, found.id, 0).0,
+                    Source::Memory(&[]),
+                ),
+                (
+                    Tag::new(LFS_TYPE_DIR, found.id, name.len() as u16).0,
+                    Source::Memory(name),
+                ),
+                (
+                    Tag::new(LFS_TYPE_DIRSTRUCT, found.id, 8).0,
+                    Source::Memory(&pair),
+                ),
+                (extra_tag.0, Source::Memory(extra_data)),
+            ],
+        )?;
         allocator.committed();
         Ok(updated)
     })();
@@ -1301,13 +1304,10 @@ pub fn rename<D: BlockDevice>(
             pair: [0, 0],
         };
         let mut dest_share = GlobalState::default();
-        let mut source_share = GlobalState::default();
         if !same || replacement.is_some() {
             metadata::xor_global_state(io, cache, &target, &mut dest_share)?;
             if !same {
-                metadata::xor_global_state(io, cache, &dir, &mut source_share)?;
                 dest_share.xor(move_state);
-                source_share.xor(move_state);
             }
             if replacement.is_some() {
                 dest_share.xor(orphan_delta);
@@ -1327,101 +1327,76 @@ pub fn rename<D: BlockDevice>(
                 *seed,
             )?;
         }
-        let mut commit = Commit::append(io, pcache, &target, config.metadata_max)?;
+        let share_bytes = dest_share.to_le_bytes();
+        let mut tail_bytes = [0; 8];
+        if let Some(tail) = replacement_tail {
+            tail_bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
+            tail_bytes[4..].copy_from_slice(&tail[1].to_le_bytes());
+        }
+        let mut updates = Vec::new();
+        updates
+            .try_reserve_exact(attrs.len().checked_add(7).ok_or(Error::NoMemory)?)
+            .map_err(|_| Error::NoMemory)?;
         if destination.entry_type.is_some() {
-            commit.attr(
-                io,
-                pcache,
-                cache,
+            updates.push((
                 Tag::new(LFS_TYPE_DELETE, destination.id, 0).0,
                 Source::Memory(&[]),
-            )?;
+            ));
         }
-        commit.attr(
-            io,
-            pcache,
-            cache,
+        updates.push((
             Tag::new(LFS_TYPE_CREATE, destination.id, 0).0,
             Source::Memory(&[]),
-        )?;
-        commit.attr(
-            io,
-            pcache,
-            cache,
+        ));
+        updates.push((
             Tag::new(kind, destination.id, new_name.len() as u16).0,
             Source::Memory(new_name),
-        )?;
+        ));
         for attr in attrs {
-            commit.attr(
-                io,
-                pcache,
-                cache,
+            updates.push((
                 Tag::new(Tag(attr.tag).type3(), destination.id, attr.size as u16).0,
                 Source::Disk {
                     block: attr.block,
                     offset: attr.offset,
                 },
-            )?;
+            ));
         }
         if same {
             let old_id = found.id
                 + u16::from(destination.entry_type.is_none() && destination.id <= found.id);
-            commit.attr(
-                io,
-                pcache,
-                cache,
-                Tag::new(LFS_TYPE_DELETE, old_id, 0).0,
-                Source::Memory(&[]),
-            )?;
+            updates.push((Tag::new(LFS_TYPE_DELETE, old_id, 0).0, Source::Memory(&[])));
             if replacement.is_some() {
-                commit.attr(
-                    io,
-                    pcache,
-                    cache,
+                updates.push((
                     Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-                    Source::Memory(&dest_share.to_le_bytes()),
-                )?;
+                    Source::Memory(&share_bytes),
+                ));
             }
-            if let Some(tail) = replacement_tail {
-                let mut bytes = [0; 8];
-                bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
-                bytes[4..].copy_from_slice(&tail[1].to_le_bytes());
-                commit.attr(
-                    io,
-                    pcache,
-                    cache,
+            if replacement_tail.is_some() {
+                updates.push((
                     Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
-                    Source::Memory(&bytes),
-                )?;
+                    Source::Memory(&tail_bytes),
+                ));
             }
         } else {
-            commit.attr(
-                io,
-                pcache,
-                cache,
+            updates.push((
                 Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-                Source::Memory(&dest_share.to_le_bytes()),
-            )?;
+                Source::Memory(&share_bytes),
+            ));
         }
-        commit.finish(io, pcache, cache, config.disk_version)?;
-        let mut updated = file::refresh_directory(io, cache, &target, config.disk_version, *seed)?;
+        let mut updated = file::commit_metadata_attrs(
+            io, pcache, cache, &target, ns.global, config, *seed, &updates,
+        )?;
         if !same {
-            let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
-            commit.attr(
+            file::commit_tail_and_state(
                 io,
                 pcache,
                 cache,
-                Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
-                Source::Memory(&[]),
+                &dir,
+                None,
+                Some(found.id),
+                move_state,
+                config,
+                *seed,
             )?;
-            commit.attr(
-                io,
-                pcache,
-                cache,
-                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-                Source::Memory(&source_share.to_le_bytes()),
-            )?;
-            commit.finish(io, pcache, cache, config.disk_version)?;
         }
         if let Some((pred, child, mut share)) = replacement {
             let pred = metadata::fetch(io, cache, pred.pair, config.disk_version, seed)?;

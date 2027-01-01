@@ -956,17 +956,16 @@ impl File {
                     seed,
                 )?;
             }
-            let mut commit = Commit::append(io, pcache, &current_directory, config.metadata_max)?;
-            commit.attr(
+            let updated = commit_metadata_attrs(
                 io,
                 pcache,
                 rcache,
-                Tag::new(LFS_TYPE_DELETE, self.id, 0).0,
-                Source::Memory(&[]),
+                &current_directory,
+                self.global,
+                config,
+                seed,
+                &[(Tag::new(LFS_TYPE_DELETE, self.id, 0).0, Source::Memory(&[]))],
             )?;
-            commit.finish(io, pcache, rcache, config.disk_version)?;
-            let updated =
-                refresh_directory(io, rcache, &current_directory, config.disk_version, seed)?;
             allocate.committed();
             Ok(updated)
         })();
@@ -2764,6 +2763,51 @@ fn publish_inner<D: BlockDevice>(
     let file = File::open(io, rcache, &updated, global, id)?;
     allocate.committed();
     Ok((updated, file))
+}
+
+pub(super) fn commit_metadata_attrs<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    config: FileConfig,
+    seed: u32,
+    attrs: &[(u32, Source<'_>)],
+) -> Result<Directory> {
+    let mut current = *directory;
+    let mut retried = false;
+    loop {
+        let mut attempt =
+            super::allocator::MetadataAttempt::new(&mut *io.device, [current.pair[0]; 2]);
+        let outcome = {
+            let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+            (|| {
+                let mut commit = Commit::append(&traced, pcache, &current, config.metadata_max)?;
+                for (tag, source) in attrs {
+                    let source = match source {
+                        Source::Memory(data) => Source::Memory(data),
+                        Source::Disk { block, offset } => Source::Disk {
+                            block: *block,
+                            offset: *offset,
+                        },
+                    };
+                    commit.attr(&mut traced, pcache, rcache, *tag, source)?;
+                }
+                commit.finish(&mut traced, pcache, rcache, config.disk_version)
+            })()
+        };
+        match outcome {
+            Ok(_) => return refresh_directory(io, rcache, &current, config.disk_version, seed),
+            Err(Error::Corrupt) if !retried && attempt.can_retry_active() => {
+                pcache.zero();
+                rcache.drop_contents();
+                current = compact_directory(io, pcache, rcache, &current, global, config, seed)?;
+                retried = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(super) fn compact_directory<D: BlockDevice>(
