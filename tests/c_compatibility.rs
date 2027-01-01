@@ -641,6 +641,161 @@ fn clean_superblock_upgrade_survives_interrupted_compaction() {
     }
 }
 
+fn old_pending_fixture(state: GlobalState) -> Vec<u8> {
+    let mut device = MemoryBlockDevice::new_erased(CONFIG).unwrap();
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut superblock = [0; 24];
+    for (chunk, value) in superblock.chunks_exact_mut(4).zip([
+        0x0002_0000u32,
+        CONFIG.block_size as u32,
+        CONFIG.block_count as u32,
+        255,
+        i32::MAX as u32,
+        1022,
+    ]) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    let tag = |kind: u32, id: u32, size: usize| (kind << 20) | (id << 10) | size as u32;
+    for (block, revision) in [(1, 1), (0, 2)] {
+        let mut commit =
+            Commit::new_block(&mut io, &mut pc, &mut rc, block, revision, None).unwrap();
+        for (kind, id, data) in [
+            (0x401, 0, &b""[..]),
+            (0x0ff, 0, &b"littlefs"[..]),
+            (0x201, 0, &superblock[..]),
+            (0x401, 1, &b""[..]),
+            (0x001, 1, &b"dest"[..]),
+            (0x201, 1, &b"data"[..]),
+            (0x401, 2, &b""[..]),
+            (0x001, 2, &b"source"[..]),
+            (0x201, 2, &b"data"[..]),
+            (0x7ff, 0x3ff, &state.to_le_bytes()[..]),
+        ] {
+            commit
+                .attr(
+                    &mut io,
+                    &mut pc,
+                    &mut rc,
+                    tag(kind, id, data.len()),
+                    Source::Memory(data),
+                )
+                .unwrap();
+        }
+        commit
+            .finish(&mut io, &mut pc, &mut rc, 0x0002_0000)
+            .unwrap();
+    }
+    device.as_bytes().to_vec()
+}
+
+fn check_pending_upgrade_repaired(image: &[u8], had_move: bool) {
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+    let mounted = lifecycle::mount(
+        &mut device,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    assert_eq!(mounted.global_state, GlobalState::default());
+    let namespace = Namespace {
+        root: mounted.root.pair,
+        disk_version: mounted.superblock.version,
+        global: Some(mounted.global_state),
+    };
+    let mut io = BlockIo::new(mounted.unmount(), GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let source = namespace.resolve(&mut io, &mut Cache::new(&mut read), b"/source", &mut 0);
+    if had_move {
+        assert!(matches!(source, Err(Error::NotFound)));
+    } else {
+        assert!(source.is_ok());
+    }
+    assert_eq!(oracle("read", Some("dest"), image, &[]), b"data");
+}
+
+#[test]
+fn pending_state_survives_superblock_upgrade_and_every_write_cut() {
+    let move_state = GlobalState {
+        tag: (0x4ff << 20) | (2 << 10),
+        pair: [0, 1],
+    };
+    for state in [
+        move_state,
+        GlobalState {
+            tag: 0x8000_0000,
+            pair: [0, 0],
+        },
+        GlobalState {
+            tag: move_state.tag | 0x8000_0000,
+            ..move_state
+        },
+    ] {
+        let image = old_pending_fixture(state);
+        let mut base = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let pending = mounted_state(&mut base);
+        assert_ne!(pending, GlobalState::default());
+        let mut complete = RecoveryCut {
+            device: base,
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        recovery::upgrade_superblock(
+            &mut complete,
+            recovery_options(),
+            &mut [0; 128],
+            &mut [0; 128],
+        )
+        .unwrap();
+        assert_eq!(mounted_state(&mut complete.device), pending);
+        assert_eq!(
+            oracle("read", Some("dest"), complete.device.as_bytes(), &[]),
+            b"data"
+        );
+        let c_repaired = oracle("consistent", Some("-1"), complete.device.as_bytes(), &[]);
+        check_pending_upgrade_repaired(&c_repaired, state.has_move());
+
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert_eq!(
+                    recovery::upgrade_superblock(
+                        &mut failed,
+                        recovery_options(),
+                        &mut [0; 128],
+                        &mut [0; 128]
+                    ),
+                    Err(Error::Io),
+                    "state {state:?}, cut {cut}, torn {torn}"
+                );
+                assert_eq!(mounted_state(&mut failed.device), pending);
+                let repaired = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+                check_pending_upgrade_repaired(&repaired, state.has_move());
+                recovery::upgrade_superblock(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_eq!(mounted_state(&mut failed.device), pending);
+                let repaired = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+                check_pending_upgrade_repaired(&repaired, state.has_move());
+            }
+        }
+    }
+}
+
 #[test]
 fn c_interrupted_orphan_is_not_mistaken_for_a_recovered_move() {
     let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
