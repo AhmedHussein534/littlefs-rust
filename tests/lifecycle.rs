@@ -488,6 +488,52 @@ fn mount_reports_pending_global_state() {
         Err(Error::Unsupported)
     );
     mounted.unmount();
+    let before = device.as_bytes().to_vec();
+    assert_eq!(
+        littlefs_rust::c_port::recovery::recover_move(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64]
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
+fn move_recovery_is_a_noop_only_on_current_clean_filesystems() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let before = device.as_bytes().to_vec();
+    littlefs_rust::c_port::recovery::recover_move(
+        &mut device,
+        options(),
+        &mut [0; 64],
+        &mut [0; 64],
+    )
+    .unwrap();
+    assert_eq!(device.as_bytes(), before);
+
+    let mut old = options();
+    old.disk_version = 0x0002_0000;
+    lifecycle::format(&mut device, old, &mut [0; 64], &mut [0; 64]).unwrap();
+    let before = device.as_bytes().to_vec();
+    assert_eq!(
+        littlefs_rust::c_port::recovery::recover_move(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64]
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
+    assert_eq!(
+        littlefs_rust::c_port::recovery::recover_move(&mut device, old, &mut [0; 64], &mut [0; 64]),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
 }
 
 #[test]

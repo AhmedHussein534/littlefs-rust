@@ -12,6 +12,17 @@
 #define BLOCK_COUNT 64
 #define IMAGE_SIZE (BLOCK_SIZE * BLOCK_COUNT)
 static unsigned char image[IMAGE_SIZE];
+static int cut = -1;
+static int operations;
+static int stopped;
+
+static int power_cut(void) {
+    if (stopped || (cut >= 0 && operations++ == cut)) {
+        stopped = 1;
+        return 1;
+    }
+    return 0;
+}
 
 static int bd_read(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
         void *buffer, lfs_size_t size) {
@@ -25,16 +36,21 @@ static int bd_prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
     const unsigned char *src = buffer;
     (void)c;
     if (b >= BLOCK_COUNT || o + size > BLOCK_SIZE) return LFS_ERR_IO;
+    if (power_cut()) return LFS_ERR_IO;
     for (lfs_size_t i = 0; i < size; i++) image[b * BLOCK_SIZE + o + i] &= src[i];
     return 0;
 }
 static int bd_erase(const struct lfs_config *c, lfs_block_t b) {
     (void)c;
     if (b >= BLOCK_COUNT) return LFS_ERR_IO;
+    if (power_cut()) return LFS_ERR_IO;
     memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE);
     return 0;
 }
-static int bd_sync(const struct lfs_config *c) { (void)c; return 0; }
+static int bd_sync(const struct lfs_config *c) {
+    (void)c;
+    return power_cut() ? LFS_ERR_IO : 0;
+}
 
 static const struct lfs_config cfg = {
     .read = bd_read, .prog = bd_prog, .erase = bd_erase, .sync = bd_sync,
@@ -59,7 +75,25 @@ int main(int argc, char **argv) {
     } else {
         if (argc != 3 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
         if (lfs_mount(&lfs, &cfg) < 0) return 5;
-        if (!strcmp(argv[1], "write")) {
+        if (!strcmp(argv[1], "move-setup") || !strcmp(argv[1], "shared-setup")) {
+            if (lfs_mkdir(&lfs, "/src") < 0 || lfs_mkdir(&lfs, "/dst") < 0) return 16;
+            if (lfs_file_open(&lfs, &file, "/src/file", LFS_O_WRONLY | LFS_O_CREAT) < 0) return 17;
+            if (lfs_file_write(&lfs, &file, "move data", 9) != 9) return 18;
+            if (lfs_file_close(&lfs, &file) < 0) return 19;
+            if (!strcmp(argv[1], "shared-setup")) {
+                if (lfs_file_open(&lfs, &file, "/src/tmp", LFS_O_WRONLY | LFS_O_CREAT) < 0) return 21;
+                if (lfs_file_close(&lfs, &file) < 0) return 22;
+                if (lfs_rename(&lfs, "/src/tmp", "/dst/tmp") < 0) return 23;
+            }
+        } else if (!strcmp(argv[1], "move-cut")) {
+            cut = atoi(argv[2]);
+            (void)lfs_rename(&lfs, "/src/file", "/dst/file");
+        } else if (!strcmp(argv[1], "orphan-cut")) {
+            cut = atoi(argv[2]);
+            (void)lfs_remove(&lfs, "/dst");
+        } else if (!strcmp(argv[1], "consistent")) {
+            if (lfs_fs_mkconsistent(&lfs) < 0) return 20;
+        } else if (!strcmp(argv[1], "write")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin)) return 6;
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;

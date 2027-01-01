@@ -29,6 +29,7 @@ pub mod metadata;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod namespace;
 pub mod read_only;
+pub mod recovery;
 
 /// Sentinel for an inline-file program cache, matching littlefs.
 pub const BLOCK_INLINE: u32 = u32::MAX - 1;
