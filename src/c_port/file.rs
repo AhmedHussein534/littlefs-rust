@@ -160,6 +160,17 @@ impl File {
         matches!(self.storage, Storage::Inline)
     }
 
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn ctz_chain(self) -> Option<super::open_files::Chain> {
+        match self.storage {
+            Storage::Ctz { head } => Some(super::open_files::Chain {
+                head,
+                size: self.size,
+            }),
+            Storage::Inline => None,
+        }
+    }
+
     /// Reads this file's name and returns its stat information.
     ///
     /// Returns [`Error::OutOfBounds`](crate::types::Error::OutOfBounds) without
@@ -970,6 +981,55 @@ impl File {
         Ok(TrackedMutation { value, change })
     }
 
+    /// Publish an already flushed and reserved CTZ chain. The caller must
+    /// protect every source and destination block until publication is verified
+    /// and poison its transaction on any failure.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn publish_ctz<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        chain: super::open_files::Chain,
+        config: FileConfig,
+        seed: u32,
+    ) -> Result<()> {
+        if chain.size == 0
+            || chain.size > config.file_max
+            || chain.head as usize >= io.device.config().block_count
+        {
+            return Err(Error::Invalid);
+        }
+        Self::open(io, rcache, directory, self.global, self.id)?;
+        io.sync(pcache, rcache, true)?;
+        let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+        let mut current = *directory;
+        if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+            current = compact_directory(io, pcache, rcache, &current, self.global, config, seed)?;
+        }
+        if metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+            return Err(Error::NoSpace);
+        }
+        let mut payload = [0; 8];
+        payload[..4].copy_from_slice(&chain.head.to_le_bytes());
+        payload[4..].copy_from_slice(&chain.size.to_le_bytes());
+        let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_CTZSTRUCT, self.id, 8).0,
+            Source::Memory(&payload),
+        )?;
+        commit.finish(io, pcache, rcache, config.disk_version)?;
+        let updated = refresh_directory(io, rcache, &current, config.disk_version, seed)?;
+        if Self::open(io, rcache, &updated, self.global, self.id)?.ctz_chain() != Some(chain) {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
     pub(super) fn rewrite<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
@@ -1279,8 +1339,9 @@ pub fn commit_tail_and_state<D: BlockDevice>(
 /// The caller must establish that `successor` is referenced only by
 /// `predecessor`'s hard tail (in particular, it is not a directory head), the
 /// complete normalized global state is clean, all metadata is supported, and
-/// there are no active handles or concurrent writers, except for fully buffered
-/// registered files operated through the tracked wrapper. `replacement` must
+/// there are no active handles or concurrent writers, except for registered
+/// files satisfying [`super::open_files::Registry::metadata_transaction`]'s
+/// snapshot requirements and operated through the tracked wrapper. `replacement` must
 /// be unreachable and reserved throughout the operation and any remount. This
 /// function does not discover references, fix handles, retry bad blocks, or
 /// relocate a parent or the root.
@@ -1638,9 +1699,9 @@ pub fn relocate_child_with_predecessor<D: BlockDevice>(
 }
 
 /// Split a directory and automatically apply its open-file identity change.
-/// All handles must be fully buffered, registered, and re-resolved through
-/// their updated identities before accessing metadata; no directory cursors,
-/// other handles or writers may exist. All reservation and serialization
+/// All handles must satisfy [`super::open_files::Registry::metadata_transaction`]'s
+/// snapshot and identity requirements; no directory cursors, other handles or
+/// writers may exist. All reservation and serialization
 /// restrictions of [`split_directory`] remain in force.
 pub fn split_directory_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
@@ -1668,9 +1729,9 @@ pub fn split_directory_tracked<D: BlockDevice>(
 }
 
 /// Relocate a hard-tail successor and automatically apply its identity change.
-/// Registered files may remain open only when fully buffered and re-resolved
-/// through their updated identities before metadata access. No directory
-/// cursors, other handles or writers may exist. All other restrictions of
+/// Registered files must satisfy [`super::open_files::Registry::metadata_transaction`]'s
+/// snapshot and identity requirements. No directory cursors, other handles or
+/// writers may exist. All other restrictions of
 /// [`relocate_hard_tail`] remain in force.
 pub fn relocate_hard_tail_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
