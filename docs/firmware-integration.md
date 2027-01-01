@@ -8,8 +8,8 @@ and durability failures. The partition start and each logical block must be
 aligned to each configured physical unit. It neither formats implicitly nor
 provides locking, encryption checks or hardware validation.
 
-The filesystem adapter is **read-only**. No firmware or partition table is
-changed. `firmware::ReadPartition` maps block reads to a byte-addressed
+No firmware or partition table is changed. `firmware::ReadPartition` maps
+block reads to a byte-addressed
 `ReadStorage` with checked partition bounds and alignment; program and erase
 always return `Unsupported`. It works without allocation. `ReadFilesystem`
 (requires `alloc`) mounts through a `ReadOnly` view, rejects pending global
@@ -37,10 +37,48 @@ caller's output; discard it. No device lock is supplied: ensure exclusive
 filesystem access and a stable snapshot throughout the mount, including
 against other device handles, OTA and interrupts. The mutable device borrow
 prevents normal safe Rust access to that handle, but not interior mutability or
-other aliases. Zero pending global state is not a consistency proof; neither
-this adapter nor the lower-level primitives repair a filesystem. Namespace
-operations allocate; they are not a bounded-memory or OOM-recovery guarantee
-for malformed or adversarial images.
+other aliases. Zero pending global state is not a consistency proof; the
+read-only adapter does not repair a filesystem. Namespace operations allocate;
+they are not a bounded-memory or OOM-recovery guarantee for malformed or
+adversarial images.
+
+## Writable crate adapter
+
+`WritableFilesystem` (requires `alloc`) owns a tracked managed mount, gates
+mutations on supported consistency repair, and exposes stat, directory
+visitation, mkdir, rename, remove, and file open/read/write/seek/truncate/
+sync/close. It never implicitly formats. Unsupported recovery or metadata
+topologies fail closed. A mount and all of its handles must be serialized;
+no external writer, untracked handle, retained directory cursor or other flash
+alias may access the partition. Slot, reservation, cache and traversal storage
+are caller-owned. Choose a nonzero mount incarnation never reused for that
+filesystem, including failed mounts. Close every file explicitly; dropping a
+handle neither closes nor syncs it. `try_unmount` refuses open handles and a
+poisoned registry. After an uncertain I/O or transaction error, discard the
+mount and handles, remount with a fresh incarnation and run recovery; do not
+retry writes on a poisoned mount. Creation can already have committed an
+empty entry if a later open step fails.
+
+Each writable file open requires exactly one caller-owned `OpenAttribute`
+with kind `b't'` and an eight-byte buffer that outlives the handle. Pass an
+explicit signed 64-bit timestamp to each sync or close. It is encoded as
+little-endian and published with that file snapshot in the same metadata
+commit; even a sync without data changes updates the timestamp. Read-only
+handles ignore that argument. This provides no clock, nonce policy, parent
+directory timestamp updates, or blanket VFS parity. `mtime` returns `None`
+for a missing attribute and rejects malformed lengths. `set_mtime` updates a
+path separately. `mkdir` creates first and sets its timestamp in a second
+transaction; an error on the second step can leave the directory present.
+
+`space_blocks` counts unique reachable blocks, open in-flight chains and
+reservations, returning used and on-disk total blocks. It can run consistency
+recovery; its result differs from C `lfs_fs_size`, which counts repeated
+references and excludes reservations. It is not a guarantee of immediately
+allocatable space, and cannot predict future allocation for unpublished inline
+data. `RegisteredTraversalScratch` needs a bitmap of at least one bit per
+block, enough pair entries for the reachable metadata topology, and enough
+reservation entries for every currently reserved block. The `N` const generic
+bounds the tracked dirty/writing chains. Insufficient scratch fails closed.
 
 ## What the existing firmware requires
 
@@ -75,23 +113,15 @@ offsets from the other firmware.
 
 Rust asset reads need stat and chunked offset reads. Persistent state and
 diagnostic log additionally use staged files, rename, delete, seek/write,
-truncate and sync/close semantics. The current adapter demonstrates the
-read-only portion only; it is not a replacement for `FilesystemMut`, an ESP
-HAL driver, an ESP-IDF VFS, or a production mount.
+truncate and sync/close semantics. The crate adapters are not replacements for
+`FilesystemMut`, an ESP HAL driver, an ESP-IDF VFS, or a production mount.
 
 ## Remaining blockers before writable firmware use
 
-* A writable lifecycle must aggregate and **repair** pending moves/orphans,
-  handle interrupted commits and superblock upgrades, then gate all writes on
-  consistent mounted state. Rejecting reported pending state is insufficient.
-* Complete path create/remove/rename and directory support, including split pairs,
-  relocation, bad-block quarantine/retry, wear leveling and safe transaction
-  rollback; integrate complete live-block traversal with all open/in-flight
-  files and allocation. Current low-level mutations are not mounted writes.
-* Complete stateful file modes/position, coordinated open handles,
-  sync/close and atomic write/attribute behavior, errors and locking compatible
-  with the firmware's requirements; support mtime attributes if C VFS parity
-  is needed. Add used-space reporting with complete, consistent traversal.
+* Broaden recovery, relocation, error handling and power-cut coverage beyond
+  currently supported cases; unsupported topologies still fail closed.
+* Define firmware-specific VFS, locking, clock or nonce policy, mtime behavior,
+  OOM handling and exact space-reporting semantics before production use.
 * Integrate and validate actual ESP flash/partition callbacks, shared flash
   arbitration, boot/OTA policy, error mapping, and partition migration. Test
   on target hardware, including power interruption and flash failures.

@@ -1,12 +1,17 @@
-//! Read-only building blocks for firmware experiments.
+//! Experimental firmware partition and filesystem adapters.
 //!
-//! These APIs never format or recover a filesystem. The caller must prevent
-//! external writes for the entire mount and supply a stable flash snapshot.
+//! Mounting never formats; writable operations may perform supported recovery.
+//! The caller must exclude external access throughout a mount.
 
 use crate::{BlockDevice, Config, Error, Result};
 
 mod flash_partition;
 pub use flash_partition::{FlashPartition, FlashStorage};
+
+#[cfg(any(feature = "std", not(feature = "no-alloc")))]
+mod writable;
+#[cfg(any(feature = "std", not(feature = "no-alloc")))]
+pub use writable::{FileAccess, FirmwareFile, OpenOptions, WritableFilesystem};
 
 /// Byte-addressed, synchronous storage. A successful read must fill `out`.
 ///
