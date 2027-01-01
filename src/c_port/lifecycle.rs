@@ -2105,7 +2105,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             // Completed append blocks are flushed and remain reserved.
             let partial_append = file
                 .chain
-                .filter(|chain| start == old_size && chain.size > old_size);
+                .filter(|chain| start >= old_size && chain.size > old_size);
             file.retry_data = file.chain == prefix || partial_append.is_some();
             if let Some(chain) = partial_append {
                 file.position = chain.size;

@@ -4229,6 +4229,90 @@ fn partial_append_retries_with_pinned_chains_like_c() {
     }
 }
 
+#[test]
+fn partial_gap_fill_retries_at_c_position() {
+    for (size, failure) in [(400, 4), (20, 11)] {
+        let old = vec![0x31; size];
+        let image = c_write(&c_format(), &old);
+        let c_image = oracle("gap-erase-retry", Some("record"), &image, &[]);
+        let fail = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut device = RetryFault {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            fail: fail.clone(),
+        };
+        let options = littlefs_rust::c_port::config::Options {
+            geometry: GEOMETRY,
+            lookahead_size: 8,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 0,
+            file_max: 0,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: 0,
+            disk_version: 0,
+        };
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut lookahead = [0; 8];
+        let mut slots = [const { FileSlot::empty() }; 2];
+        let mut reservations = [const { ReservationSlot::empty() }; 48];
+        let mut mount = lifecycle::mount_managed_writable(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut slots,
+            &mut reservations,
+            211,
+        )
+        .unwrap();
+        let mut reader_cache = [0; 128];
+        let mut cache = [0; 128];
+        let mut reader = mount
+            .open_append_file(b"/record", OpenFlags::RDONLY, &mut reader_cache)
+            .unwrap();
+        let mut file = mount
+            .open_append_file(b"/record", OpenFlags::RDWR, &mut cache)
+            .unwrap();
+        let mut reserved = [0; 48];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        assert_eq!(file.seek(1400, SeekFrom::Start), Ok(1400));
+        fail.set(failure);
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, b"target", &mut scratch),
+            Err(Error::Io)
+        );
+        assert_eq!(file.tell(), 512);
+        assert_eq!(mount.sync_append_file(&mut file), Ok(()));
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
+            Ok(4)
+        );
+        mount.close_append_file(&mut file).unwrap();
+        let mut snapshot = vec![0; old.len()];
+        assert_eq!(
+            mount.read_append_file(&mut reader, &mut snapshot),
+            Ok(old.len())
+        );
+        assert_eq!(snapshot, old);
+        mount.close_append_file(&mut reader).unwrap();
+        let device = mount.try_unmount().ok().unwrap();
+        let mut expected = old;
+        expected.resize(512, 0);
+        expected.extend_from_slice(b"tail");
+        assert_eq!(c_read(device.device.as_bytes()), expected);
+        assert_eq!(c_read(&c_image), expected);
+    }
+}
+
 struct PublishCut {
     device: MemoryBlockDevice,
     cut: std::rc::Rc<std::cell::Cell<Option<usize>>>,
