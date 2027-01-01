@@ -44,6 +44,8 @@ matching operation errors.
   mount/unmount with metadata-tail scanning and global-state reporting. The
   optional `lifecycle::mount_managed` retains caller-owned read/program caches
   and lookahead storage, with C-style configuration and disk limit resolution.
+- Caller-buffered, read-only inspection of v1 superblocks and individual
+  metadata-pair entries, pending-move visibility, and CTZ file data; this is not v1 path access or migration.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
 - Restricted path-based mutations, including file creation and removal in
@@ -66,8 +68,8 @@ head. The caller must reserve two unreachable blocks, serialize access, ensure
 filesystem consistency and supported v2.9 metadata (no extension tags), and
 invalidate open handles. The new tail is committed
 before the head; after any error, discard caches and remount/rebuild allocation
-state before reusing reserved blocks. The split rejects local MOVESTATE shares,
-including zero shares, and does not process global-state deltas.
+state before reusing reserved blocks. The split preserves the original pair's
+raw MOVESTATE share in the head; it does not process global-state deltas.
 
 `File::create_in_chain_with_split` additionally selects a split point and
 allocates a pair when a compacted segment cannot accommodate the new entry.
@@ -78,19 +80,50 @@ requirements apply, and allocator reservations must span the entire operation.
 It cannot split a segment with fewer than two existing entries. An interrupted
 operation may leave the split published without the new file.
 `file::drop_empty_segment` unlinks an empty hard-tail successor, provided it
-has no other references and neither pair contains a MOVESTATE share. It does
-not transfer global state or discover references; the caller must establish
-these prerequisites and remount after any failure before reclaiming blocks.
+has no other references. On disk v2.1 it transfers the successor's raw
+MOVESTATE share atomically; disk v2.0 rejects local shares. It does not discover
+references; the caller must establish these prerequisites and remount after any
+failure before reclaiming blocks.
+
+`file::relocate_hard_tail` can replace one block of a metadata pair referenced
+only by a predecessor's hard tail. The caller must verify that the successor
+is not a directory head and has no other references, reserve a fresh block,
+provide clean global state, and exclude all handles and concurrent writers.
+The new half is committed before the predecessor is changed; after any error
+discard caches and remount before reclaiming blocks. It does not update parent
+references, track handles, retry bad blocks, or perform wear leveling.
+
+`file::relocate_child_in_parent_tail` handles the bounded case where a child
+has exactly two references: a parent entry and that same parent's soft tail.
+It commits the replacement first, then updates both references atomically in
+one parent append. The caller must validate uniqueness, reserve the replacement
+and exclude handles and writers; the operation fails closed if the parent
+needs compaction. After an error, remount before reclaiming blocks. Separate
+parent and predecessor pairs still require unsupported half-orphan recovery.
+
+`FileConfig::block_cycles` supplies the littlefs metadata wear interval;
+`metadata_relocation_due` reports the v2.9 revision trigger (excluding the
+fixed superblock pair). Same-pair compaction and split fail with `Unsupported`
+when relocation is due; automatic reference-safe relocation is not implemented.
+Negative intervals disable the trigger and zero is invalid. The lifecycle-only
+admin and recovery APIs do not expose this setting and currently disable it.
+
+`open_files::Registry::metadata_transaction` applies an explicit ordered
+insert/remove/split/relocate identity plan after a successful callback and
+poisons the registry on callback failure or panic. Callers must supply every
+effect; this does not derive plans, support cross-pair renames, or relax the
+underlying operations' existing handle and inline-cache safety restrictions.
 
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
 moves reject operations that would empty a split segment. Directory creation
-requires an unsplit parent. Empty directory removal is supported only when its
+supports an unsplit parent or the last segment of a split parent; earlier
+segments remain guarded. Empty directory removal is supported only when its
 parent directly precedes it in the metadata tail and the child has no global
 state share, so unlink and tail update fit in one atomic commit. Directory
-replacement and cross-pair directory moves remain guarded. Cross-pair file
-rename returns the modified destination segment and uses littlefs move state;
+replacement and cross-pair directory moves are supported with restrictions.
+Cross-pair rename returns the modified destination segment and uses littlefs move state;
 after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
@@ -109,6 +142,15 @@ cache between calls; it does not expose the program cache or allocator. It
 reports pending global state and older superblocks rather than repairing them.
 External aliases and interior mutability must not change the underlying device
 while mounted. Unmount releases resources without a device sync, matching C.
+`mount_with_block_count` and `mount_managed_with_block_count` accept a separate
+filesystem count; zero detects it from the superblock. The device must report
+its actual physical capacity, which bounds the detected count. Managed reads
+and traversal are bounded by the filesystem count even on a larger device.
+The original mount functions still require the filesystem and device counts to
+match. `Mounted::unmount_bounded` returns an exclusive device view enforcing
+the discovered count for low-level reads and writes; plain `unmount` returns the
+unrestricted device. Drop the bounded view and remount after growing. Other
+low-level mutation safety requirements still apply.
 
 The `c_port::mutation` operations are low-level building blocks, not a writable
 mount. They require a complete normalized **zero** global state, a current
@@ -134,8 +176,8 @@ block and one entry per reachable metadata pair. Insufficient scratch returns
 `Namespace::stat_into` and `DirCursor::read_into` similarly use caller-owned
 name buffers, reporting `NoMemory` when too short; a directory read may be
 retried without consuming that entry. Cyclic tails, malformed references, and overlapping
-nonidentical metadata pairs fail closed. Half-orphan relocation states that
-share a block between pairs therefore require external recovery.
+nonidentical metadata pairs fail closed. Supported half-orphan relocation states
+can be repaired by `recovery::recover_orphans` before traversal.
 
 Pass the traversal to `LookaheadAllocator` for file mutations. Set its
 `in_flight` slice to every externally held dirty or writing `InFlightChain`,
@@ -215,9 +257,9 @@ discarding caches and refetching from the device. A sync failure can leave
 either the old or the new commit durable, so callers must not assume rollback.
 
 `c_port::recovery::recover_move` remounts and aggregates the entire tail chain,
-then completes a pending cross-directory move only on disk v2.1, when there are no other
-pending state bits or superblock upgrade, the source pair is an exact,
-unambiguous chain member. It atomically commits the source deletion and the
+then completes a pending move only on disk v2.1, when the source pair is an
+exact, unambiguous chain member and no superblock upgrade is pending. An orphan
+count may coexist and is preserved. It atomically commits the source deletion and the
 XOR-adjusted MOVESTATE share, compacting into the other half when the tail is
 dirty or full. Compaction rejects unknown extension tags; it does not relocate,
 repair orphans, or establish general consistency. If a commit is interrupted,
@@ -225,11 +267,22 @@ discard caches and remount before retrying. An error from sync can mean either
 outcome. Disk v2.0 lacks the forward CRC used to verify an erased append tail
 after interruption. No other writers may access the device during recovery.
 
-`recovery::upgrade_superblock` upgrades a clean older filesystem by compacting
-the root into its other half. It preserves supported entries, attributes and
-global-state shares, and rejects pending state and unknown extension tags.
-Interrupted upgrades may be retried after remount. It does not relocate bad
-blocks or repair orphans.
+`recovery::upgrade_superblock` upgrades an older filesystem by compacting the
+root into its other half. It preserves supported entries, attributes and
+global-state shares, including pending move and orphan state; it does not
+repair that state. It rejects unknown extension tags. Interrupted upgrades
+may be retried after remount. It does not relocate bad blocks or repair
+orphans.
+
+`recovery::recover_orphans` fixes unambiguous half-orphans before full-orphans,
+including nonempty and split full-orphan heads. A half-orphan must have the same
+successor tail and raw global-state share in both overlapping pairs. It scans
+and validates the chain before and after the proposed repair, then atomically
+updates the predecessor. Full-orphan commits transfer the removed share. The
+orphan count is cleared separately. Ambiguous references, other half-orphans,
+simultaneous moves, relocation and new splitting remain guarded. The repeated
+scans may be expensive. Serialize access, and discard caches and rebuild
+allocation state after errors. Interrupted repairs can be retried.
 
 `require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem
@@ -244,8 +297,9 @@ Full writable recovery depends on:
 - **Namespace branch:** parent/predecessor discovery, move completion, orphan
   repair, and live-block traversal that includes pending orphans.
 
-Superblock repair and coordinated, persistent recovery transactions are also
-required before removing the guards or claiming writable recovery support.
+General superblock repair and coordinated, persistent recovery transactions
+are also required before removing the guards or claiming writable recovery
+support.
 
 CTZ file mutations with `LookaheadAllocator` retry a freshly allocated data
 block after a corrupt erase or program/verification, rebuilding that block from
@@ -269,9 +323,10 @@ uncommitted allocations, using caller-provided caches. Serialize access.
   `lfs_fs_size`, including repeated references but excluding orphan directory
   references not on that list. It applies pending moves but does not count
   externally held dirty or writing chains.
-- `mkconsistent` performs the bounded move recovery and clean superblock
-  upgrade above; it rejects orphan state and does not prove consistency.
-- `gc` first repairs supported moves, then compacts qualifying metadata pairs
+- `mkconsistent` performs supported upgrades, then moves, then bounded orphan
+  repair. An error may leave earlier steps committed; remount and retry. Success
+  does not prove general consistency.
+- `gc` first repairs supported state, then compacts qualifying metadata pairs
   in place using C's threshold rules, and populates the caller-owned lookahead
   using the supplied complete traversal, including reserved blocks.
 - `grow` accepts a device whose physical block count has already increased,

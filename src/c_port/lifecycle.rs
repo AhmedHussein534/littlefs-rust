@@ -188,6 +188,7 @@ pub fn format<D: BlockDevice>(
 /// A read-only lifecycle handle. It does not own caches or perform recovery.
 pub struct Mounted<'a, D: BlockDevice> {
     device: &'a mut D,
+    validated_block_count: u32,
     pub superblock: Superblock,
     /// Effective limits after applying nonzero on-disk values.
     pub limits: Limits,
@@ -199,6 +200,12 @@ pub struct Mounted<'a, D: BlockDevice> {
 }
 
 impl<'a, D: BlockDevice> Mounted<'a, D> {
+    /// Release into an exclusive view bounded to the validated disk geometry.
+    /// Low-level mutation still requires all other safety invariants and recovery.
+    pub fn unmount_bounded(self) -> crate::block_device::Bounded<'a, D> {
+        crate::block_device::Bounded::new(self.device, self.validated_block_count)
+    }
+
     /// Release the device. As in littlefs, unmount itself does not sync.
     pub fn unmount(self) -> &'a mut D {
         self.device
@@ -216,6 +223,21 @@ pub fn mount<'a, D: BlockDevice>(
     mount_inner(device, options, read, prog, false)
 }
 
+/// Mount with a filesystem block count separate from physical capacity.
+/// A count of zero detects the count from the superblock, as in C.
+/// The underlying device must report its actual physical capacity.
+/// Use `Mounted::unmount_bounded` for low-level operations on the discovered
+/// filesystem; plain `unmount` returns the unrestricted physical device.
+pub fn mount_with_block_count<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: Options,
+    configured_block_count: u32,
+    read: &mut [u8],
+    prog: &mut [u8],
+) -> Result<Mounted<'a, D>> {
+    mount_count_inner(device, options, read, prog, Some(configured_block_count))
+}
+
 pub(super) fn mount_inner<'a, D: BlockDevice>(
     device: &'a mut D,
     options: Options,
@@ -223,8 +245,28 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
     prog: &mut [u8],
     allow_larger_device: bool,
 ) -> Result<Mounted<'a, D>> {
+    let expected = if allow_larger_device {
+        None
+    } else {
+        Some(device.config().block_count as u32)
+    };
+    mount_count_inner(device, options, read, prog, expected)
+}
+
+fn mount_count_inner<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: Options,
+    read: &mut [u8],
+    prog: &mut [u8],
+    expected_count: Option<u32>,
+) -> Result<Mounted<'a, D>> {
     let mut limits = validate(device, options, read, prog)?;
     let cfg = device.config();
+    if expected_count
+        .is_some_and(|count| count != 0 && (count < 2 || count as usize > cfg.block_count))
+    {
+        return Err(Error::InvalidConfig);
+    }
     let mut rcache = Cache::new(read);
     let _pcache = Cache::new(prog);
     let mut io = BlockIo::new(device, options.geometry)?;
@@ -235,6 +277,7 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
     let mut seed = 0;
     let mut root = None;
     let mut superblock = None;
+    let mut max_visited_block = 0;
     let mut global = GlobalState {
         tag: 0,
         pair: [0; 2],
@@ -243,9 +286,11 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
         if pair.contains(&LFS_NULL)
             || pair[0] == pair[1]
             || pair.iter().any(|b| *b as usize >= cfg.block_count)
+            || superblock.is_some_and(|sb: Superblock| pair.iter().any(|b| *b >= sb.block_count))
         {
             return Err(Error::Corrupt);
         }
+        max_visited_block = max_visited_block.max(pair[0]).max(pair[1]);
         if pair == tortoise || pair == [tortoise[1], tortoise[0]] {
             return Err(Error::Corrupt);
         }
@@ -302,13 +347,13 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
                         || sb.version > options.disk_version
                         || sb.block_size as usize != cfg.block_size
                         || sb.block_count < 2
-                        || if allow_larger_device {
-                            sb.block_count as usize > cfg.block_count
-                        } else {
-                            sb.block_count as usize != cfg.block_count
-                        }
+                        || sb.block_count as usize > cfg.block_count
+                        || expected_count.is_some_and(|count| count != 0 && count != sb.block_count)
                     {
                         return Err(Error::InvalidConfig);
+                    }
+                    if max_visited_block >= sb.block_count {
+                        return Err(Error::Corrupt);
                     }
                     for (disk, effective) in [
                         (sb.limits.name_max, &mut limits.name_max),
@@ -338,6 +383,7 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
     let needs_superblock_upgrade = superblock.version < options.disk_version;
     Ok(Mounted {
         device,
+        validated_block_count: superblock.block_count,
         superblock,
         limits,
         root,
@@ -401,7 +447,10 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
         ) -> Result<R>,
     ) -> Result<R> {
         self.read.zero();
-        let mut device = super::read_only::ReadOnly::new(&*self.mounted.device);
+        let mut device = super::read_only::ReadOnly::limited(
+            &*self.mounted.device,
+            self.mounted.superblock.block_count,
+        );
         let mut io = BlockIo::new(&mut device, self.config.geometry())?;
         let result = operation(&mut io, &mut self.read);
         self.read.zero();
@@ -444,14 +493,15 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
             }
             let parent = entry.parent.ok_or(Error::Corrupt)?;
             let file = File::open(io, cache, &parent, namespace.global, entry.id)?;
-            Ok((parent, file))
+            Ok((parent, file, entry.id))
         });
         self.mounted.seed = seed;
-        let (directory, file) = result?;
+        let (directory, file, id) = result?;
         Ok(ManagedFile {
             mounted: self,
             directory,
             file,
+            id,
             position: 0,
         })
     }
@@ -480,7 +530,10 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
         let mut traversal = FilesystemTraversal::new(self.mounted.superblock.version);
         let block_count = self.mounted.superblock.block_count;
         self.read.zero();
-        let mut device = super::read_only::ReadOnly::new(&*self.mounted.device);
+        let mut device = super::read_only::ReadOnly::limited(
+            &*self.mounted.device,
+            self.mounted.superblock.block_count,
+        );
         let mut io = BlockIo::new(&mut device, self.config.geometry())?;
         let result = self._lookahead.populate(block_count, |visit| {
             traversal.traverse(&mut io, &mut self.read, &root, visit)
@@ -501,6 +554,7 @@ pub struct ManagedFile<'m, 'a, D: BlockDevice> {
     mounted: &'m mut Managed<'a, D>,
     directory: Directory,
     file: super::file::File,
+    id: u16,
     position: u32,
 }
 
@@ -555,9 +609,25 @@ pub fn mount_managed<'a, D: BlockDevice>(
     program: &'a mut [u8],
     lookahead: &'a mut [u8],
 ) -> Result<Managed<'a, D>> {
+    let block_count =
+        u32::try_from(device.config().block_count).map_err(|_| Error::InvalidConfig)?;
+    mount_managed_with_block_count(device, options, block_count, read, program, lookahead)
+}
+
+/// Managed mount with C's configured block count: zero detects the on-disk
+/// count; nonzero must match it. Physical capacity remains independently bounded
+/// by `BlockDevice::config`.
+pub fn mount_managed_with_block_count<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: config::Options,
+    configured_block_count: u32,
+    read: &'a mut [u8],
+    program: &'a mut [u8],
+    lookahead: &'a mut [u8],
+) -> Result<Managed<'a, D>> {
     let mut resolved = options.resolve(device.config())?;
     resolved.check_buffer_lengths(read, program, lookahead)?;
-    let mounted = mount(
+    let mounted = mount_with_block_count(
         device,
         Options {
             geometry: options.geometry,
@@ -568,9 +638,11 @@ pub fn mount_managed<'a, D: BlockDevice>(
                 attr_max: resolved.attr_max,
             },
         },
+        configured_block_count,
         read,
         program,
     )?;
+    resolved.set_block_count(mounted.superblock.block_count);
     resolved.file.name_max = mounted.limits.name_max;
     resolved.file.file_max = mounted.limits.file_max;
     resolved.attr_max = mounted.limits.attr_max;
@@ -583,4 +655,135 @@ pub fn mount_managed<'a, D: BlockDevice>(
         _program: program,
         _lookahead: lookahead,
     })
+}
+
+/// Read-only managed mount that owns its open-file registry and slot storage.
+///
+/// The registry is private and cannot authorize writes. Read handles register
+/// their metadata identity and cache until close. Leaking a handle prevents
+/// unmount, because its slot cannot be assumed closed.
+pub struct TrackedManaged<'device, 'slots, 'cache, D: BlockDevice> {
+    managed: Managed<'device, D>,
+    registry: super::open_files::Registry<'slots, 'cache>,
+}
+
+impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
+    /// Inspect mount information without bypassing tracked handle creation.
+    pub fn managed(&self) -> &Managed<'device, D> {
+        &self.managed
+    }
+
+    /// Number of registered handles, or an error if the registry is poisoned.
+    pub fn open_file_count(&self) -> Result<usize> {
+        Ok(self.registry.identities()?.count())
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn stat(&mut self, path: &[u8]) -> Result<super::namespace::Info> {
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        self.managed.stat(path)
+    }
+
+    /// Open a serialized read-only handle with a caller-provided file cache.
+    /// The cache stays borrowed by the registry for the mount's slot lifetime.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_file<'handle>(
+        &'handle mut self,
+        path: &[u8],
+        cache: &'cache mut [u8],
+    ) -> Result<TrackedManagedFile<'handle, 'device, 'slots, 'cache, D>> {
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        if cache.len() != self.managed.config.geometry().cache_size {
+            return Err(Error::InvalidConfig);
+        }
+        let file = self.managed.open_file(path)?;
+        let id = self.registry.register(
+            super::open_files::Identity {
+                pair: file.directory.pair,
+                id: file.id,
+            },
+            Cache::new(cache),
+        )?;
+        Ok(TrackedManagedFile {
+            file,
+            registry: &mut self.registry,
+            id,
+        })
+    }
+
+    /// Unmount only when all registered read handles have been closed.
+    /// An error returns the still-owned mount, including its registry.
+    pub fn try_unmount(self) -> core::result::Result<&'device mut D, Self> {
+        let clear = self
+            .registry
+            .identities()
+            .map(|mut files| files.next().is_none())
+            .unwrap_or(false);
+        if !clear {
+            return Err(self);
+        }
+        Ok(self.managed.unmount())
+    }
+}
+
+/// A read-only file registered for the lifetime of its exclusive mount borrow.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub struct TrackedManagedFile<'handle, 'device, 'slots, 'cache, D: BlockDevice> {
+    file: ManagedFile<'handle, 'device, D>,
+    registry: &'handle mut super::open_files::Registry<'slots, 'cache>,
+    id: super::open_files::FileId,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<D: BlockDevice> TrackedManagedFile<'_, '_, '_, '_, D> {
+    pub fn size(&self) -> u32 {
+        self.file.size()
+    }
+
+    pub fn tell(&self) -> u32 {
+        self.file.tell()
+    }
+
+    pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
+        self.file.seek(offset, whence)
+    }
+
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        self.file.read(out)
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<D: BlockDevice> Drop for TrackedManagedFile<'_, '_, '_, '_, D> {
+    fn drop(&mut self) {
+        if self.registry.unregister(self.id).is_err() {
+            self.registry.poison();
+        }
+    }
+}
+
+/// Create a read-only tracked mount with fresh caller-owned registry slots.
+///
+/// `incarnation` must be nonzero and never reused by the filesystem's mount
+/// owner, including after failed attempts and remounts. This does not perform
+/// recovery or make writable operations safe.
+pub fn mount_managed_tracked<'device, 'slots, 'cache, D: BlockDevice>(
+    device: &'device mut D,
+    options: config::Options,
+    read: &'device mut [u8],
+    program: &'device mut [u8],
+    lookahead: &'device mut [u8],
+    files: &'slots mut [super::open_files::FileSlot<'cache>],
+    reservations: &'slots mut [super::open_files::ReservationSlot],
+    incarnation: u64,
+) -> Result<TrackedManaged<'device, 'slots, 'cache, D>> {
+    let block_count =
+        u32::try_from(device.config().block_count).map_err(|_| Error::InvalidConfig)?;
+    let registry = super::open_files::Registry::new(files, reservations, block_count, incarnation)?;
+    let managed = mount_managed(device, options, read, program, lookahead)?;
+    Ok(TrackedManaged { managed, registry })
 }

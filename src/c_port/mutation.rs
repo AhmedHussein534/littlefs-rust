@@ -133,8 +133,7 @@ pub fn remove<D: BlockDevice>(
             }
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, rcache, &child, &mut share)?;
-            if head.split
-                || !same_pair(head.pair, dir.pair)
+            if ((head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1)
                 || !same_pair(dir.tail, child.pair)
                 || share != GlobalState::default()
                 || same_pair(child.tail, child.pair)
@@ -195,8 +194,8 @@ pub fn remove<D: BlockDevice>(
     }
 }
 
-/// Create a directory in an unsplit parent using a single parent commit.
-/// Split parents, relocation, and recovery are not implemented. Corrupt
+/// Create a directory when its containing segment is the tail predecessor.
+/// Other split segments, relocation, and recovery are not implemented. Corrupt
 /// freshly allocated child blocks are retried only when the allocator
 /// explicitly guarantees they remain reserved for the transaction.
 pub fn mkdir<D: BlockDevice>(
@@ -210,14 +209,23 @@ pub fn mkdir<D: BlockDevice>(
     mut allocator: impl BlockAllocator<D>,
 ) -> Result<Directory> {
     check(ns, config)?;
-    let (mut dir, name) = parent(ns, io, rcache, path, seed)?;
-    if dir.split {
-        return Err(Error::Unsupported);
-    }
+    let (head, name) = parent(ns, io, rcache, path, seed)?;
     validate_name(name, config)?;
-    let found = metadata::lookup_name(io, rcache, &dir, ns.global, name)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        &head,
+        ns.global,
+        name,
+        config.disk_version,
+        seed,
+    )?;
     if found.entry_type.is_some() {
         return Err(Error::AlreadyExists);
+    }
+    let mut dir = found.directory;
+    if dir.split {
+        return Err(Error::Unsupported);
     }
     if dir.count >= 0x3ff {
         return Err(Error::NoSpace);
@@ -359,8 +367,11 @@ fn attributes<D: BlockDevice>(
     Ok(result)
 }
 
-/// Rename entries, using the littlefs move state for cross-pair regular files.
-/// Directory replacement and cross-pair directory moves remain unsupported.
+/// Rename entries using littlefs move state for cross-pair moves.
+/// Directory replacement is limited to an atomic same-pair predecessor update.
+/// A cross-pair directory move rejects paths whose intermediate prefixes cannot
+/// be resolved or intersect the moved directory; this conservatively prevents
+/// moving into a descendant.
 pub fn rename<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -393,6 +404,7 @@ pub fn rename<D: BlockDevice>(
     if !same && dir.pair.iter().any(|b| target.pair.contains(b)) {
         return Err(Error::Unsupported);
     }
+    let mut replacement_tail = None;
     if let Some(dest_kind) = destination.entry_type {
         if same && destination.id == found.id {
             return Ok(dir);
@@ -411,11 +423,48 @@ pub fn rename<D: BlockDevice>(
             if child.count != 0 || child.split {
                 return Err(Error::NotEmpty);
             }
-            return Err(Error::Unsupported);
+            let source = ns.resolve(io, cache, old, seed)?;
+            let source_pair = ns.entry_pair(io, cache, &source)?;
+            let mut share = GlobalState::default();
+            metadata::xor_global_state(io, cache, &child, &mut share)?;
+            if !same
+                || target.split
+                || !same_pair(target.tail, child.pair)
+                || share != GlobalState::default()
+                || child.pair.iter().any(|block| source_pair.contains(block))
+                || child.pair.iter().any(|block| target.pair.contains(block))
+                || source_pair.iter().any(|block| target.pair.contains(block))
+                || child.tail.iter().any(|block| child.pair.contains(block))
+                || child.tail.iter().any(|block| target.pair.contains(block))
+            {
+                return Err(Error::Unsupported);
+            }
+            replacement_tail = Some(child.tail);
         }
     }
-    if !same && kind != LFS_TYPE_REG {
-        return Err(Error::Unsupported);
+    if !same && kind == LFS_TYPE_DIR {
+        let entry = ns.resolve(io, cache, old, seed)?;
+        let moved = ns.entry_pair(io, cache, &entry)?;
+        if moved.iter().any(|block| ns.root.contains(block)) {
+            return Err(Error::Unsupported);
+        }
+        for (index, _) in new.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            let ancestor =
+                ns.resolve(io, cache, &new[..index], seed)
+                    .map_err(|error| match error {
+                        Error::NotFound | Error::NotDir => Error::Unsupported,
+                        other => other,
+                    })?;
+            let pair = ns
+                .entry_pair(io, cache, &ancestor)
+                .map_err(|error| match error {
+                    Error::NotDir => Error::Unsupported,
+                    other => other,
+                })?;
+            if moved.iter().any(|block| pair.contains(block)) {
+                return Err(Error::Unsupported);
+            }
+        }
     }
     if !same && (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
         return Err(Error::Unsupported);
@@ -435,7 +484,8 @@ pub fn rename<D: BlockDevice>(
             } else {
                 0
             }
-            + if same { 4 } else { 16 };
+            + if same { 4 } else { 16 }
+            + if replacement_tail.is_some() { 12 } else { 0 };
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
         let source_required = if same { required } else { 20 };
         if !dir.erased
@@ -515,6 +565,18 @@ pub fn rename<D: BlockDevice>(
                 Tag::new(LFS_TYPE_DELETE, old_id, 0).0,
                 Source::Memory(&[]),
             )?;
+            if let Some(tail) = replacement_tail {
+                let mut bytes = [0; 8];
+                bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
+                bytes[4..].copy_from_slice(&tail[1].to_le_bytes());
+                commit.attr(
+                    io,
+                    pcache,
+                    cache,
+                    Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+                    Source::Memory(&bytes),
+                )?;
+            }
         } else {
             commit.attr(
                 io,

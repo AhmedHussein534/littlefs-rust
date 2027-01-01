@@ -25,11 +25,13 @@ pub mod config;
 pub mod ctz;
 pub mod file;
 pub mod file_handle;
+pub mod legacy;
 pub mod lifecycle;
 pub mod metadata;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod mutation;
 pub mod namespace;
+pub mod open_files;
 pub mod read_only;
 pub mod recovery;
 

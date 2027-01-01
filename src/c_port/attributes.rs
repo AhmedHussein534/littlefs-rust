@@ -484,6 +484,7 @@ mod tests {
             name_max: 255,
             inline_max: 64,
             metadata_max: None,
+            block_cycles: -1,
         };
         Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 0, None)
             .unwrap()
@@ -1483,6 +1484,7 @@ mod tests {
             name_max: 255,
             inline_max: 64,
             metadata_max: None,
+            block_cycles: -1,
         };
         let mut commit = Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 0, None).unwrap();
         commit

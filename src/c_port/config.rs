@@ -41,14 +41,15 @@ pub struct Resolved {
     block_count: u32,
     pub file: FileConfig,
     pub attr_max: u32,
-    /// Retained for future wear-leveling and filesystem GC coordination.
+    /// Metadata wear-leveling interval.
     pub block_cycles: i32,
     pub compact_thresh: u32,
 }
 
 impl Options {
     /// Validates against the C defaults and the constraints of these low-level
-    /// primitives. Unlike C mount, a resolved, nonzero block count is required.
+    /// primitives. The supplied device must report a nonzero physical capacity;
+    /// managed mount can separately autodetect the filesystem block count.
     pub fn resolve(&self, device: Config) -> Result<Resolved> {
         let g = self.geometry;
         if device.block_size < 128
@@ -121,6 +122,7 @@ impl Options {
                 },
                 inline_max,
                 metadata_max: (self.metadata_max != 0).then_some(metadata_max),
+                block_cycles: self.block_cycles,
             },
             attr_max,
             block_cycles: self.block_cycles,
@@ -130,6 +132,10 @@ impl Options {
 }
 
 impl Resolved {
+    pub(crate) fn set_block_count(&mut self, block_count: u32) {
+        self.block_count = block_count;
+    }
+
     pub(crate) fn geometry(&self) -> Geometry {
         self.geometry
     }
@@ -211,6 +217,8 @@ mod tests {
         assert_eq!(resolved.file.disk_version, DISK_VERSION);
         assert_eq!(resolved.file.inline_max, 64);
         assert_eq!(resolved.file.metadata_max, None);
+        opts.block_cycles = 9;
+        assert_eq!(opts.resolve(device()).unwrap().file.block_cycles, 9);
         opts.metadata_max = 256;
         opts.attr_max = 12;
         assert_eq!(opts.resolve(device()).unwrap().file.inline_max, 12);
