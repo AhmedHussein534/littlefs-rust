@@ -2198,6 +2198,140 @@ fn errored_mounted_handle_syncs_and_closes_without_publication() {
     }
 }
 
+fn mounted_attribute_relocation<D: BlockDevice>(device: &mut D) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: 1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        193,
+    )?;
+    let mut cache = [0; 128];
+    let mut reader_cache = [0; 128];
+    let mut reader =
+        mount.open_append_file(b"/dir/record", OpenFlags::RDONLY, &mut reader_cache)?;
+    let mut value = [0x53; 96];
+    let mut attrs = [littlefs_rust::c_port::attributes::OpenAttribute {
+        kind: 7,
+        buffer: &mut value,
+    }];
+    let mut file = mount.open_append_file_configured(
+        b"/dir/record",
+        OpenFlags::WRONLY,
+        &mut cache,
+        &mut attrs,
+    )?;
+    let before = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    mount.sync_append_file(&mut file)?;
+    let after = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    assert!(after.pair != before.pair && after.pair != [before.pair[1], before.pair[0]]);
+    mount.close_append_file(&mut file)?;
+    mount.close_append_file(&mut reader)?;
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn mounted_attributes_trigger_relocation_and_recover_each_cut() {
+    let mut image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let config = FileConfig {
+        block_cycles: 1,
+        metadata_max: Some(256),
+        ..FILE_CONFIG
+    };
+    let mut found = false;
+    for _ in 0..200 {
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let mut read = [0; 128];
+        let mut cache = Cache::new(&mut read);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let ns = Namespace {
+            root: [0, 1],
+            disk_version: FILE_CONFIG.disk_version,
+            global: Some(GlobalState::default()),
+        };
+        let identity = identity_for_path(&ns, &mut io, &mut cache, b"dir/record");
+        let dir = metadata::fetch(
+            &mut io,
+            &mut cache,
+            identity.pair,
+            config.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        if config.metadata_relocation_due(&dir).unwrap()
+            && dir.erased
+            && dir.offset + 30 <= 256
+            && dir.offset + 130 > 256
+        {
+            found = true;
+            break;
+        }
+        image = oracle("write", Some("dir/record"), &image, b"nested");
+    }
+    assert!(found, "failed to prepare attribute-triggered relocation");
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    mounted_attribute_relocation(&mut complete).unwrap();
+    assert_eq!(
+        oracle(
+            "getattr",
+            Some("dir/record"),
+            complete.device.as_bytes(),
+            &[]
+        ),
+        [0x53; 96]
+    );
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(mounted_attribute_relocation(&mut failed).is_err());
+            let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+            assert_eq!(
+                oracle("read", Some("dir/record"), &repaired, &[]),
+                b"nested"
+            );
+        }
+    }
+}
+
 fn configured_append_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
     let options = littlefs_rust::c_port::config::Options {
         geometry: GEOMETRY,

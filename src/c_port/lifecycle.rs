@@ -1932,24 +1932,14 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let result = self.with_write(|io, rcache, pcache, lookahead, registry| {
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
-                let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-                let needed = file
-                    .attrs
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .try_fold(
-                        if chain.is_some() {
-                            12usize
-                        } else {
-                            4 + file.inline.len()
-                        },
-                        |total, attr| total.checked_add(4)?.checked_add(attr.buffer.len()),
-                    )
-                    .ok_or(Error::NoSpace)?;
-                let compact = !directory.erased
-                    || super::file::metadata_capacity(limit, directory.offset, config.disk_version)
-                        < needed;
+                let compact = super::file::File::snapshot_requires_compaction(
+                    &directory,
+                    chain,
+                    &file.inline,
+                    file.attrs.as_deref().unwrap_or(&[]),
+                    config,
+                    io.device.config().block_size,
+                )?;
                 let relocate = compact && config.metadata_relocation_due(&directory)?;
                 let fixed_root = directory.pair == [0, 1] || directory.pair == [1, 0];
                 if compact && (relocate || (fixed_root && config.block_cycles > 0)) {
