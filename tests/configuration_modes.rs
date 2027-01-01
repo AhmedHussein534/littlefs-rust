@@ -21,13 +21,12 @@ fn c_error_codes_are_lossless_and_rust_specific_errors_are_not_invented() {
     for (number, code) in codes {
         assert_eq!(CError::try_from(number), Ok(code));
         assert_eq!(code.code(), number);
-        if let Some(error) = code.to_rust() {
-            assert_eq!(error.c_error(), Some(code));
-        }
+        let error = code.to_rust().expect("each C error has a Rust counterpart");
+        assert_eq!(error.c_error(), Some(code));
     }
     assert_eq!(CError::try_from(0), Err(0));
     assert_eq!(CError::try_from(-1234), Err(-1234));
-    assert_eq!(CError::Invalid.to_rust(), None);
+    assert_eq!(CError::Invalid.to_rust(), Some(Error::Invalid));
     for error in [
         Error::InvalidConfig,
         Error::InvalidPath,

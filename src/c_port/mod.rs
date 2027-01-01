@@ -29,7 +29,6 @@ pub mod lifecycle;
 pub mod metadata;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod mutation;
-#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod namespace;
 pub mod read_only;
 pub mod recovery;

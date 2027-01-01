@@ -9,7 +9,7 @@
 //! The caller supplies the mounted root, disk version and recovered global
 //! move state, and must not mutate metadata while using a directory cursor.
 
-use alloc::vec;
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 use alloc::vec::Vec;
 
 use super::{
@@ -53,10 +53,29 @@ pub enum EntryKind {
 
 /// Names are raw littlefs bytes, not necessarily UTF-8.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub struct Info {
     pub name: Vec<u8>,
     pub kind: EntryKind,
     pub size: u32,
+}
+
+/// Entry information whose name borrows the caller's buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoRef<'a> {
+    pub name: &'a [u8],
+    pub kind: EntryKind,
+    pub size: u32,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+fn name_buffer() -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(1023)
+        .map_err(|_| Error::NoMemory)?;
+    buffer.resize(1023, 0);
+    Ok(buffer)
 }
 
 fn lookup<D: BlockDevice>(
@@ -98,15 +117,17 @@ fn entry_info<D: BlockDevice>(
     dir: &Directory,
     global: Option<GlobalState>,
     id: u16,
-) -> Result<Info> {
+    buffer: &mut [u8],
+) -> Result<(usize, EntryKind, u32)> {
     let name = lookup(io, cache, dir, global, NAME_MASK, Tag::new(0, id, 0))?;
     let kind = match Tag(name.tag).type3() {
         LFS_TYPE_REG => EntryKind::File,
         LFS_TYPE_DIR => EntryKind::Directory,
         _ => return Err(Error::Corrupt),
     };
-    let mut bytes = vec![0; name.size];
-    read_payload(io, cache, name, &mut bytes)?;
+    if buffer.len() < name.size {
+        return Err(Error::NoMemory);
+    }
     let structure = lookup(
         io,
         cache,
@@ -125,11 +146,8 @@ fn entry_info<D: BlockDevice>(
         (EntryKind::Directory, LFS_TYPE_DIRSTRUCT) if structure.size == 8 => 0,
         _ => return Err(Error::Corrupt),
     };
-    Ok(Info {
-        name: bytes,
-        kind,
-        size,
-    })
+    read_payload(io, cache, name, &mut buffer[..name.size])?;
+    Ok((name.size, kind, size))
 }
 
 impl Namespace {
@@ -290,6 +308,41 @@ impl Namespace {
         }
     }
 
+    /// Stat into caller storage. An undersized name buffer returns `NoMemory`.
+    pub fn stat_into<'a, D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        cache: &mut Cache<'_>,
+        path: &[u8],
+        seed: &mut u32,
+        buffer: &'a mut [u8],
+    ) -> Result<InfoRef<'a>> {
+        let entry = self.resolve(io, cache, path, seed)?;
+        match entry.parent {
+            Some(parent) => {
+                let (len, kind, size) =
+                    entry_info(io, cache, &parent, self.global, entry.id, buffer)?;
+                Ok(InfoRef {
+                    name: &buffer[..len],
+                    kind,
+                    size,
+                })
+            }
+            None => {
+                if buffer.is_empty() {
+                    return Err(Error::NoMemory);
+                }
+                buffer[0] = b'/';
+                Ok(InfoRef {
+                    name: &buffer[..1],
+                    kind: EntryKind::Directory,
+                    size: 0,
+                })
+            }
+        }
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub fn stat<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
@@ -297,15 +350,15 @@ impl Namespace {
         path: &[u8],
         seed: &mut u32,
     ) -> Result<Info> {
-        let entry = self.resolve(io, cache, path, seed)?;
-        match entry.parent {
-            Some(parent) => entry_info(io, cache, &parent, self.global, entry.id),
-            None => Ok(Info {
-                name: vec![b'/'],
-                kind: EntryKind::Directory,
-                size: 0,
-            }),
-        }
+        let mut buffer = name_buffer()?;
+        let info = self.stat_into(io, cache, path, seed, &mut buffer)?;
+        let (len, kind, size) = (info.name.len(), info.kind, info.size);
+        buffer.truncate(len);
+        Ok(Info {
+            name: buffer,
+            kind,
+            size,
+        })
     }
 
     pub fn open_dir<D: BlockDevice>(
@@ -484,6 +537,66 @@ mod tests {
             disk_version: 0x0002_0001,
             global: None,
         }
+    }
+
+    #[test]
+    fn caller_buffers_allow_retry_and_match_owned_results() {
+        let mut device = image(false);
+        let mut rb = [0; 128];
+        let mut cache = Cache::new(&mut rb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let ns = namespace();
+        let mut seed = 0;
+        let mut name = [0; 4];
+        assert_eq!(
+            ns.stat_into(&mut io, &mut cache, b"/", &mut seed, &mut []),
+            Err(Error::NoMemory)
+        );
+        let info = ns
+            .stat_into(&mut io, &mut cache, b"/dir/file", &mut seed, &mut name)
+            .unwrap();
+        assert_eq!(
+            (info.name, info.kind, info.size),
+            (&b"file"[..], EntryKind::File, 3)
+        );
+        let mut dir = ns
+            .open_dir(&mut io, &mut cache, b"/dir", &mut seed)
+            .unwrap();
+        assert_eq!(
+            dir.read_into(&mut io, &mut cache, &mut seed, &mut []),
+            Err(Error::NoMemory)
+        );
+        assert_eq!(dir.tell(), 0);
+        assert_eq!(
+            dir.read_into(&mut io, &mut cache, &mut seed, &mut name)
+                .unwrap()
+                .unwrap()
+                .name,
+            b"."
+        );
+        assert_eq!(
+            dir.read_into(&mut io, &mut cache, &mut seed, &mut name)
+                .unwrap()
+                .unwrap()
+                .name,
+            b".."
+        );
+        assert_eq!(
+            dir.read_into(&mut io, &mut cache, &mut seed, &mut name[..3]),
+            Err(Error::NoMemory)
+        );
+        assert_eq!(dir.tell(), 2);
+        assert_eq!(
+            dir.read_into(&mut io, &mut cache, &mut seed, &mut name)
+                .unwrap()
+                .unwrap()
+                .name,
+            b"file"
+        );
+        assert_eq!(
+            dir.read_into(&mut io, &mut cache, &mut seed, &mut name),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -697,21 +810,24 @@ impl DirCursor {
         Ok(true)
     }
 
-    pub fn read<D: BlockDevice>(
+    /// Read into caller storage. A short buffer returns `NoMemory` without
+    /// consuming the entry, so the caller may retry with a larger buffer.
+    pub fn read_into<'a, D: BlockDevice>(
         &mut self,
         io: &mut BlockIo<'_, D>,
         cache: &mut Cache<'_>,
         seed: &mut u32,
-    ) -> Result<Option<Info>> {
+        buffer: &'a mut [u8],
+    ) -> Result<Option<InfoRef<'a>>> {
         if self.pos < 2 {
-            let name = if self.pos == 0 {
-                vec![b'.']
-            } else {
-                vec![b'.', b'.']
-            };
+            let len = self.pos as usize + 1;
+            if buffer.len() < len {
+                return Err(Error::NoMemory);
+            }
+            buffer[..len].fill(b'.');
             self.pos += 1;
-            return Ok(Some(Info {
-                name,
+            return Ok(Some(InfoRef {
+                name: &buffer[..len],
                 kind: EntryKind::Directory,
                 size: 0,
             }));
@@ -723,17 +839,41 @@ impl DirCursor {
                 }
                 continue;
             }
-            let info = entry_info(io, cache, &self.dir, self.namespace.global, self.id);
+            let info = entry_info(io, cache, &self.dir, self.namespace.global, self.id, buffer);
             match info {
-                Ok(info) => {
+                Ok((len, kind, size)) => {
                     self.id += 1;
                     self.pos += 1;
-                    return Ok(Some(info));
+                    return Ok(Some(InfoRef {
+                        name: &buffer[..len],
+                        kind,
+                        size,
+                    }));
                 }
                 Err(Error::NotFound) => self.id += 1,
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn read<D: BlockDevice>(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        cache: &mut Cache<'_>,
+        seed: &mut u32,
+    ) -> Result<Option<Info>> {
+        let mut buffer = name_buffer()?;
+        let Some(info) = self.read_into(io, cache, seed, &mut buffer)? else {
+            return Ok(None);
+        };
+        let (len, kind, size) = (info.name.len(), info.kind, info.size);
+        buffer.truncate(len);
+        Ok(Some(Info {
+            name: buffer,
+            kind,
+            size,
+        }))
     }
 
     /// Seek using the C v2.9 directory-offset convention. As in C, seeking

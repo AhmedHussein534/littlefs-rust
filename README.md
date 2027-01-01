@@ -9,16 +9,17 @@ does not yet provide a mounted path-based filesystem.
 The crate has no Cargo dependencies. Its core supports `no_std + alloc`; the
 default `std` feature also provides a file-backed block device. Disable default
 features and enable `no-alloc` for a core-only build without an allocator.
-The memory device, filesystem-wide traversal and namespace APIs require
-allocation and are unavailable in that configuration. `std` takes precedence
-over `no-alloc`. `SliceBlockDevice` instead borrows an existing image and is
+The memory device, allocating traversal and owned-name namespace APIs require
+allocation; caller-buffered traversal, path lookup, stat and directory reads
+remain available. `std` takes precedence over `no-alloc`.
+`SliceBlockDevice` instead borrows an existing image and is
 available without allocation; formatting and read-only mounting work with
 caller-owned caches. It preserves the supplied bytes at construction and
 programs with NOR bitwise-AND semantics.
 
 `CError` represents the published v2.9 error numbers and retains unknown
-integers on failed conversion. Conversion to or from Rust errors is explicitly
-partial: Rust-specific errors are not assigned invented C codes. Fallible
+integers on failed conversion. Every C error has a Rust counterpart;
+Rust-specific errors are not assigned invented C codes. Fallible
 filesystem-traversal reservations return `Error::NoMemory`, distinct from
 device exhaustion (`Error::NoSpace`). This mapping alone does not imply
 matching operation errors.
@@ -28,8 +29,8 @@ matching operation errors.
 - Synchronous `BlockDevice` API with memory and optional file-backed devices.
 - Metadata commit encoding, metadata lookup, and CTZ traversal.
 - Sorted name lookup in a pair or across hard-tail directory chains.
-- Caller-owned caches and geometry, allocation-backed filesystem live-block
-  traversal, and lookahead allocation primitives.
+- Caller-owned caches and geometry, allocating and caller-buffered filesystem
+  live-block traversal, and lookahead allocation primitives.
 - Decoding and XOR aggregation of committed global-state shares, with
   conservative pending-state detection and limited pending-move recovery.
 - File open, read, create, replace, append, write-at, truncate, and remove.
@@ -97,12 +98,18 @@ existing destination. This restricted surface is not C flag or error parity.
 
 ## Traversal and allocation
 
-`c_port::allocator::FilesystemTraversal` walks the superblock pair `[0, 1]`,
+`c_port::allocator::{FilesystemTraversal, BufferedFilesystemTraversal}` walk
+the superblock pair `[0, 1]`,
 metadata tails (including split segments), the supplied directory, directory
-references, and committed CTZ chains. It follows orphaned references without
-applying synthetic moves. It uses fallible `alloc` storage, including a
-one-bit-per-block bitmap to avoid duplicate visits; `no_std + alloc` remains
-supported. Cyclic tails, malformed references, and overlapping
+references, and committed CTZ chains. They follow orphaned references without
+applying synthetic moves. The allocating variant uses fallible `alloc` storage, including a
+one-bit-per-block bitmap to avoid duplicate visits. The buffered variant uses
+caller-owned bitmap and `TraversalPair` slices, needing one bit per device
+block and one entry per reachable metadata pair. Insufficient scratch returns
+`NoMemory`, possibly after reporting some blocks; discard partial results.
+`Namespace::stat_into` and `DirCursor::read_into` similarly use caller-owned
+name buffers, reporting `NoMemory` when too short; a directory read may be
+retried without consuming that entry. Cyclic tails, malformed references, and overlapping
 nonidentical metadata pairs fail closed. Half-orphan relocation states that
 share a block between pairs therefore require external recovery.
 
