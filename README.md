@@ -286,13 +286,14 @@ may be retried after remount. It does not relocate bad blocks or repair
 orphans.
 
 `recovery::recover_orphans` fixes unambiguous half-orphans before full-orphans,
-including nonempty and split full-orphan heads. A half-orphan must have the same
-successor tail and raw global-state share in both overlapping pairs. It scans
-and validates the chain before and after the proposed repair, then atomically
-updates the predecessor. Full-orphan commits transfer the removed share. The
-orphan count is cleared separately. Ambiguous references, other half-orphans,
-simultaneous moves, relocation and new splitting remain guarded. The repeated
-scans may be expensive. Serialize access, and discard caches and rebuild
+including nonempty and split full-orphan heads. It scans and validates the
+chain before and after a half-orphan repair, then atomically updates the
+predecessor. Successor tails and individual shares may differ if the whole
+chain's raw global state remains unchanged. Full-orphan commits transfer the
+removed share. The orphan count is cleared separately. Ambiguous references,
+half-orphans that change aggregated global state, simultaneous moves,
+relocation and new splitting remain guarded. The repeated scans may be
+expensive. Serialize access, and discard caches and rebuild
 allocation state after errors. Interrupted repairs can be retried.
 
 `require_no_pending_state`
