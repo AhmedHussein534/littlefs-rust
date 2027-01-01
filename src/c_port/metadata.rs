@@ -26,11 +26,113 @@ pub struct Directory {
     pub tail: [u32; 2],
 }
 
-/// On-disk global move state used when interpreting directory entry IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The three words of littlefs global state, or one directory's XOR share.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalState {
     pub tag: u32,
     pub pair: [u32; 2],
+}
+
+impl GlobalState {
+    /// Decode the 12-byte little-endian MOVESTATE payload.
+    pub fn from_le_bytes(bytes: [u8; 12]) -> Self {
+        Self {
+            tag: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            pair: [
+                u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            ],
+        }
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 12] {
+        let mut bytes = [0; 12];
+        bytes[0..4].copy_from_slice(&self.tag.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.pair[0].to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.pair[1].to_le_bytes());
+        bytes
+    }
+
+    /// XOR in a directory's latest committed share.
+    pub fn xor(&mut self, other: Self) {
+        self.tag ^= other.tag;
+        self.pair[0] ^= other.pair[0];
+        self.pair[1] ^= other.pair[1];
+    }
+
+    /// Apply littlefs mount's orphan normalization after all shares are XORed.
+    ///
+    /// Do this exactly once, only after traversing the complete metadata chain.
+    pub fn normalize_after_mount(&mut self) {
+        self.tag = self
+            .tag
+            .wrapping_add(u32::from(self.tag & 0x8000_0000 != 0));
+    }
+
+    pub fn has_move(self) -> bool {
+        self.tag & 0x7000_0000 != 0
+    }
+
+    /// Match pairs by overlap, as littlefs does during relocation.
+    pub fn has_move_here(self, pair: [u32; 2]) -> bool {
+        self.has_move() && self.pair.iter().any(|block| pair.contains(block))
+    }
+
+    pub fn orphan_count(self) -> u16 {
+        (self.tag & 0x1ff) as u16
+    }
+
+    pub fn needs_superblock(self) -> bool {
+        self.tag & 0x200 != 0
+    }
+
+    /// Reject pending or unknown state; this does not repair the filesystem.
+    ///
+    /// Only call this on a complete, normalized mount-time aggregation. A
+    /// zero result does not replace metadata and namespace consistency checks.
+    pub fn require_no_pending_state(self) -> Result<()> {
+        if self == Self::default() {
+            Ok(())
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+}
+
+/// XOR one fetched pair's latest committed MOVESTATE share into `state`.
+///
+/// The caller must visit each pair in the complete metadata tail chain exactly
+/// once and normalize the result after traversal. This does not perform
+/// recovery or establish that a filesystem is safe to mutate. On error the
+/// accumulator is unchanged.
+pub fn xor_global_state<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    state: &mut GlobalState,
+) -> Result<()> {
+    let found = match find_tag(
+        io,
+        rcache,
+        directory,
+        None,
+        Query {
+            mask: 0x7ff0_0000,
+            tag: 0x7ff0_0000,
+            offset: 0,
+        },
+    ) {
+        Ok(found) => found,
+        Err(Error::NotFound) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if found.size != 12 {
+        return Err(Error::Corrupt);
+    }
+    let mut bytes = [0; 12];
+    io.read(None, rcache, 12, found.block, found.offset, &mut bytes)?;
+    state.xor(GlobalState::from_le_bytes(bytes));
+    Ok(())
 }
 
 /// Metadata tag mask and value, plus the offset within the matching entry.
@@ -206,13 +308,7 @@ pub fn find_tag<D: BlockDevice>(
     let mut diff = 0u32;
     if let Some(global) = global {
         let move_id = (global.tag >> 10) & 0x3ff;
-        if global.tag & 0x7000_0000 != 0
-            && mask_id != 0
-            && global
-                .pair
-                .iter()
-                .any(|block| directory.pair.contains(block))
-        {
+        if mask_id != 0 && global.has_move_here(directory.pair) {
             if move_id == query_id {
                 return Err(Error::NotFound);
             } else if move_id < query_id {
@@ -626,5 +722,217 @@ mod tests {
             fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0),
             Err(Error::Corrupt)
         );
+    }
+
+    #[test]
+    fn global_state_encoding_normalization_and_move_matching() {
+        let mut state = GlobalState::from_le_bytes([
+            0x00, 0x1e, 0xf0, 0xcf, 0x12, 0x34, 0x56, 0x78, 0xef, 0xcd, 0xab, 0x90,
+        ]);
+        assert_eq!(state.tag, 0xcff0_1e00);
+        assert_eq!(state.pair, [0x7856_3412, 0x90ab_cdef]);
+        assert_eq!(GlobalState::from_le_bytes(state.to_le_bytes()), state);
+        assert!(state.has_move_here([3, 0x7856_3412]));
+        assert!(!state.has_move_here([3, 4]));
+        assert!(state.needs_superblock());
+        assert_eq!(state.orphan_count(), 0);
+        state.normalize_after_mount();
+        assert_eq!(state.orphan_count(), 1);
+        let copy = state;
+        state.xor(copy);
+        assert_eq!(state, GlobalState::default());
+        assert!(!state.has_move_here([0, 0]));
+        assert_eq!(state.require_no_pending_state(), Ok(()));
+        assert_eq!(copy.require_no_pending_state(), Err(Error::Unsupported));
+        assert_eq!(
+            GlobalState {
+                tag: 0,
+                pair: [1, 0]
+            }
+            .require_no_pending_state(),
+            Err(Error::Unsupported)
+        );
+    }
+
+    #[test]
+    fn remount_xors_only_latest_committed_shares() {
+        let cfg = Config {
+            block_size: 512,
+            block_count: 4,
+        };
+        let geometry = Geometry {
+            read_size: 16,
+            prog_size: 16,
+            cache_size: 16,
+        };
+        let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
+        let first = GlobalState {
+            tag: 0x4ff0_0c00,
+            pair: [7, 8],
+        };
+        let latest = GlobalState {
+            tag: 0xcff0_1000,
+            pair: [9, 10],
+        };
+        let other = GlobalState {
+            tag: 0x0010_0000,
+            pair: [1, 2],
+        };
+        {
+            let mut rbuf = [0; 16];
+            let mut pbuf = [0; 16];
+            let mut rcache = Cache::new(&mut rbuf);
+            let mut pcache = Cache::new(&mut pbuf);
+            let mut io = BlockIo::new(&mut device, geometry).unwrap();
+            for (block, state) in [(0, first), (2, other)] {
+                let mut commit =
+                    Commit::new_block(&mut io, &mut pcache, &mut rcache, block, 1, None).unwrap();
+                commit
+                    .attr(
+                        &mut io,
+                        &mut pcache,
+                        &mut rcache,
+                        0x7fff_fc0c,
+                        Source::Memory(&state.to_le_bytes()),
+                    )
+                    .unwrap();
+                commit
+                    .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+                    .unwrap();
+            }
+            let dir = fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+            let mut commit = Commit::append(&io, &pcache, &dir, None).unwrap();
+            commit
+                .attr(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    0x7fff_fc0c,
+                    Source::Memory(&latest.to_le_bytes()),
+                )
+                .unwrap();
+            commit
+                .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+                .unwrap();
+
+            let dir = fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+            let mut interrupted = Commit::append(&io, &pcache, &dir, None).unwrap();
+            interrupted
+                .attr(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    0x7fff_fc0c,
+                    Source::Memory(&first.to_le_bytes()),
+                )
+                .unwrap();
+            io.sync(&mut pcache, &mut rcache, false).unwrap();
+        }
+
+        let mut rbuf = [0; 16];
+        let mut rcache = Cache::new(&mut rbuf);
+        let mut io = BlockIo::new(&mut device, geometry).unwrap();
+        let mut state = GlobalState::default();
+        let dir = fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        assert!(!dir.erased);
+        xor_global_state(&mut io, &mut rcache, &dir, &mut state).unwrap();
+        assert_eq!(state, latest);
+        let dir = fetch(&mut io, &mut rcache, [2, 3], 0x0002_0001, &mut 0).unwrap();
+        xor_global_state(&mut io, &mut rcache, &dir, &mut state).unwrap();
+        let mut expected = latest;
+        expected.xor(other);
+        assert_eq!(state, expected);
+        state.normalize_after_mount();
+        assert_eq!(state.orphan_count(), 1);
+    }
+
+    #[test]
+    fn absent_or_malformed_share_does_not_change_accumulator() {
+        let cfg = Config {
+            block_size: 512,
+            block_count: 2,
+        };
+        let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
+        let mut rbuf = [0; 16];
+        let mut pbuf = [0; 16];
+        let mut rcache = Cache::new(&mut rbuf);
+        let mut pcache = Cache::new(&mut pbuf);
+        let mut io = BlockIo::new(
+            &mut device,
+            Geometry {
+                read_size: 16,
+                prog_size: 16,
+                cache_size: 16,
+            },
+        )
+        .unwrap();
+        let mut commit = Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 1, None).unwrap();
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let dir = fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let expected = GlobalState {
+            tag: 42,
+            pair: [4, 5],
+        };
+        let mut state = expected;
+        xor_global_state(&mut io, &mut rcache, &dir, &mut state).unwrap();
+        assert_eq!(state, expected);
+
+        commit = Commit::append(&io, &pcache, &dir, None).unwrap();
+        commit
+            .attr(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                0x7fff_fc04,
+                Source::Memory(&[1, 2, 3, 4]),
+            )
+            .unwrap();
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let dir = fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        assert_eq!(
+            xor_global_state(&mut io, &mut rcache, &dir, &mut state),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn share_read_error_does_not_change_accumulator() {
+        let mut rbuf = [0; 16];
+        let mut rcache = Cache::new(&mut rbuf);
+        let mut device = ReadError;
+        let mut io = BlockIo::new(
+            &mut device,
+            Geometry {
+                read_size: 16,
+                prog_size: 16,
+                cache_size: 16,
+            },
+        )
+        .unwrap();
+        let dir = Directory {
+            pair: [0, 1],
+            revision: 1,
+            offset: 16,
+            etag: 0x500f_fc04,
+            count: 0,
+            erased: false,
+            split: false,
+            tail: [u32::MAX; 2],
+        };
+        let expected = GlobalState {
+            tag: 42,
+            pair: [4, 5],
+        };
+        let mut state = expected;
+        assert_eq!(
+            xor_global_state(&mut io, &mut rcache, &dir, &mut state),
+            Err(Error::Io)
+        );
+        assert_eq!(state, expected);
     }
 }

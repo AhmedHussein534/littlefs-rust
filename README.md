@@ -16,6 +16,8 @@ default `std` feature also provides a file-backed block device.
 - Sorted name lookup in a pair or across hard-tail directory chains.
 - Caller-owned caches and geometry, filesystem live-block traversal, and
   lookahead allocation primitives.
+- Read-only decoding and XOR aggregation of committed littlefs global-state
+  shares, with conservative pending-state detection.
 - File open, read, create, replace, append, write-at, truncate, and remove.
 - Same-pair metadata compaction for supported file mutations.
 - littlefs v2.0/v2.1 disk formatting, superblock validation and read-only
@@ -77,6 +79,33 @@ per-handle sync/close, and coordination of concurrent handles are not provided.
   The namespace cursor requires stable metadata: callers must not mutate the
   filesystem while it is in use. Directory seek follows the littlefs v2.9 offset
   convention, which assumes ordinary directory state rather than a pending move.
+
+## Global state and recovery limits
+
+The global-state primitives implement the littlefs v2.9 per-directory
+MOVESTATE payload and mount-time XOR/normalization. A caller must first fetch
+and visit every pair in the complete metadata tail chain exactly once, then
+normalize exactly once; a partial traversal cannot establish consistency.
+Malformed MOVESTATE payloads are conservatively rejected. Interrupted metadata
+appends are ignored past the last verified commit; a failed write requires
+discarding caches and refetching from the device. A sync failure can leave
+either the old or the new commit durable, so callers must not assume rollback.
+
+These are **not** a mount or recovery implementation. `require_no_pending_state`
+only rejects nonzero aggregated state, and does not prove filesystem
+consistency. The existing compaction `Unsupported` guard remains in place.
+Full writable recovery depends on:
+
+- **Metadata branch:** complete tail-chain traversal, metadata commit and
+  compaction handling of global-state deltas, split/relocation, and safe
+  interrupted-write handling.
+- **Lifecycle branch:** mount/remount, complete state aggregation, cache
+  invalidation after failed I/O, and consistency gating before mutation.
+- **Namespace branch:** parent/predecessor discovery, move completion, orphan
+  repair, and live-block traversal that includes pending orphans.
+
+Superblock repair and coordinated, persistent recovery transactions are also
+required before removing the guards or claiming writable recovery support.
 
 ## Use
 
