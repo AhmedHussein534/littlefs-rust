@@ -13,7 +13,7 @@
 use super::{
     BlockIo, Cache,
     allocator::BlockAllocator,
-    commit::{Commit, Source},
+    commit::Source,
     file::{self, File, FileConfig},
     metadata::{self, Directory, GlobalState, Query},
 };
@@ -418,22 +418,26 @@ fn mutate<D: BlockDevice>(
     if file::metadata_capacity(limit, current.offset, config.disk_version) < required {
         return Err(Error::NoSpace);
     }
-    let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
     let size = data.map_or(0x3ff, |bytes| bytes.len() as u16);
-    commit.attr(
+    file::commit_metadata_attrs(
         io,
         pcache,
         rcache,
-        Tag::new(LFS_TYPE_USERATTR + u16::from(kind), id, size).0,
-        Source::Memory(data.unwrap_or(&[])),
-    )?;
-    commit.finish(io, pcache, rcache, config.disk_version)?;
-    file::refresh_directory(io, rcache, &current, config.disk_version, seed)
+        &current,
+        global,
+        config,
+        seed,
+        &[(
+            Tag::new(LFS_TYPE_USERATTR + u16::from(kind), id, size).0,
+            Source::Memory(data.unwrap_or(&[])),
+        )],
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::c_port::commit::Commit;
     use crate::c_port::file_handle::{FileHandle, HandleTracker, OpenFlags};
     use crate::{MemoryBlockDevice, c_port::Geometry, types::Config};
     use alloc::vec;

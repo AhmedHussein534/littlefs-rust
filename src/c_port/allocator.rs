@@ -1288,9 +1288,9 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// and lookahead and requires remount/recovery. A corrupt inactive compaction
 /// target may be replaced after topology discovery. Full referring parents and
 /// predecessors are prepared first, including non-root hard-tail-only pairs.
-/// Preparation is depth-bounded; mounted-root relocation during preparation,
-/// splits and ambiguous source or sync errors fail closed. Fixed-root replacement
-/// remains unsupported.
+/// Preparation is iteratively bounded by filesystem size; mounted-root relocation
+/// during preparation, splits and ambiguous source or sync errors fail closed.
+/// Fixed-root replacement remains unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1306,34 +1306,49 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     Directory,
     Option<TrackedMutation<UpdatedRelocationTopology>>,
 )> {
-    compact_directory_discovering_inner::<N, D>(
-        io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch, 0,
-    )
+    let selected = select_relocation_preparation(io, rcache, directory, global, config)?;
+    if selected == *directory {
+        return compact_directory_discovering_single::<N, D>(
+            io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch,
+        );
+    }
+    compact_directory_discovering_single::<N, D>(
+        io, pcache, rcache, &selected, global, config, seed, lookahead, registry, scratch,
+    )?;
+    registry.after_metadata_commit(|registry| {
+        let count = io.device.config().block_count;
+        let max_preparations = count.saturating_mul(count).max(1);
+        for _ in 0..max_preparations {
+            let selected = select_relocation_preparation(io, rcache, directory, global, config)?;
+            let result = compact_directory_discovering_single::<N, D>(
+                io, pcache, rcache, &selected, global, config, seed, lookahead, registry, scratch,
+            )?;
+            if selected == *directory {
+                return Ok(result);
+            }
+        }
+        Err(Error::Unsupported)
+    })
 }
 
-fn compact_directory_discovering_inner<const N: usize, D: BlockDevice>(
+// Follow the first full, wear-due reference until one can be committed.
+// Rediscovering from the original pair after each commit avoids storing a
+// recursive stack and refreshes topology after every reference relocation.
+fn select_relocation_preparation<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
-    pcache: &mut Cache<'_>,
     rcache: &mut Cache<'_>,
     directory: &Directory,
     global: metadata::GlobalState,
     config: FileConfig,
-    seed: u32,
-    lookahead: &mut Lookahead<'_>,
-    registry: &mut Registry<'_, '_>,
-    scratch: &mut RegisteredTraversalScratch<'_>,
-    depth: usize,
-) -> Result<(
-    Directory,
-    Option<TrackedMutation<UpdatedRelocationTopology>>,
-)> {
-    if depth >= core::cmp::min(16, io.device.config().block_count) {
-        return Err(Error::Unsupported);
-    }
-    if config.metadata_relocation_due(directory)? {
+) -> Result<Directory> {
+    let mut current = *directory;
+    for _ in 0..io.device.config().block_count {
+        if !config.metadata_relocation_due(&current)? {
+            return Ok(current);
+        }
         let (fresh, topology) =
-            discover_relocation_topology(io, rcache, directory.pair, global, config.disk_version)?;
-        if fresh != *directory {
+            discover_relocation_topology(io, rcache, current.pair, global, config.disk_version)?;
+        if fresh != current {
             return Err(Error::Unsupported);
         }
         let references = match topology {
@@ -1349,6 +1364,7 @@ fn compact_directory_discovering_inner<const N: usize, D: BlockDevice>(
                 [Some((predecessor, 12)), None]
             }
         };
+        let mut next = None;
         for (reference, needed) in references.into_iter().flatten() {
             let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
             let full = !reference.erased
@@ -1381,37 +1397,33 @@ fn compact_directory_discovering_inner<const N: usize, D: BlockDevice>(
                         Err(error) => return Err(error),
                     }
                 }
-                compact_directory_discovering_inner::<N, D>(
-                    io,
-                    pcache,
-                    rcache,
-                    &reference,
-                    global,
-                    config,
-                    seed,
-                    lookahead,
-                    registry,
-                    scratch,
-                    depth + 1,
-                )?;
-                return registry.after_metadata_commit(|registry| {
-                    compact_directory_discovering_inner::<N, D>(
-                        io,
-                        pcache,
-                        rcache,
-                        directory,
-                        global,
-                        config,
-                        seed,
-                        lookahead,
-                        registry,
-                        scratch,
-                        depth + 1,
-                    )
-                });
+                next = Some(reference);
+                break;
             }
         }
+        match next {
+            Some(reference) => current = reference,
+            None => return Ok(current),
+        }
     }
+    Err(Error::Unsupported)
+}
+
+fn compact_directory_discovering_single<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<(
+    Directory,
+    Option<TrackedMutation<UpdatedRelocationTopology>>,
+)> {
     struct Changes(Option<MetadataChange>);
     impl AsRef<[MetadataChange]> for Changes {
         fn as_ref(&self) -> &[MetadataChange] {
