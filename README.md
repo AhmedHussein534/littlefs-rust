@@ -125,8 +125,8 @@ Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
 moves reject operations that would empty a split segment. Directory creation
-supports an unsplit parent or the last segment of a split parent; earlier
-segments remain guarded. Empty directory removal is supported only when its
+supports existing split parent segments using an orphan-marked predecessor
+commit when necessary. Empty directory removal is supported only when its
 parent directly precedes it in the metadata tail and the child has no global
 state share, so unlink and tail update fit in one atomic commit. Directory
 replacement and cross-pair directory moves are supported with restrictions.
@@ -164,8 +164,9 @@ mount. They require a complete normalized **zero** global state, a current
 v2.1 superblock, matching limits, serialized access, and a complete allocator
 live set including in-flight blocks. They reject pending or unknown state and
 final empty, `.` or `..` components. Path mutations do not automatically split.
-`mkdir` publishes the child and its tail link together in the parent commit;
-interrupted writes still require cache discard and remount/recovery. Invalidate
+`mkdir` publishes the child and its tail link in the parent commit when
+possible; earlier split segments require a predecessor commit with an orphan
+marker. Interrupted writes require cache discard and remount/recovery. Invalidate
 open file descriptors and directory cursors after every mutation. This restricted
 surface is not C flag or error parity.
 

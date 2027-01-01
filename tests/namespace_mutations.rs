@@ -1501,23 +1501,26 @@ fn mkdir_in_last_split_parent_segment_is_atomic() {
             Err(Error::AlreadyExists)
         );
     }
+    let mut bad = [50, 51].into_iter();
     assert_eq!(
-        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, b"0", FC, &mut 0, || Err(
-            Error::NoSpace
-        )),
-        Err(Error::Unsupported)
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, b"0", FC, &mut 0, || bad
+            .next()
+            .ok_or(Error::NoSpace)),
+        Err(Error::InvalidConfig)
     );
     drop(io);
     assert_eq!(device.as_bytes(), before);
     let mut io = BlockIo::new(&mut device, GEO).unwrap();
     let mut next = 2;
-    mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, b"zz", FC, &mut 0, || {
-        let n = next;
-        next += 1;
-        Ok(n)
-    })
-    .unwrap();
-    for path in [b"a".as_slice(), b"y", b"z", b"zz"] {
+    for path in [b"0".as_slice(), b"zz"] {
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, path, FC, &mut 0, || {
+            let n = next;
+            next += 1;
+            Ok(n)
+        })
+        .unwrap();
+    }
+    for path in [b"0".as_slice(), b"a", b"y", b"z", b"zz"] {
         assert!(ns.resolve(&mut io, &mut rc, path, &mut 0).is_ok());
     }
     drop(io);

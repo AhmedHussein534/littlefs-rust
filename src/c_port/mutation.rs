@@ -194,8 +194,9 @@ pub fn remove<D: BlockDevice>(
     }
 }
 
-/// Create a directory when its containing segment is the tail predecessor.
-/// Other split segments, relocation, and recovery are not implemented. Corrupt
+/// Create a directory in an existing parent segment, using an orphan marker
+/// when the containing segment is not the tail predecessor. Relocation and
+/// automatic splitting are not implemented. Corrupt
 /// freshly allocated child blocks are retried only when the allocator
 /// explicitly guarantees they remain reserved for the transaction.
 pub fn mkdir<D: BlockDevice>(
@@ -224,15 +225,12 @@ pub fn mkdir<D: BlockDevice>(
         return Err(Error::AlreadyExists);
     }
     let mut dir = found.directory;
-    if dir.split {
-        return Err(Error::Unsupported);
-    }
     if dir.count >= 0x3ff {
         return Err(Error::NoSpace);
     }
     allocator.begin()?;
     let result = (|| {
-        let required = 4 + 4 + name.len() + 12 + 12;
+        let required = 4 + 4 + name.len() + 12 + if dir.split { 16 } else { 12 };
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
         if !dir.erased || file::metadata_capacity(limit, dir.offset, config.disk_version) < required
         {
@@ -241,19 +239,48 @@ pub fn mkdir<D: BlockDevice>(
         if file::metadata_capacity(limit, dir.offset, config.disk_version) < required {
             return Err(Error::NoSpace);
         }
+        let mut predecessor = dir;
+        let mut visited = Vec::new();
+        while predecessor.split {
+            if visited.len() >= io.device.config().block_count {
+                return Err(Error::Corrupt);
+            }
+            visited.push(predecessor.pair);
+            predecessor = metadata::fetch(io, rcache, predecessor.tail, config.disk_version, seed)?;
+            if visited
+                .iter()
+                .any(|pair: &[u32; 2]| pair.iter().any(|block| predecessor.pair.contains(block)))
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        let orphan_delta = GlobalState {
+            tag: 0x8000_0000,
+            pair: [0, 0],
+        };
+        let mut parent_share = GlobalState::default();
+        if dir.split {
+            metadata::xor_global_state(io, rcache, &dir, &mut parent_share)?;
+            parent_share.xor(orphan_delta);
+        }
+        let conflicts = |block| {
+            predecessor.pair.contains(&block)
+                || predecessor.tail.contains(&block)
+                || visited.iter().any(|pair| pair.contains(&block))
+        };
         let mut a = allocator.allocate(io, rcache, &dir)?;
         let mut b = allocator.allocate(io, rcache, &dir)?;
         if a == b
-            || dir.pair.contains(&a)
-            || dir.pair.contains(&b)
+            || conflicts(a)
+            || conflicts(b)
             || a as usize >= io.device.config().block_count
             || b as usize >= io.device.config().block_count
         {
             return Err(Error::InvalidConfig);
         }
         let mut old_tail = [0; 8];
-        old_tail[..4].copy_from_slice(&dir.tail[0].to_le_bytes());
-        old_tail[4..].copy_from_slice(&dir.tail[1].to_le_bytes());
+        old_tail[..4].copy_from_slice(&predecessor.tail[0].to_le_bytes());
+        old_tail[4..].copy_from_slice(&predecessor.tail[1].to_le_bytes());
         let mut retries = 0usize;
         loop {
             match io.erase_validate(rcache, b) {
@@ -264,10 +291,7 @@ pub fn mkdir<D: BlockDevice>(
                     retries += 1;
                     rcache.drop_contents();
                     b = allocator.allocate(io, rcache, &dir)?;
-                    if a == b
-                        || dir.pair.contains(&b)
-                        || b as usize >= io.device.config().block_count
-                    {
+                    if a == b || conflicts(b) || b as usize >= io.device.config().block_count {
                         return Err(Error::InvalidConfig);
                     }
                 }
@@ -284,10 +308,7 @@ pub fn mkdir<D: BlockDevice>(
                     pcache.zero();
                     rcache.drop_contents();
                     a = allocator.allocate(io, rcache, &dir)?;
-                    if a == b
-                        || dir.pair.contains(&a)
-                        || a as usize >= io.device.config().block_count
-                    {
+                    if a == b || conflicts(a) || a as usize >= io.device.config().block_count {
                         return Err(Error::InvalidConfig);
                     }
                 }
@@ -306,14 +327,43 @@ pub fn mkdir<D: BlockDevice>(
         let mut pair = [0; 8];
         pair[..4].copy_from_slice(&a.to_le_bytes());
         pair[4..].copy_from_slice(&b.to_le_bytes());
+        if dir.split {
+            file::commit_tail_and_state(
+                io,
+                pcache,
+                rcache,
+                &predecessor,
+                Some(([a, b], false)),
+                None,
+                orphan_delta,
+                config,
+                *seed,
+            )?;
+        }
         let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
         for (tag, data) in [
             (Tag::new(LFS_TYPE_CREATE, found.id, 0), &[][..]),
             (Tag::new(LFS_TYPE_DIR, found.id, name.len() as u16), name),
             (Tag::new(LFS_TYPE_DIRSTRUCT, found.id, 8), &pair[..]),
-            (Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8), &pair[..]),
         ] {
             commit.attr(io, pcache, rcache, tag.0, Source::Memory(data))?;
+        }
+        if dir.split {
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                Source::Memory(&parent_share.to_le_bytes()),
+            )?;
+        } else {
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+                Source::Memory(&pair),
+            )?;
         }
         commit.finish(io, pcache, rcache, config.disk_version)?;
         let updated = file::refresh_directory(io, rcache, &dir, config.disk_version, *seed)?;
