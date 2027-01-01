@@ -3,8 +3,10 @@
 use littlefs_rust::{
     BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
-        BlockIo, Cache, Geometry,
+        BlockIo, Cache, Geometry, admin,
+        allocator::{BlockAllocator, FilesystemTraversal, Lookahead, LookaheadAllocator},
         commit::{Commit, Source},
+        config::DISABLED,
         lifecycle::{self, ATTR_MAX, DISK_VERSION, FILE_MAX, Limits, NAME_MAX, Options},
     },
 };
@@ -498,6 +500,30 @@ fn mount_reports_pending_global_state() {
         ),
         Err(Error::Unsupported)
     );
+    assert_eq!(
+        admin::mkconsistent(&mut device, options(), &mut [0; 64], &mut [0; 64]),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        admin::size(&mut device, options(), &mut [0; 64], &mut [0; 64]),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        admin::gc(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64],
+            DISABLED,
+            &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
+            &mut FilesystemTraversal::new(DISK_VERSION)
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        admin::grow(&mut device, options(), &mut [0; 64], &mut [0; 64], 16),
+        Err(Error::Unsupported)
+    );
     assert_eq!(device.as_bytes(), before);
 }
 
@@ -534,6 +560,194 @@ fn move_recovery_is_a_noop_only_on_current_clean_filesystems() {
         Err(Error::Unsupported)
     );
     assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
+fn administration_clean_upgrade_and_growth() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(
+        admin::size(&mut device, options(), &mut [0; 64], &mut [0; 64]),
+        Ok(2)
+    );
+    assert_eq!(
+        admin::mkconsistent(&mut device, options(), &mut [0; 64], &mut [0; 64]),
+        Ok(())
+    );
+    assert_eq!(
+        admin::gc(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64],
+            0,
+            &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
+            &mut FilesystemTraversal::new(DISK_VERSION)
+        ),
+        Err(Error::Unsupported)
+    );
+    let mut bitmap = [0; 2];
+    let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+    let mut traversal = FilesystemTraversal::new(DISK_VERSION);
+    admin::gc(
+        &mut device,
+        options(),
+        &mut [0; 64],
+        &mut [0; 64],
+        DISABLED,
+        &mut lookahead,
+        &mut traversal,
+    )
+    .unwrap();
+    let root = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64])
+        .unwrap()
+        .root;
+    let mut io = BlockIo::new(&mut device, options().geometry).unwrap();
+    let mut read = [0; 64];
+    let mut cache = Cache::new(&mut read);
+    let mut allocator = LookaheadAllocator::new(&mut lookahead, traversal);
+    assert_eq!(allocator.allocate(&mut io, &mut cache, &root), Ok(2));
+    let mut bytes = device.as_bytes().to_vec();
+    bytes.extend_from_slice(&[0xff; 512 * 4]);
+    let larger = Config {
+        block_count: 20,
+        ..CFG
+    };
+    let mut device = MemoryBlockDevice::from_bytes(larger, &bytes).unwrap();
+    assert_eq!(
+        admin::grow(&mut device, options(), &mut [0; 64], &mut [0; 64], 19),
+        Err(Error::InvalidConfig)
+    );
+    admin::grow(&mut device, options(), &mut [0; 64], &mut [0; 64], 20).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.superblock.block_count, 20);
+    mounted.unmount();
+    assert_eq!(
+        admin::grow(&mut device, options(), &mut [0; 64], &mut [0; 64], 20),
+        Ok(())
+    );
+    assert_eq!(
+        admin::size(&mut device, options(), &mut [0; 64], &mut [0; 64]),
+        Ok(2)
+    );
+
+    let mut old = options();
+    old.disk_version = 0x0002_0000;
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, old, &mut [0; 64], &mut [0; 64]).unwrap();
+    let before = device.as_bytes().to_vec();
+    assert_eq!(
+        admin::mkconsistent(&mut device, options(), &mut [0; 64], &mut [0; 64]),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        admin::grow(&mut device, options(), &mut [0; 64], &mut [0; 64], 16),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
+fn grow_refuses_a_full_root_without_changing_the_image() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    let mut rcache = Cache::new(&mut read);
+    let mut pcache = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, options().geometry).unwrap();
+    loop {
+        let dir = littlefs_rust::c_port::metadata::fetch(
+            &mut io,
+            &mut rcache,
+            [0, 1],
+            DISK_VERSION,
+            &mut 0,
+        )
+        .unwrap();
+        if !dir.erased || dir.offset + 20 + 28 > CFG.block_size {
+            break;
+        }
+
+        let mut commit = Commit::append(&io, &pcache, &dir, None).unwrap();
+        commit
+            .attr(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                0x300 << 20,
+                Source::Memory(&[]),
+            )
+            .unwrap();
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, DISK_VERSION)
+            .unwrap();
+    }
+    let mut bytes = device.as_bytes().to_vec();
+    bytes.extend_from_slice(&[0xff; 512 * 4]);
+    let mut device = MemoryBlockDevice::from_bytes(
+        Config {
+            block_count: 20,
+            ..CFG
+        },
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(
+        admin::grow(&mut device, options(), &mut [0; 64], &mut [0; 64], 20),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), bytes);
+}
+
+#[test]
+fn gc_scan_errors_poison_lookahead_until_discarded() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut bitmap = [0; 2];
+    let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+    let mut failing = |_: &mut BlockIo<'_, MemoryBlockDevice>,
+                       _: &mut Cache<'_>,
+                       _: &littlefs_rust::c_port::metadata::Directory,
+                       _: &mut dyn FnMut(u32) -> Result<(), Error>|
+     -> Result<(), Error> { Err(Error::Io) };
+    assert_eq!(
+        admin::gc(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64],
+            DISABLED,
+            &mut lookahead,
+            &mut failing
+        ),
+        Err(Error::Io)
+    );
+    assert_eq!(
+        admin::gc(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64],
+            DISABLED,
+            &mut lookahead,
+            &mut FilesystemTraversal::new(DISK_VERSION)
+        ),
+        Err(Error::Corrupt)
+    );
+    lookahead.drop_window();
+    assert_eq!(
+        admin::gc(
+            &mut device,
+            options(),
+            &mut [0; 64],
+            &mut [0; 64],
+            DISABLED,
+            &mut lookahead,
+            &mut FilesystemTraversal::new(DISK_VERSION)
+        ),
+        Ok(())
+    );
 }
 
 #[test]

@@ -195,33 +195,28 @@ wear-leveling policy or a record of erase counts.
 
 ## Filesystem-administration boundary
 
-The administrative APIs intentionally stop at the primitives supported by the
-current low-level model:
+`c_port::admin` operates on a quiescent device, without open file handles or
+uncommitted allocations, using caller-provided caches. Serialize access.
 
-- `File::stat` reports a previously opened regular file's ID and size and
-  copies its name into caller storage. The buffer must fit the full name.
-- `allocator::count_live_blocks` counts the unique live-block visits from a
-  caller-provided `BlockTraversal`. The existing `ctz::traverse` walks one
-  CTZ chain, but a correct filesystem-size result additionally depends on a
-  complete directory walk over metadata pairs, directory tails, child
-  directories, and each live file chain. `FilesystemTraversal` provides such a
-  walk with caller-supplied in-flight state; its visits must be unique for
-  counting.
-- `metadata::fetch` verifies committed metadata-pair CRCs and can fall back to
-  an older valid commit. Filesystem-wide consistency repair (`lfs_fs_mkconsistent`)
-  depends on global move/orphan state and directory traversal, so this crate
-  does not claim to repair a filesystem.
-- Garbage collection depends on complete live-block discovery, relocation and
-  bad-block recovery, and mount-level metadata policy. Those lifecycle and
-  recovery operations are not implemented; the existing same-pair compaction
-  applies only to supported file mutations.
-- Growing a filesystem requires a resizable block device and mutable mounted
-  geometry. `BlockDevice::config` is immutable, so `lfs_fs_grow` is blocked
-  until that contract and its allocation/traversal state can be updated safely.
+- `size` follows the metadata tail and committed CTZ chains like C
+  `lfs_fs_size`, including repeated references but excluding orphan directory
+  references not on that list. Unlike C it rejects pending global state and
+  does not count externally held dirty or writing chains.
+- `mkconsistent` succeeds only if no recovery or superblock upgrade is pending;
+  it does not repair corruption or prove consistency.
+- `gc` supports only `config::DISABLED` compaction. It populates a caller-owned
+  lookahead using the supplied complete traversal, including any reserved
+  blocks. Other thresholds and pending recovery return `Unsupported`.
+- `grow` accepts a device whose physical block count has already increased,
+  and publishes exactly that count when the root has enough erased append
+  space. It does not compact, relocate, upgrade, shrink, or recover. Discard
+  old allocation windows after growth. On a write or verification error,
+  discard caches and remount: either old or new geometry may be durable.
 
-These limits are deliberate: allocator callbacks require callers to exclude
-every reachable block, and incomplete traversal or recovery must not be
-silently treated as safe for allocation or repair.
+`allocator::count_live_blocks` instead counts unique visits from a supplied
+traversal; it is not equivalent to C's size on multiply referenced blocks.
+These guards do not establish that an otherwise corrupt filesystem is safe to
+mutate. Filesystem-wide recovery and full C GC remain unimplemented.
 
 ## Use
 
@@ -252,8 +247,8 @@ metadata commit implementation additionally requires a metadata limit of at
 least 128 bytes and a multiple of the program size; the highest block IDs are
 reserved for cache sentinels. C's zero/default and unsigned -1 inline and GC
 threshold conventions are handled by `Options`. Block cycles and the GC
-threshold are validated only: wear leveling and filesystem GC are not
-implemented. C's compile-time default name/file/attribute limits are used.
+threshold are validated; wear leveling and GC compaction are not implemented.
+C's compile-time default name/file/attribute limits are used.
 
 Configuration resolution alone is not mount validation: block count discovery,
 full per-file handle semantics, relocation, and locking across mounted operations
