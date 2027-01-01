@@ -30,6 +30,7 @@ pub mod lifecycle;
 pub mod metadata;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod migration;
+pub mod migration_no_alloc;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod mutation;
 pub mod namespace;

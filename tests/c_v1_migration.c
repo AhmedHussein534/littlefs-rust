@@ -38,7 +38,9 @@ static int erase(const struct lfs_config *c, lfs_block_t b) {
 static int sync_device(const struct lfs_config *c) { (void)c; return 0; }
 static int check(lfs_t *lfs, const char *path, const char *expected, int size) {
     lfs_file_t file;
-    if (lfs_file_open(lfs, &file, path, LFS_O_RDONLY)) return 1;
+    unsigned char file_buffer[64];
+    struct lfs_file_config file_cfg = {.buffer = file_buffer};
+    if (lfs_file_opencfg(lfs, &file, path, LFS_O_RDONLY, &file_cfg)) return 1;
     unsigned char data[2001];
     int n = lfs_file_read(lfs, &file, data, sizeof data);
     if (n != size || lfs_file_close(lfs, &file)) return 2;

@@ -41,6 +41,8 @@ $oracles = @(
        Sources = "tests\c_v1_reader.c", "$lib\lfs_util.c" }
     @{ Name = 'v1migration'; Var = 'LFS_C_V1_MIGRATION_ORACLE'; Flags = @()
        Sources = "tests\c_v1_migration.c", "$lib\lfs_util.c" }
+    @{ Name = 'v1migration-nomalloc'; Var = 'LFS_C_V1_MIGRATION_NOALLOC_ORACLE'; Flags = @('/DLFS_NO_MALLOC')
+       Sources = "tests\c_v1_migration.c", "$lib\lfs_util.c" }
 )
 
 function Find-VcVars {

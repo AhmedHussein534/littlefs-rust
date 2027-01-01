@@ -27,7 +27,7 @@ No row claims exhaustive behavioral equivalence.
 | User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** ID-addressed get/set/remove, configured stateful or low-level opens, and managed configured read opens | C-tested creation, data and attribute sync/close, clean resync, read/write reopen, missing and padded/truncated read buffers; C reads each injected Rust program/erase/sync interruption in one synchronized data/attribute update. Rust tests additionally cover CTZ copying, capacity errors, stale directories and compaction interruptions. Buffered mounted handles retain configured attributes and publish them with dirty data. Only explicitly tracked namespace mutations are supported; full C handle lifecycle remains missing. |
 | Global state, consistency, GC, growth and size: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, `lfs_fs_size` | **Partial:** state aggregation, bounded move and half-/full-orphan recovery, state-preserving superblock upgrade, and `admin::{mkconsistent,gc,grow,size,size_with_open_files}` | C differential tests exercise move recovery, C-generated half-orphan repair, including changed successor chains and balanced state shares, full-orphan cleanup, combined move/orphan transactions, upgrades with clean or synthetic pending state, GC same-pair compaction, and growth after root compaction, including interrupted writes. `mkconsistent` upgrades first, then repairs supported moves and orphans. GC and growth preserve local MOVESTATE shares during v2.1 compaction when normalized global state is clean; tests include synthetic shares, shares produced by C rename, and interrupted writes. Registry-backed size counts dirty/writing chains, including repeated references and program-cache overlays, but relies on caller-maintained complete tracking. Half-orphans that change aggregated global state, ambiguous topology, splitting and relocation remain unsupported. |
 | Errors, limits and config: `LFS_ERR_*`, `lfs_init`, `lfs_config` | **Different/partial:** `types::{CError,Error,Config}`, `c_port::config::Options` | All v2.9 error constants have Rust counterparts, but mapping does not establish operation-level equivalence; Rust-specific errors have no invented C codes. `lfs_init` asserts invalid parameters; `Options::resolve` returns `InvalidConfig` and additionally requires a nonzero physical block count, bounded lookahead and an aligned metadata limit of at least 128 bytes. `mount_with_block_count` and `mount_managed_with_block_count` accept a separate zero configured count to detect the filesystem count. They reject disks larger than the physical device. `block_cycles` is validated and explicit relocation-aware compaction/split wrappers honor the metadata revision trigger; automatic operation-level routing remains incomplete. `admin::gc` implements a guarded compaction threshold policy. |
-| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal, reads, `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. Combined C `LFS_READONLY`/`LFS_NO_MALLOC`/`LFS_MULTIVERSION` reads the same fixture with explicit buffers, and missing file buffers fail with `NOMEM`; Rust APIs require buffers. Read-only views reject writes but do not compile them out or protect aliases. Format, mount and tested low-level writes support disk versions 0 (default), 2.0 and 2.1; C and Rust cross-read both versions and the default, with interrupted default-version upgrades tested. Some v2.0 namespace/recovery transactions remain fail-closed, so this is not full `LFS_MULTIVERSION` operation parity. `legacy` inspects v1 metadata and CTZ data; heap-backed `migration::migrate` converts a restricted set of clean or pending-move v1 images. It preflights live blocks and publishes v2 before replacing the old superblock. It preserves acyclic orphan directories and independently validated shared CTZ blocks, combining v1 splits and splitting oversized v2 directories. Cyclic or multiply parented directories, metadata/data overlap and insufficient free space fail closed; it is not full C migration parity. With `std`, `synchronized::Synchronized` serializes caller-defined complete operations, blocks reuse after any operation error until explicit successful recovery, and permanently rejects panic-poisoned state. Concurrent Rust writes and interrupted recovery are C-tested. It does not guard external aliases or provide C's lock callback ABI. |
+| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal, reads, `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. Combined C `LFS_READONLY`/`LFS_NO_MALLOC`/`LFS_MULTIVERSION` reads the same fixture with explicit buffers, and missing file buffers fail with `NOMEM`; Rust APIs require buffers. Read-only views reject writes but do not compile them out or protect aliases. Format, mount and tested low-level writes support disk versions 0 (default), 2.0 and 2.1; C and Rust cross-read both versions and the default, with interrupted default-version upgrades tested. Some v2.0 namespace/recovery transactions remain fail-closed, so this is not full `LFS_MULTIVERSION` operation parity. `legacy` inspects v1 metadata and CTZ data; `migration::migrate` and caller-scratch `migration_no_alloc::migrate` convert a restricted set of clean or pending-move v1 images. It preflights live blocks and publishes v2 before replacing the old superblock. It preserves acyclic orphan directories and independently validated shared CTZ blocks, combining v1 splits and splitting oversized v2 directories. Cyclic or multiply parented directories, metadata/data overlap and insufficient free space fail closed; it is not full C migration parity. With `std`, `synchronized::Synchronized` serializes caller-defined complete operations, blocks reuse after any operation error until explicit successful recovery, and permanently rejects panic-poisoned state. Concurrent Rust writes and interrupted recovery are C-tested. It does not guard external aliases or provide C's lock callback ABI. |
 
 ### Recovery ambiguity boundaries
 
@@ -322,7 +322,7 @@ A C callback ABI is a separate conditional goal, not implied by the Rust
 The checked-in `tests/c_v1_7_2.img` was produced by `tests/v1_fixture.c`
 compiled against the unmodified upstream littlefs v1.7.2 (`lfs.c`,
 `lfs.h`, `lfs_util.c`, `lfs_util.h`). It contains a directory and three files.
-The no-allocation test inspects raw v1 entries; it does not perform migration.
+No-allocation tests inspect raw v1 entries and migrate the image with caller-provided scratch.
 Additional guards reject invalid pair bounds, oversized on-disk geometry and
 malformed record lengths; these are not claims of C error equivalence.
 
@@ -343,7 +343,8 @@ revision cases. Optional tests also compare pending-move visibility and file dat
 
 ## Restricted v1 migration
 
-`migration::migrate` requires allocation and exclusive access. It bounds all I/O
+Both migration APIs require exclusive access. The allocation-backed `migration::migrate`
+and caller-scratch `migration_no_alloc::migrate` bound all I/O
 by the v1 superblock count, validates metadata and CTZ references, resolves
 pending moves, reserves every live block and allocates new metadata only from
 free blocks. It writes the inactive v1 superblock half last to publish v2.1,
@@ -354,8 +355,13 @@ segments. Cyclic or multiply referenced directories and metadata/data overlap
 fail closed; unlike C, two free blocks are required for every non-root segment. Shared CTZ blocks are
 reserved once but every file chain is independently checked for cycles and
 inconsistent skip pointers. Corrupt allocatable metadata blocks are retried;
-a retry can exhaust free space after changing unused blocks. Migration in
-`no-alloc` mode is not implemented.
+a retry can exhaust free space after changing unused blocks. The no-allocation
+API requires read/program caches and caller-provided `Scratch`: one byte per
+filesystem block, one `u32` per block in the longest file, one parent and
+`DirectorySlot` per logical directory, one `EntrySlot` per entry (each holds a
+255-byte name), and one `SegmentSlot` per output segment. Scratch exhaustion
+returns `NoMemory` before any writes; capacities are caller-selected and may
+exceed the buffers needed by C.
 
 The C v2.9.3 reference (`tests/c_oracle/littlefs/lfs.c`) handles these cases as
 follows:
@@ -375,6 +381,8 @@ follows:
   also fails on bad fixed superblock blocks, although its error need not match C.
 - `lfs1_mount` calls `lfs_init`; with `LFS_NO_MALLOC`, configured read, program
   and lookahead buffers allow the C migration to run without dynamic allocation.
+  The `LFS_NO_MALLOC`-compiled C oracle migrates the fixture and cross-reads
+  Rust output in the no-allocation test suite.
 
 
 After any error, discard caches and probe for a v2 mount **before** trying v1:
@@ -394,6 +402,9 @@ MSVC environment as above:
 ```powershell
 .\scripts\build-oracles.ps1
 cargo test --test legacy migration_tests
+$env:LFS_TEST_NOALLOC_MIGRATION = '1'
+cargo test --test legacy migration_tests
+cargo test --no-default-features --features no-alloc --test no_alloc_modes
 ```
 
 This is not a full implementation of C `lfs_migrate`.

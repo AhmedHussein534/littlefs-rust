@@ -11,6 +11,35 @@ mod migration_tests {
         process::{Command, Stdio},
     };
 
+    fn migrate<D: BlockDevice>(
+        device: &mut D,
+        options: Options,
+        read: &mut [u8],
+        prog: &mut [u8],
+    ) -> littlefs_rust::Result<()> {
+        if std::env::var_os("LFS_TEST_NOALLOC_MIGRATION").is_none() {
+            return migration::migrate(device, options, read, prog);
+        }
+        use littlefs_rust::c_port::migration_no_alloc::{
+            self, DirectorySlot, EntrySlot, Scratch, SegmentSlot,
+        };
+        let mut blocks = [0; 32];
+        let mut chain = [0; 32];
+        let mut parents = [0; 32];
+        let mut directories = [DirectorySlot::empty(); 32];
+        let mut entries = [EntrySlot::empty(); 64];
+        let mut segments = [SegmentSlot::empty(); 32];
+        let mut scratch = Scratch {
+            blocks: &mut blocks,
+            chain: &mut chain,
+            parents: &mut parents,
+            directories: &mut directories,
+            entries: &mut entries,
+            segments: &mut segments,
+        };
+        migration_no_alloc::migrate(device, options, read, prog, &mut scratch)
+    }
+
     fn options() -> Options {
         Options {
             geometry: GEOMETRY,
@@ -116,7 +145,7 @@ mod migration_tests {
     fn migration_interoperates_with_c() {
         let mut image = *include_bytes!("c_v1_7_2.img");
         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         verify_v2(&mut image);
         assert!(with_io(&mut image, |io, cache| legacy::mount(io, cache)).is_err());
         if oracle(&image, "check").is_some() {
@@ -195,7 +224,7 @@ mod migration_tests {
             fail: usize::MAX,
             mode: 0,
         };
-        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         let calls = complete.call;
         for mode in 0..3 {
             for cut in 0..calls {
@@ -207,7 +236,7 @@ mod migration_tests {
                     mode,
                 };
                 assert!(
-                    migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err(),
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err(),
                     "cut {cut}"
                 );
                 let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
@@ -218,7 +247,7 @@ mod migration_tests {
                 } else {
                     verify_v1(&mut image);
                     let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-                    migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
                     verify_v2(&mut image);
                 }
             }
@@ -234,7 +263,7 @@ mod migration_tests {
             }
             let input = image;
             let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
             let command = if duplicate { "check-move" } else { "check" };
             if duplicate {
                 let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
@@ -270,7 +299,7 @@ mod migration_tests {
         let original = corrupt;
         let mut dev = SliceBlockDevice::new(CFG, &mut corrupt).unwrap();
         assert_eq!(
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
             Err(Error::Corrupt)
         );
         assert_eq!(corrupt, original);
@@ -308,7 +337,7 @@ mod migration_tests {
             }
             let mut image = input;
             let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
             verify_shared_v2(&mut image, large);
             let command = if large {
                 "check-shared-large"
@@ -327,7 +356,7 @@ mod migration_tests {
                 fail: usize::MAX,
                 mode: 0,
             };
-            migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+            migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
             let calls = complete.call;
             for mode in 0..3 {
                 for cut in 0..calls {
@@ -338,10 +367,7 @@ mod migration_tests {
                         fail: cut,
                         mode,
                     };
-                    assert!(
-                        migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64])
-                            .is_err()
-                    );
+                    assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
                     let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
                     if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
                         with_io(&mut image, |io, cache| {
@@ -362,8 +388,7 @@ mod migration_tests {
                             }
                         });
                         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-                        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64])
-                            .unwrap();
+                        migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
                     }
                     verify_shared_v2(&mut image, large);
                     oracle(&image, command);
@@ -385,7 +410,7 @@ mod migration_tests {
             let original = image;
             let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
             assert_eq!(
-                migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+                migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
                 Err(Error::Corrupt)
             );
             assert_eq!(image, original);
@@ -441,7 +466,7 @@ mod migration_tests {
         let input = orphan_fixture();
         let mut image = input;
         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         verify_orphan(&mut image);
         if oracle(&image, "check-orphan").is_some() {
             let mut c_image = oracle(&input, "migrate").unwrap();
@@ -455,7 +480,7 @@ mod migration_tests {
             fail: usize::MAX,
             mode: 0,
         };
-        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         let calls = complete.call;
         for mode in 0..3 {
             for cut in 0..calls {
@@ -466,9 +491,7 @@ mod migration_tests {
                     fail: cut,
                     mode,
                 };
-                assert!(
-                    migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err()
-                );
+                assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
                 let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
                 if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
                     with_io(&mut image, |io, cache| {
@@ -481,7 +504,7 @@ mod migration_tests {
                         assert_eq!(&data[..n], b"nested");
                     });
                     let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-                    migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
                 }
                 verify_orphan(&mut image);
                 oracle(&image, "check-orphan");
@@ -499,7 +522,7 @@ mod migration_tests {
         let original = image;
         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
         assert_eq!(
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
             Err(Error::Unsupported)
         );
         assert_eq!(image, original);
@@ -529,7 +552,7 @@ mod migration_tests {
         let input = split_fixture();
         let mut image = input;
         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         verify_v2(&mut image);
         if oracle(&image, "check").is_some() {
             let mut larger = [0xffu8; 32 * 512];
@@ -549,7 +572,7 @@ mod migration_tests {
             fail: usize::MAX,
             mode: 0,
         };
-        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         let calls = complete.call;
         for mode in 0..3 {
             for cut in 0..calls {
@@ -560,9 +583,7 @@ mod migration_tests {
                     fail: cut,
                     mode,
                 };
-                assert!(
-                    migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err()
-                );
+                assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
                 let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
                 if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
                     with_io(&mut image, |io, cache| {
@@ -578,7 +599,7 @@ mod migration_tests {
                         assert_eq!(&data[..n], b"v1-data");
                     });
                     let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-                    migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
                 }
                 verify_v2(&mut image);
                 oracle(&image, "check");
@@ -638,7 +659,7 @@ mod migration_tests {
         };
         let mut image = input;
         let mut dev = SliceBlockDevice::new(cfg, &mut image).unwrap();
-        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         let root = lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64])
             .unwrap()
             .root;
@@ -656,7 +677,7 @@ mod migration_tests {
             fail: usize::MAX,
             mode: 0,
         };
-        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         let calls = complete.call;
         for mode in 0..3 {
             for cut in 0..calls {
@@ -667,9 +688,7 @@ mod migration_tests {
                     fail: cut,
                     mode,
                 };
-                assert!(
-                    migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err()
-                );
+                assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
                 let mut dev = SliceBlockDevice::new(cfg, &mut image).unwrap();
                 if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
                     let mut io = BlockIo::new(&mut dev, GEOMETRY).unwrap();
@@ -687,7 +706,7 @@ mod migration_tests {
                     }
                     assert_eq!(count, 28);
                     drop(io);
-                    migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
                 }
                 verify_many(&mut image);
                 oracle(&image, "check-many");
@@ -741,7 +760,7 @@ mod migration_tests {
         };
         let mut image = input;
         let mut dev = SliceBlockDevice::new(cfg, &mut image).unwrap();
-        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         verify_child_many(&mut image);
         if oracle(&image, "check-child-many").is_some() {
             let mut c_image = oracle(&input, "migrate").unwrap();
@@ -755,7 +774,7 @@ mod migration_tests {
             fail: usize::MAX,
             mode: 0,
         };
-        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         let calls = complete.call;
         for mode in 0..3 {
             for cut in 0..calls {
@@ -766,9 +785,7 @@ mod migration_tests {
                     fail: cut,
                     mode,
                 };
-                assert!(
-                    migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err()
-                );
+                assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
                 let mut dev = SliceBlockDevice::new(cfg, &mut image).unwrap();
                 if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
                     let mut io = BlockIo::new(&mut dev, GEOMETRY).unwrap();
@@ -790,7 +807,7 @@ mod migration_tests {
                     }
                     assert_eq!(count, 26);
                     drop(io);
-                    migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                    migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
                 }
                 verify_child_many(&mut image);
                 oracle(&image, "check-child-many");
@@ -810,7 +827,7 @@ mod migration_tests {
         let original = image;
         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
         assert_eq!(
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
             Err(Error::NoSpace)
         );
         assert_eq!(image, original);
@@ -925,7 +942,7 @@ mod migration_tests {
                 mask,
                 operation,
             };
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
             verify_many(&mut image);
             oracle(&image, "check-many");
         }
@@ -973,7 +990,7 @@ mod migration_tests {
             mask: 1 << 14,
             operation: 1,
         };
-        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
         let calls = complete.inner.call;
         for mode in 0..3 {
             for cut in 0..calls {
@@ -988,9 +1005,7 @@ mod migration_tests {
                     mask: 1 << 14,
                     operation: 1,
                 };
-                assert!(
-                    migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err()
-                );
+                assert!(migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err());
                 let cfg = Config {
                     block_size: 512,
                     block_count: 32,
@@ -1022,7 +1037,7 @@ mod migration_tests {
                         mask: 1 << 14,
                         operation: 1,
                     };
-                    migration::migrate(&mut retry, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                    migrate(&mut retry, options(), &mut [0; 64], &mut [0; 64]).unwrap();
                 }
                 verify_many(&mut image);
                 oracle(&image, "check-many");
@@ -1049,7 +1064,7 @@ mod migration_tests {
                 operation,
             };
             assert_eq!(
-                migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+                migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
                 Err(expected)
             );
             verify_v1(&mut image);
@@ -1064,7 +1079,7 @@ mod migration_tests {
         let original = no_space;
         let mut dev = SliceBlockDevice::new(CFG, &mut no_space).unwrap();
         assert_eq!(
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
             Err(Error::NoSpace)
         );
         assert_eq!(no_space, original);
@@ -1074,7 +1089,7 @@ mod migration_tests {
         let original = split;
         let mut dev = SliceBlockDevice::new(CFG, &mut split).unwrap();
         assert_eq!(
-            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
             Err(Error::Corrupt)
         );
         assert_eq!(split, original);
