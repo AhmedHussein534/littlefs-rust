@@ -396,6 +396,47 @@ pub fn has_user_attributes<D: BlockDevice>(
     }
 }
 
+/// Reject extension tags that the bounded compactor cannot preserve.
+pub(super) fn validate_recovery_compaction<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+) -> Result<()> {
+    let mut off = 0usize;
+    let mut previous = Tag(u32::MAX);
+    loop {
+        off = off.checked_add(previous.dsize()?).ok_or(Error::Corrupt)?;
+        if off == directory.offset {
+            return Ok(());
+        }
+        if off > directory.offset || directory.offset > io.device.config().block_size {
+            return Err(Error::Corrupt);
+        }
+        let mut raw = [0; 4];
+        io.read(None, rcache, 4, directory.pair[0], off, &mut raw)?;
+        let tag = Tag(u32::from_be_bytes(raw) ^ previous.0);
+        if !tag.is_valid()
+            || off
+                .checked_add(tag.dsize()?)
+                .is_none_or(|end| end > directory.offset)
+        {
+            return Err(Error::Corrupt);
+        }
+        if !matches!(
+            tag.type3(),
+            0x001 | 0x002 | 0x0ff | 0x200..=0x202 | 0x300..=0x3ff
+                | 0x401 | 0x4ff | 0x5ff | 0x600 | 0x601 | 0x7ff
+        ) && !tag.is_ccrc()
+        {
+            return Err(Error::Unsupported);
+        }
+        previous = tag;
+        if tag.is_ccrc() {
+            previous.0 ^= ((tag.type3() as u32) & 1) << 31;
+        }
+    }
+}
+
 /// Fetches the latest valid commit from a metadata pair without heap storage.
 ///
 /// This implements the no-match `lfs_dir_fetch` case, not `lfs_dir_fetchmatch`.

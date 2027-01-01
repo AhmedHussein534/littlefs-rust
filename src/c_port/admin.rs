@@ -14,6 +14,7 @@ use super::{
     ctz, file,
     lifecycle::{self, Options},
     metadata::{self, GlobalState, Query},
+    recovery,
 };
 use crate::{
     BlockDevice,
@@ -110,8 +111,9 @@ pub fn size<D: BlockDevice>(
     )
 }
 
-/// Succeeds only when no recovery or superblock upgrade is required.
-/// Pending recovery is not performed.
+/// Repair a supported pending move or upgrade a clean old superblock.
+/// Orphans, relocation, and simultaneous upgrade and pending state remain
+/// unsupported. On any error, remount before retrying.
 pub fn mkconsistent<D: BlockDevice>(
     device: &mut D,
     options: Options,
@@ -119,11 +121,16 @@ pub fn mkconsistent<D: BlockDevice>(
     prog: &mut [u8],
 ) -> Result<()> {
     let mounted = lifecycle::mount(device, options, read, prog)?;
-    mounted.global_state.require_no_pending_state()?;
     if mounted.needs_superblock_upgrade {
-        return Err(Error::Unsupported);
+        mounted.global_state.require_no_pending_state()?;
+        mounted.unmount();
+        return recovery::upgrade_superblock(device, options, read, prog);
     }
-    Ok(())
+    if mounted.global_state == GlobalState::default() {
+        return Ok(());
+    }
+    mounted.unmount();
+    recovery::recover_move(device, options, read, prog)
 }
 
 /// Populate the lookahead window as C GC does with compaction disabled.

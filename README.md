@@ -70,8 +70,8 @@ including zero shares, and does not process global-state deltas.
 Automatic splitting during a mutation, C's split-size policy, dropping empty
 segments, directory removal, replacement or cross-pair rename, metadata
 relocation, and production firmware integration are not yet part of this crate. Mount does not perform
-orphan or move recovery or upgrade older superblocks. A separate bounded
-move-recovery primitive is described below. The lifecycle handle does not
+orphan or move recovery or upgrade older superblocks. Separate bounded
+recovery primitives are described below. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
 live-block traversal first.
@@ -166,14 +166,19 @@ either the old or the new commit durable, so callers must not assume rollback.
 `c_port::recovery::recover_move` remounts and aggregates the entire tail chain,
 then completes a pending cross-directory move only on disk v2.1, when there are no other
 pending state bits or superblock upgrade, the source pair is an exact,
-unambiguous chain member, and its metadata tail can be appended. It atomically
-commits the source deletion and the XOR-adjusted MOVESTATE share. It does not
-compact, relocate, repair orphans, or establish general consistency. If a
-commit is interrupted, discard caches and remount; a torn append may require C
-littlefs recovery because this function does not compact. An error from sync
-can mean either outcome. Disk v2.0 lacks the forward CRC used to verify an
-erased append tail after interruption. No other writers may access the device
-during recovery.
+unambiguous chain member. It atomically commits the source deletion and the
+XOR-adjusted MOVESTATE share, compacting into the other half when the tail is
+dirty or full. Compaction rejects unknown extension tags; it does not relocate,
+repair orphans, or establish general consistency. If a commit is interrupted,
+discard caches and remount before retrying. An error from sync can mean either
+outcome. Disk v2.0 lacks the forward CRC used to verify an erased append tail
+after interruption. No other writers may access the device during recovery.
+
+`recovery::upgrade_superblock` upgrades a clean older filesystem by compacting
+the root into its other half. It preserves supported entries, attributes and
+global-state shares, and rejects pending state and unknown extension tags.
+Interrupted upgrades may be retried after remount. It does not relocate bad
+blocks or repair orphans.
 
 `require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem
@@ -213,8 +218,8 @@ uncommitted allocations, using caller-provided caches. Serialize access.
   `lfs_fs_size`, including repeated references but excluding orphan directory
   references not on that list. Unlike C it rejects pending global state and
   does not count externally held dirty or writing chains.
-- `mkconsistent` succeeds only if no recovery or superblock upgrade is pending;
-  it does not repair corruption or prove consistency.
+- `mkconsistent` performs the bounded move recovery and clean superblock
+  upgrade above; it rejects orphan state and does not prove consistency.
 - `gc` supports only `config::DISABLED` compaction. It populates a caller-owned
   lookahead using the supplied complete traversal, including any reserved
   blocks. Other thresholds and pending recovery return `Unsupported`.

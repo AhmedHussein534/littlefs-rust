@@ -563,6 +563,42 @@ fn move_recovery_is_a_noop_only_on_current_clean_filesystems() {
 }
 
 #[test]
+fn upgrade_rejects_extension_tags_before_erasing() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    let mut old = options();
+    old.disk_version = 0x0002_0000;
+    lifecycle::format(&mut device, old, &mut [0; 64], &mut [0; 64]).unwrap();
+    let root = lifecycle::mount(&mut device, old, &mut [0; 64], &mut [0; 64])
+        .unwrap()
+        .root;
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, old.geometry).unwrap();
+    let mut commit = Commit::append(&io, &pc, &root, None).unwrap();
+    commit
+        .attr(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            (0x701 << 20) | 1,
+            Source::Memory(b"x"),
+        )
+        .unwrap();
+    commit
+        .finish(&mut io, &mut pc, &mut rc, old.disk_version)
+        .unwrap();
+    drop(io);
+    let before = device.as_bytes().to_vec();
+    assert_eq!(
+        admin::mkconsistent(&mut device, options(), &mut [0; 64], &mut [0; 64]),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
 fn administration_clean_upgrade_and_growth() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
@@ -637,14 +673,14 @@ fn administration_clean_upgrade_and_growth() {
     lifecycle::format(&mut device, old, &mut [0; 64], &mut [0; 64]).unwrap();
     let before = device.as_bytes().to_vec();
     assert_eq!(
-        admin::mkconsistent(&mut device, options(), &mut [0; 64], &mut [0; 64]),
-        Err(Error::Unsupported)
-    );
-    assert_eq!(
         admin::grow(&mut device, options(), &mut [0; 64], &mut [0; 64], 16),
         Err(Error::Unsupported)
     );
     assert_eq!(device.as_bytes(), before);
+    admin::mkconsistent(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.superblock.version, DISK_VERSION);
+    assert!(!mounted.needs_superblock_upgrade);
 }
 
 #[test]

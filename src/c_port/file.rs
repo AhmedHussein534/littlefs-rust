@@ -1110,6 +1110,25 @@ pub(super) fn compact_directory<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
 ) -> Result<Directory> {
+    compact_directory_inner(io, pcache, rcache, directory, global, config, seed, None)
+}
+
+pub(super) struct RecoveryCompaction {
+    pub delete_id: Option<u16>,
+    pub share: GlobalState,
+    pub superblock: Option<[u8; 24]>,
+}
+
+pub(super) fn compact_directory_inner<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    config: FileConfig,
+    seed: u32,
+    recovery: Option<RecoveryCompaction>,
+) -> Result<Directory> {
     if directory.pair[0] == directory.pair[1] {
         return Err(Error::Corrupt);
     }
@@ -1118,10 +1137,18 @@ pub(super) fn compact_directory<D: BlockDevice>(
     {
         return Err(Error::Corrupt);
     }
-    match find_attribute(io, rcache, directory, global, LFS_TYPE_MOVESTATE, 0x3ff) {
-        Ok(_) => return Err(Error::Unsupported),
-        Err(Error::NotFound) => {}
-        Err(error) => return Err(error),
+    if recovery.is_none() {
+        match find_attribute(io, rcache, directory, global, LFS_TYPE_MOVESTATE, 0x3ff) {
+            Ok(_) => return Err(Error::Unsupported),
+            Err(Error::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    } else {
+        metadata::validate_recovery_compaction(io, rcache, directory)?;
+    }
+    let delete_id = recovery.as_ref().and_then(|r| r.delete_id);
+    if delete_id.is_some_and(|id| id >= directory.count) {
+        return Err(Error::Corrupt);
     }
     let has_user_attributes = metadata::has_user_attributes(io, rcache, directory)?;
     let target = directory.pair[1];
@@ -1135,6 +1162,9 @@ pub(super) fn compact_directory<D: BlockDevice>(
     )?;
 
     for id in 0..directory.count {
+        if delete_id == Some(id) {
+            continue;
+        }
         let superblock = if id == 0 {
             find_attribute(io, rcache, directory, global, LFS_TYPE_SUPERBLOCK, id)
         } else {
@@ -1153,10 +1183,28 @@ pub(super) fn compact_directory<D: BlockDevice>(
             }
             Err(error) => return Err(error),
         };
-        copy_attribute(io, pcache, rcache, &mut commit, name)?;
+        let shift = delete_id.is_some_and(|deleted| id > deleted);
+        copy_compacted_attribute(io, pcache, rcache, &mut commit, name, shift)?;
 
         let structure = find_struct(io, rcache, directory, global, id)?;
-        copy_attribute(io, pcache, rcache, &mut commit, structure)?;
+        let replacement = recovery.as_ref().and_then(|r| r.superblock.as_ref());
+        if let (0, Some(superblock)) = (id, replacement) {
+            if Tag(name.tag).type3() != LFS_TYPE_SUPERBLOCK
+                || Tag(structure.tag).type3() != LFS_TYPE_INLINESTRUCT
+                || structure.size != 24
+            {
+                return Err(Error::Corrupt);
+            }
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(LFS_TYPE_INLINESTRUCT, 0, 24).0,
+                Source::Memory(superblock),
+            )?;
+        } else {
+            copy_compacted_attribute(io, pcache, rcache, &mut commit, structure, shift)?;
+        }
 
         if has_user_attributes {
             for attr_type in 0..=u8::MAX {
@@ -1172,11 +1220,25 @@ pub(super) fn compact_directory<D: BlockDevice>(
                         offset: 0,
                     },
                 ) {
-                    Ok(attribute) => copy_attribute(io, pcache, rcache, &mut commit, attribute)?,
+                    Ok(attribute) => {
+                        copy_compacted_attribute(io, pcache, rcache, &mut commit, attribute, shift)?
+                    }
                     Err(Error::NotFound) => {}
                     Err(error) => return Err(error),
                 }
             }
+        }
+    }
+
+    if let Some(recovery) = recovery {
+        if recovery.share != GlobalState::default() {
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                Source::Memory(&recovery.share.to_le_bytes()),
+            )?;
         }
     }
 
@@ -1211,6 +1273,20 @@ pub(super) fn compact_directory<D: BlockDevice>(
         config.disk_version,
         &mut verification_seed,
     )
+}
+
+fn copy_compacted_attribute<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    commit: &mut Commit,
+    mut attribute: metadata::LocatedTag,
+    shift: bool,
+) -> Result<()> {
+    if shift {
+        attribute.tag -= 1 << 10;
+    }
+    copy_attribute(io, pcache, rcache, commit, attribute)
 }
 
 fn find_attribute<D: BlockDevice>(

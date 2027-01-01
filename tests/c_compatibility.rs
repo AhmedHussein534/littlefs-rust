@@ -239,18 +239,241 @@ fn c_interrupted_move_and_rust_recovery_survive_commit_cuts() {
             if state == GlobalState::default() {
                 verify_recovered_namespace(device.device.as_bytes());
             } else {
-                let before_retry = device.device.as_bytes().to_vec();
-                match recovery::recover_move(
+                recovery::recover_move(
                     &mut device.device,
                     recovery_options(),
                     &mut [0; 128],
                     &mut [0; 128],
-                ) {
-                    Ok(()) => verify_recovered_namespace(device.device.as_bytes()),
-                    Err(Error::Unsupported) => assert_eq!(device.device.as_bytes(), before_retry),
-                    result => panic!("retry cut {cut}, torn {torn}: {result:?}"),
-                }
+                )
+                .unwrap();
+                verify_recovered_namespace(device.device.as_bytes());
             }
+        }
+    }
+}
+
+#[test]
+fn move_recovery_compacts_dirty_tail_and_preserves_shifted_entries() {
+    let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let setup = oracle("write", Some("/src/z"), &setup, b"still here");
+    let setup = oracle("setattr", Some("/src/z"), &setup, b"metadata");
+    let fixture = (0..40)
+        .find_map(|cut| {
+            let image = oracle("move-cut", Some(&cut.to_string()), &setup, &[]);
+            let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+            if mounted_state(&mut device).has_move() {
+                Some(image)
+            } else {
+                None
+            }
+        })
+        .expect("C rename did not produce an interrupted move");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap();
+    let state = mounted_state(&mut device);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let mut cache = Cache::new(&mut read);
+    let dir = metadata::fetch(
+        &mut io,
+        &mut cache,
+        state.pair,
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    assert!(dir.erased && dir.offset + GEOMETRY.prog_size <= CONFIG.block_size);
+    drop(io);
+    device.prog(dir.pair[0], dir.offset, &[0; 16]).unwrap();
+    let dirty = device.as_bytes().to_vec();
+    let mut complete = RecoveryCut {
+        device,
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    admin::mkconsistent(
+        &mut complete,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    assert!(complete.operations >= 3);
+    verify_recovered_namespace(complete.device.as_bytes());
+    assert_eq!(
+        oracle("read", Some("/src/z"), complete.device.as_bytes(), &[]),
+        b"still here"
+    );
+    assert_eq!(
+        oracle("getattr", Some("/src/z"), complete.device.as_bytes(), &[]),
+        b"metadata"
+    );
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &dirty).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert_eq!(
+                admin::mkconsistent(
+                    &mut failed,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128]
+                ),
+                Err(Error::Io)
+            );
+            let c_repaired = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+            verify_recovered_namespace(&c_repaired);
+            assert_eq!(
+                oracle("read", Some("/src/z"), &c_repaired, &[]),
+                b"still here"
+            );
+            admin::mkconsistent(
+                &mut failed.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            verify_recovered_namespace(failed.device.as_bytes());
+            assert_eq!(
+                oracle("read", Some("/src/z"), failed.device.as_bytes(), &[]),
+                b"still here"
+            );
+            assert_eq!(
+                oracle("getattr", Some("/src/z"), failed.device.as_bytes(), &[]),
+                b"metadata"
+            );
+        }
+    }
+}
+
+#[test]
+fn clean_superblock_upgrade_survives_interrupted_compaction() {
+    let mut old = recovery_options();
+    old.disk_version = 0x0002_0000;
+    old.limits.name_max = 42;
+    let mut base = MemoryBlockDevice::new_erased(CONFIG).unwrap();
+    lifecycle::format(&mut base, old, &mut [0; 128], &mut [0; 128]).unwrap();
+    {
+        let mounted = lifecycle::mount(&mut base, old, &mut [0; 128], &mut [0; 128]).unwrap();
+        let root = mounted.root;
+        let mut io = BlockIo::new(mounted.unmount(), GEOMETRY).unwrap();
+        let mut read = [0; 128];
+        let mut prog = [0; 128];
+        let mut rc = Cache::new(&mut read);
+        let mut pc = Cache::new(&mut prog);
+        let mut config = FILE_CONFIG;
+        config.disk_version = old.disk_version;
+        config.name_max = 42;
+        File::create(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &root,
+            b"old-file",
+            b"old data",
+            &mut [0; 128],
+            config,
+            0,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+    }
+    let image = base.as_bytes().to_vec();
+    let mut complete = RecoveryCut {
+        device: base,
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    admin::mkconsistent(
+        &mut complete,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    let mounted = lifecycle::mount(
+        &mut complete.device,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    assert_eq!(mounted.superblock.version, FILE_CONFIG.disk_version);
+    assert_eq!(mounted.limits.name_max, 42);
+    assert!(!mounted.needs_superblock_upgrade);
+    mounted.unmount();
+    assert_eq!(
+        oracle("size", Some("-"), complete.device.as_bytes(), &[]),
+        2u32.to_le_bytes()
+    );
+    assert_eq!(
+        oracle("read", Some("old-file"), complete.device.as_bytes(), &[]),
+        b"old data"
+    );
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert_eq!(
+                admin::mkconsistent(
+                    &mut failed,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128]
+                ),
+                Err(Error::Io)
+            );
+            let mounted = lifecycle::mount(
+                &mut failed.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert!(
+                mounted.superblock.version == old.disk_version
+                    || mounted.superblock.version == FILE_CONFIG.disk_version
+            );
+            assert_eq!(mounted.limits.name_max, 42);
+            mounted.unmount();
+            assert_eq!(
+                oracle("size", Some("-"), failed.device.as_bytes(), &[]),
+                2u32.to_le_bytes()
+            );
+            assert_eq!(
+                oracle("read", Some("old-file"), failed.device.as_bytes(), &[]),
+                b"old data"
+            );
+            admin::mkconsistent(
+                &mut failed.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            let mounted = lifecycle::mount(
+                &mut failed.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert!(!mounted.needs_superblock_upgrade);
+            mounted.unmount();
+            assert_eq!(
+                oracle("read", Some("old-file"), failed.device.as_bytes(), &[]),
+                b"old data"
+            );
         }
     }
 }
@@ -329,6 +552,12 @@ fn move_recovery_preserves_existing_source_global_share() {
         oracle("read", Some("/dst/tmp"), device.as_bytes(), &[]),
         b""
     );
+    let mut dirty = MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap();
+    assert!(dir.erased && dir.offset + GEOMETRY.prog_size <= CONFIG.block_size);
+    dirty.prog(dir.pair[0], dir.offset, &[0; 16]).unwrap();
+    recovery::recover_move(&mut dirty, recovery_options(), &mut [0; 128], &mut [0; 128]).unwrap();
+    verify_recovered_namespace(dirty.as_bytes());
+    assert_eq!(oracle("read", Some("/dst/tmp"), dirty.as_bytes(), &[]), b"");
 }
 
 #[test]

@@ -233,6 +233,9 @@ int main(int argc, char **argv) {
             if (lfs_remove(&lfs, argv[2]) < 0) return 17;
         } else if (!strcmp(argv[1], "rename")) {
             if (lfs_rename(&lfs, argv[2], argv[3]) < 0) return 18;
+        } else if (!strcmp(argv[1], "setattr")) {
+            size_t n = fread(data, 1, sizeof(data), stdin);
+            if (!feof(stdin) || lfs_setattr(&lfs, argv[2], 7, data, (lfs_size_t)n) < 0) return 21;
         } else if (!strcmp(argv[1], "getattr")) {
             lfs_ssize_t n = lfs_getattr(&lfs, argv[2], 7, data, sizeof(data));
             if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 21;
