@@ -607,6 +607,98 @@ fn c_gc_and_growth_preserve_cancelled_local_shares_through_interruptions() {
     );
 }
 
+fn tail_shares(device: &mut MemoryBlockDevice) -> Vec<([u32; 2], GlobalState)> {
+    let mut result = Vec::new();
+    let mut io = BlockIo::new(device, GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pair = [0, 1];
+    while pair != [u32::MAX; 2] {
+        let dir =
+            metadata::fetch(&mut io, &mut rc, pair, FILE_CONFIG.disk_version, &mut 0).unwrap();
+        let mut share = GlobalState::default();
+        metadata::xor_global_state(&mut io, &mut rc, &dir, &mut share).unwrap();
+        result.push((pair, share));
+        pair = dir.tail;
+    }
+    result
+}
+
+#[test]
+fn c_gc_preserves_shares_created_by_completed_rename() {
+    let setup = oracle("shared-setup", Some("-1"), &c_format(), &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &setup).unwrap();
+    let shares = tail_shares(&mut device);
+    assert!(
+        shares
+            .iter()
+            .filter(|(_, share)| *share != GlobalState::default())
+            .count()
+            >= 2
+    );
+    assert_eq!(mounted_state(&mut device), GlobalState::default());
+    for (pair, _) in &shares {
+        fill_pair_tail(&mut device, *pair, 464);
+    }
+    let fixture = device.as_bytes().to_vec();
+    let c_gc = oracle("gc-auto", Some("-"), &fixture, &[]);
+    let mut c_device = MemoryBlockDevice::from_bytes(CONFIG, &c_gc).unwrap();
+    assert_eq!(tail_shares(&mut c_device), shares);
+    let mut complete = RecoveryCut {
+        device,
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    admin::gc(
+        &mut complete,
+        admin_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        0,
+        &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
+        &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
+    )
+    .unwrap();
+    assert_eq!(tail_shares(&mut complete.device), shares);
+    assert_eq!(
+        oracle("size", Some("-"), complete.device.as_bytes(), &[]),
+        oracle("size", Some("-"), &c_gc, &[])
+    );
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert_eq!(
+                admin::gc(
+                    &mut device,
+                    admin_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                    0,
+                    &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
+                    &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
+                ),
+                Err(Error::Io)
+            );
+            assert_eq!(tail_shares(&mut device.device), shares);
+            assert_eq!(mounted_state(&mut device.device), GlobalState::default());
+            assert_eq!(
+                oracle("read", Some("/src/file"), device.device.as_bytes(), &[]),
+                b"move data"
+            );
+            assert_eq!(
+                oracle("read", Some("/dst/tmp"), device.device.as_bytes(), &[]),
+                b""
+            );
+        }
+    }
+}
+
 #[test]
 fn move_recovery_compacts_dirty_tail_and_preserves_shifted_entries() {
     let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
