@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub mod allocator;
+pub mod attributes;
 pub mod commit;
 pub mod ctz;
 pub mod file;

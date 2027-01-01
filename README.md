@@ -15,6 +15,7 @@ default `std` feature also provides a file-backed block device.
 - Caller-owned caches and geometry, plus lookahead allocation primitives.
 - File open, read, create, replace, append, write-at, truncate, and remove.
 - Same-pair metadata compaction for supported file mutations.
+- User-attribute get, set, remove, and read-open loading by metadata entry ID.
 
 Directory splitting, relocation/bad-block recovery, filesystem-wide live-block
 traversal, path namespace support, and firmware integration are not yet part of
@@ -33,6 +34,26 @@ The low-level API is exposed from `littlefs_rust::c_port`. Applications provide
 their own block device, read/program caches, geometry, and allocation policy.
 `Config`, `BlockDevice`, `MemoryBlockDevice`, and `Error` are re-exported at the
 crate root.
+
+### User-attribute boundaries
+
+`c_port::attributes` operates on a fetched metadata pair and entry ID, not a
+path. The caller must resolve paths, supply the current global move state and
+the mounted filesystem's `attr_max` (at most 1022), and use the returned
+directory after a mutation. Root attributes use the root pair's superblock
+entry ID 0. Missing entries return `NotFound`; missing attributes return
+`NoAttribute`. Reads return the stored length, truncate to the supplied
+buffer and configured limit, and zero-pad the copied region.
+
+`open_read` loads attributes for an existing file, leaving buffers for missing
+attributes unchanged. Writable file-open attributes are **not implemented**:
+this prototype has no open-handle sync/close lifecycle to atomically commit
+attributes with file data. Separate `set` calls do not provide that guarantee.
+Callers must coordinate open handles and refresh IDs after namespace changes.
+Compaction preserves existing attributes but cannot split or relocate metadata
+pairs, and may return `NoSpace` even when a replacement would fit after
+discarding the old value. After mutation errors, discard the program cache and
+refetch the pair before further writes.
 
 ## Validation
 

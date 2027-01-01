@@ -618,7 +618,7 @@ fn publish<D: BlockDevice>(
     Ok((updated, file))
 }
 
-fn compact_directory<D: BlockDevice>(
+pub(super) fn compact_directory<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
     rcache: &mut Cache<'_>,
@@ -792,7 +792,7 @@ fn copy_attribute<D: BlockDevice>(
     )
 }
 
-fn metadata_capacity(limit: usize, offset: usize, disk_version: u32) -> usize {
+pub(super) fn metadata_capacity(limit: usize, offset: usize, disk_version: u32) -> usize {
     let reserve = if disk_version > 0x0002_0000 { 20 } else { 8 };
     limit
         .checked_sub(reserve)
@@ -800,7 +800,7 @@ fn metadata_capacity(limit: usize, offset: usize, disk_version: u32) -> usize {
         .unwrap_or(0)
 }
 
-fn refresh_directory<D: BlockDevice>(
+pub(super) fn refresh_directory<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     rcache: &mut Cache<'_>,
     directory: &Directory,
