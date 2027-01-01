@@ -5270,6 +5270,146 @@ fn automatic_split_create<D: BlockDevice>(device: &mut D) -> littlefs_rust::type
     Ok(())
 }
 
+fn tracked_automatic_split_create<D: BlockDevice>(
+    device: &mut D,
+    count: usize,
+    name: &[u8],
+    config: FileConfig,
+) -> littlefs_rust::types::Result<littlefs_rust::c_port::open_files::AutomaticChanges> {
+    use littlefs_rust::c_port::open_files::{FileSlot, Registry, ReservationSlot};
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: config.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let root = metadata::fetch(&mut io, &mut rc, [0, 1], config.disk_version, &mut 0)?;
+    let names = (0..count)
+        .map(|i| format!("entry-{i:02}"))
+        .collect::<Vec<_>>();
+    let identities = names
+        .iter()
+        .map(|name| identity_for_path(&ns, &mut io, &mut rc, name.as_bytes()))
+        .collect::<Vec<_>>();
+    let mut slots = [const { FileSlot::empty() }; 10];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut buffers = [[0; 128]; 10];
+    let mut registry = Registry::new(&mut slots, &mut reservations, 64, 1)?;
+    let handles = buffers
+        .iter_mut()
+        .zip(identities)
+        .map(|(buffer, identity)| registry.register(identity, Cache::new(buffer)).unwrap())
+        .collect::<Vec<_>>();
+    let mut next = 40;
+    let result = File::create_in_chain_with_split_tracked(
+        &mut registry,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &root,
+        GlobalState::default(),
+        name,
+        &[0x5a; 100],
+        &mut scratch,
+        config,
+        0,
+        || {
+            let block = next;
+            next += 1;
+            Ok(block)
+        },
+    );
+    match result {
+        Ok(result) => {
+            for (name, handle) in names.iter().zip(handles) {
+                assert_identity_equal(
+                    registry.identity(handle)?.unwrap(),
+                    identity_for_path(&ns, &mut io, &mut rc, name.as_bytes()),
+                );
+            }
+            Ok(result.changes)
+        }
+        Err(error) => {
+            assert!(registry.is_poisoned());
+            for handle in handles {
+                assert_eq!(registry.identity(handle), Err(Error::Unsupported));
+            }
+            Err(error)
+        }
+    }
+}
+
+#[test]
+fn tracked_automatic_split_reports_head_tail_and_no_split() {
+    use littlefs_rust::c_port::open_files::{AutomaticChanges, MetadataChange};
+    let mut image = c_format();
+    for i in 0..10 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"value");
+    }
+    let config = FileConfig {
+        metadata_max: Some(256),
+        ..FILE_CONFIG
+    };
+    for (name, head) in [("a-new", true), ("z-new", false)] {
+        let mut device = CutDevice::new(&image, None, false);
+        let changes =
+            tracked_automatic_split_create(&mut device, 10, name.as_bytes(), config).unwrap();
+        let AutomaticChanges::Two(
+            [
+                MetadataChange::Split { pair, tail, .. },
+                MetadataChange::Insert { pair: target, .. },
+            ],
+        ) = changes
+        else {
+            panic!("expected split and insert");
+        };
+        assert_eq!(target == pair || target == [pair[1], pair[0]], head);
+        if !head {
+            assert!(target == tail || target == [tail[1], tail[0]]);
+        }
+        assert_eq!(
+            oracle("read", Some(name), device.inner.as_bytes(), &[]),
+            &[0x5a; 100]
+        );
+    }
+    let small = oracle("write", Some("entry-00"), &c_format(), b"value");
+    let mut device = CutDevice::new(&small, None, false);
+    assert!(matches!(
+        tracked_automatic_split_create(&mut device, 1, b"a-new", FILE_CONFIG).unwrap(),
+        AutomaticChanges::One([MetadataChange::Insert { .. }])
+    ));
+}
+
+#[test]
+fn tracked_automatic_split_poisons_on_interrupted_writes() {
+    let mut image = c_format();
+    for i in 0..10 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"value");
+    }
+    let config = FileConfig {
+        metadata_max: Some(256),
+        ..FILE_CONFIG
+    };
+    let mut complete = CutDevice::new(&image, None, false);
+    tracked_automatic_split_create(&mut complete, 10, b"z-new", config).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = CutDevice::new(&image, Some(cut), torn);
+            assert!(tracked_automatic_split_create(&mut device, 10, b"z-new", config).is_err());
+            assert_eq!(
+                oracle("read", Some("entry-09"), device.inner.as_bytes(), &[]),
+                b"value",
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
 #[test]
 fn c_reads_automatic_split_and_interrupted_creation() {
     let mut image = c_format();

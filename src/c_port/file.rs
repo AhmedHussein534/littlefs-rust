@@ -13,7 +13,7 @@ use super::{
     commit::{Commit, Source},
     ctz,
     metadata::{self, Directory, GlobalState, Query},
-    open_files::{MetadataChange, Registry, TrackedMutation},
+    open_files::{AutomaticChanges, MetadataChange, Registry, TrackedMutation, TrackedMutations},
 };
 use crate::{
     block_device::BlockDevice,
@@ -388,8 +388,51 @@ impl File {
         scratch: &mut [u8],
         config: FileConfig,
         seed: u32,
-        mut allocate: impl BlockAllocator<D>,
+        allocate: impl BlockAllocator<D>,
     ) -> Result<(Directory, Self)> {
+        Self::create_in_chain_with_split_reported(
+            io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+        )
+        .map(|(value, _)| value)
+    }
+
+    /// Create with an automatically applied insert and, if needed, split plan.
+    /// All safety restrictions of `create_in_chain_with_split` still apply.
+    pub fn create_in_chain_with_split_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutations<(Directory, Self)>> {
+        let (value, changes) = registry.metadata_reported_transaction(|_| {
+            Self::create_in_chain_with_split_reported(
+                io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutations { value, changes })
+    }
+
+    fn create_in_chain_with_split_reported<D: BlockDevice>(
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<((Directory, Self), AutomaticChanges)> {
         validate_name(name, config.name_max)?;
         global.require_no_pending_state()?;
         if data.len() > config.file_max as usize {
@@ -484,7 +527,16 @@ impl File {
                     Ok(())
                 },
                 &mut allocate,
-            );
+            )
+            .map(|value| {
+                (
+                    value,
+                    AutomaticChanges::One([MetadataChange::Insert {
+                        pair: current.pair,
+                        id: found.id,
+                    }]),
+                )
+            });
         }
 
         let mut choice: Option<(usize, u16)> = None;
@@ -558,6 +610,22 @@ impl File {
                 },
                 &mut allocate,
             )
+            .map(|value| {
+                (
+                    value,
+                    AutomaticChanges::Two([
+                        MetadataChange::Split {
+                            pair: current.pair,
+                            tail: tail.pair,
+                            at: split,
+                        },
+                        MetadataChange::Insert {
+                            pair: selected.pair,
+                            id,
+                        },
+                    ]),
+                )
+            })
         })();
         if result.is_err() {
             allocate.failed();

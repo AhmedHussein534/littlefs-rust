@@ -210,6 +210,29 @@ pub struct TrackedMutation<T> {
     pub change: MetadataChange,
 }
 
+/// One or two ordered identity changes produced by a metadata mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomaticChanges {
+    One([MetadataChange; 1]),
+    Two([MetadataChange; 2]),
+}
+
+impl AsRef<[MetadataChange]> for AutomaticChanges {
+    fn as_ref(&self) -> &[MetadataChange] {
+        match self {
+            Self::One(changes) => changes,
+            Self::Two(changes) => changes,
+        }
+    }
+}
+
+/// A mutation result and its ordered automatically derived identity changes.
+#[derive(Debug)]
+pub struct TrackedMutations<T> {
+    pub value: T,
+    pub changes: AutomaticChanges,
+}
+
 /// A non-inline CTZ chain. Empty or inline files have no chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chain {
@@ -466,6 +489,22 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         for file in self.files.iter().filter_map(|slot| slot.file.as_ref()) {
             apply_metadata_changes(file.identity, changes)?;
         }
+        self.metadata_reported_transaction(|registry| {
+            commit(registry).map(|result| (result, changes))
+        })
+        .map(|(result, _)| result)
+    }
+
+    // The changes may only become known after allocation. If reporting or
+    // preflight fails after the callback, the guard poisons the registry.
+    pub(crate) fn metadata_reported_transaction<T, S: AsRef<[MetadataChange]>>(
+        &mut self,
+        commit: impl FnOnce(&mut Self) -> Result<(T, S)>,
+    ) -> Result<(T, S)> {
+        self.check()?;
+        if self.metadata_active {
+            return Err(Error::Unsupported);
+        }
         struct Guard<'a, 'slots, 'cache> {
             registry: &'a mut Registry<'slots, 'cache>,
             completed: bool,
@@ -483,7 +522,9 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             registry: self,
             completed: false,
         };
-        let result = commit(guard.registry)?;
+        let (result, changes) = commit(guard.registry)?;
+        let changes_slice = changes.as_ref();
+        validate_metadata_changes(changes_slice, guard.registry.block_count)?;
         guard.registry.check()?;
         for file in guard
             .registry
@@ -491,16 +532,16 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .iter()
             .filter_map(|slot| slot.file.as_ref())
         {
-            apply_metadata_changes(file.identity, changes)?;
+            apply_metadata_changes(file.identity, changes_slice)?;
         }
         guard.registry.bump()?;
         for slot in guard.registry.files.iter_mut() {
             if let Some(file) = &mut slot.file {
-                file.identity = apply_metadata_changes(file.identity, changes)?;
+                file.identity = apply_metadata_changes(file.identity, changes_slice)?;
             }
         }
         guard.completed = true;
-        Ok(result)
+        Ok((result, changes))
     }
 
     /// Update the dirty and writing CTZ roots. The caller must retain every
@@ -800,6 +841,45 @@ mod tests {
         );
         assert!(registry.is_poisoned());
         assert_eq!(registry.identity(id), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn reported_transaction_poisoned_when_postcommit_preflight_fails() {
+        for (change, error) in [
+            (
+                MetadataChange::Insert {
+                    pair: [0, 1],
+                    id: 0x3ff,
+                },
+                Error::Invalid,
+            ),
+            (
+                MetadataChange::Remove {
+                    pair: [1, 2],
+                    id: 0,
+                },
+                Error::Unsupported,
+            ),
+        ] {
+            let mut files = [FileSlot::empty()];
+            let mut reservations = [ReservationSlot::empty()];
+            let mut buffer = [0; 16];
+            let mut registry = Registry::new(&mut files, &mut reservations, 16, 1).unwrap();
+            let handle = registry
+                .register(identity(1), Cache::new(&mut buffer))
+                .unwrap();
+            let mut committed = false;
+            assert_eq!(
+                registry.metadata_reported_transaction(|_| {
+                    committed = true;
+                    Ok(((), [change]))
+                }),
+                Err(error)
+            );
+            assert!(committed);
+            assert!(registry.is_poisoned());
+            assert_eq!(registry.identity(handle), Err(Error::Unsupported));
+        }
     }
 
     #[cfg(feature = "std")]
