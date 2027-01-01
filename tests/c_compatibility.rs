@@ -999,9 +999,8 @@ fn append_transaction(device: &mut RecoveryCut, addition: &[u8]) -> littlefs_rus
     Ok(())
 }
 
-#[test]
-fn mounted_incremental_append_is_c_readable_at_all_interruption_points() {
-    let old = vec![0x34; 400];
+fn check_mounted_incremental_append_interruption(old_len: usize) {
+    let old = vec![0x34; old_len];
     let addition: Vec<u8> = (0..1000).map(|i| (i * 13 + 7) as u8).collect();
     let image = c_write(&c_format(), &old);
     let mut complete = RecoveryCut {
@@ -1035,6 +1034,12 @@ fn mounted_incremental_append_is_c_readable_at_all_interruption_points() {
             );
         }
     }
+}
+
+#[test]
+fn mounted_incremental_append_is_c_readable_at_all_interruption_points() {
+    check_mounted_incremental_append_interruption(30);
+    check_mounted_incremental_append_interruption(400);
 }
 
 fn create_append_transaction(device: &mut RecoveryCut, data: &[u8]) -> littlefs_rust::Result<()> {
