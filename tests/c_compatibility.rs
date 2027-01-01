@@ -7,8 +7,9 @@ use std::process::{Command, Stdio};
 use littlefs_rust::{
     BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
-        BlockIo, Cache, Geometry, admin, attributes,
+        BlockIo, Cache, Geometry, admin,
         allocator::{FilesystemTraversal, Lookahead, LookaheadAllocator},
+        attributes,
         commit::{Commit, Source},
         config::DISABLED,
         file::{File, FileConfig, split_directory},
@@ -444,6 +445,123 @@ fn c_and_rust_exchange_path_mutations() {
     let mut output = [0; 10];
     assert_eq!(file.read_at(&mut io, &mut rc, &dir, 0, &mut output), Ok(10));
     assert_eq!(&output, b"new C data");
+}
+
+#[test]
+fn namespace_handles_and_writable_attributes_interoperate() {
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &c_format()).unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut scratch = [0; 128];
+    let mut contents = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let mut next = 32;
+    let mut alloc = || {
+        let block = next;
+        next += 1;
+        Ok(block)
+    };
+    mutation::mkdir(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"dir",
+        FILE_CONFIG,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"dir/file",
+        b"before",
+        &mut scratch,
+        FILE_CONFIG,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    let entry = ns
+        .resolve(&mut io, &mut rc, b"dir/file", &mut seed)
+        .unwrap();
+    let mut directory = entry.parent.unwrap();
+    let mut tracker = HandleTracker::new();
+    let mut handle = FileHandle::open(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &mut directory,
+        GlobalState::default(),
+        b"file",
+        OpenFlags::RDWR,
+        &mut contents,
+        &mut scratch,
+        FILE_CONFIG,
+        seed,
+        &mut alloc,
+    )
+    .unwrap();
+    handle.seek(0, SeekFrom::End).unwrap();
+    assert_eq!(handle.write(&[0x53; 96]), Ok(96));
+    handle
+        .close(&mut io, &mut pc, &mut rc, &mut scratch, seed, &mut alloc)
+        .unwrap();
+
+    let mut value = *b"meta";
+    let mut attrs = [attributes::OpenAttribute {
+        kind: 7,
+        buffer: &mut value,
+    }];
+    attributes::open_writable(
+        &mut io, &mut rc, &directory, ns.global, entry.id, &mut attrs, 1022, false,
+    )
+    .unwrap()
+    .close(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &mut scratch,
+        FILE_CONFIG,
+        seed,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::rename(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"dir/file",
+        b"dir/renamed",
+        FILE_CONFIG,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    drop(io);
+    let mut expected = b"before".to_vec();
+    expected.extend_from_slice(&[0x53; 96]);
+    assert_eq!(
+        oracle("read", Some("dir/renamed"), device.as_bytes(), &[]),
+        expected
+    );
+    assert_eq!(
+        oracle("getattr", Some("dir/renamed"), device.as_bytes(), &[]),
+        b"meta"
+    );
 }
 
 fn admin_options() -> Options {

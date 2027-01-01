@@ -70,11 +70,11 @@ HAL driver, an ESP-IDF VFS, or a production mount.
 * A writable lifecycle must aggregate and **repair** pending moves/orphans,
   handle interrupted commits and superblock upgrades, then gate all writes on
   consistent mounted state. Rejecting reported pending state is insufficient.
-* Implement path create/remove/rename and directories, including split pairs,
+* Complete path create/remove/rename and directory support, including split pairs,
   relocation, bad-block quarantine/retry, wear leveling and safe transaction
   rollback; integrate complete live-block traversal with all open/in-flight
   files and allocation. Current low-level mutations are not mounted writes.
-* Implement stateful file modes/position, coordinated open handles,
+* Complete stateful file modes/position, coordinated open handles,
   sync/close and atomic write/attribute behavior, errors and locking compatible
   with the firmware's requirements; support mtime attributes if C VFS parity
   is needed. Add used-space reporting with complete, consistent traversal.

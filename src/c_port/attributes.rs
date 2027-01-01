@@ -435,6 +435,7 @@ fn mutate<D: BlockDevice>(
 mod tests {
     use super::*;
     use crate::{MemoryBlockDevice, c_port::Geometry, types::Config};
+    use alloc::vec;
 
     fn fixture(
         f: impl FnOnce(

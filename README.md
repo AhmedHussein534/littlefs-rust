@@ -145,7 +145,8 @@ only one handle at a time; it does not track arbitrary low-level operations,
 other trackers or external writers. The caller must guarantee the pair is not
 any segment of a split directory, including its final segment. Full C
 concurrent-handle tracking, path opens, incremental CTZ caching, automatic
-close on drop, writable open attributes, and mounted recovery remain missing.
+close on drop, writable attributes on `FileHandle`, and mounted recovery remain
+missing. `attributes::WritableOpen` is a separate, limited API.
 
 The namespace cursor requires stable metadata: callers must not mutate the
 filesystem while it is in use. Directory seek follows the littlefs v2.9 offset
