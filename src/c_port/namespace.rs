@@ -133,7 +133,7 @@ fn entry_info<D: BlockDevice>(
 }
 
 impl Namespace {
-    fn fetch<D: BlockDevice>(
+    pub(super) fn fetch<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
         cache: &mut Cache<'_>,
@@ -150,7 +150,7 @@ impl Namespace {
         Ok(dir)
     }
 
-    fn entry_pair<D: BlockDevice>(
+    pub(super) fn entry_pair<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
         cache: &mut Cache<'_>,

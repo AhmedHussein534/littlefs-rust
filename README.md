@@ -2,7 +2,7 @@
 
 This is a standalone Rust crate containing the low-level littlefs C-port
 prototype previously kept inside the Muezzin filesystem prototype. It provides
-caller-buffered metadata, CTZ, allocation, file-operation and read-only
+caller-buffered metadata, CTZ, allocation, file-operation and restricted
 namespace primitives, plus formatting and read-only lifecycle mounting; it
 does not yet provide a mounted path-based filesystem.
 
@@ -30,6 +30,8 @@ over `no-alloc`.
   mount/unmount with metadata-tail scanning and global-state reporting.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
+- Restricted path-based file creation/removal, directory creation, and
+  same-pair rename to an absent name in unsplit parents.
 - User-attribute get, set, remove, and read-open loading by metadata entry ID.
 
 File creation inserts sorted IDs and rejects duplicate file or directory names
@@ -39,13 +41,25 @@ a pair that is not part of a split directory; a final segment cannot be
 identified as such from its own tail alone. Name lookup does not support active
 global moves affecting the pair.
 
-Directory creation, splitting or mutating across pairs, relocation/bad-block
-recovery, path-based mutations, and firmware integration are not yet part of
+Directory removal, replacement rename, cross-pair rename, splitting,
+relocation/bad-block recovery, and firmware integration are not yet part of
 this crate. Mount does not perform
 orphan/move recovery or upgrade older superblocks. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
 live-block traversal first.
+
+The `c_port::mutation` operations are low-level building blocks, not a writable
+mount. They require a complete normalized **zero** global state, a current
+v2.1 superblock, matching limits, serialized access, and a complete allocator
+live set including in-flight blocks. They reject split parents (including
+their final segment), pending or unknown state, and final empty, `.` or `..`
+components. Capacity exhaustion returns `NoSpace`; splitting is not attempted.
+`mkdir` publishes the child and its tail link together in the parent commit;
+interrupted writes still require cache discard and remount/recovery. Invalidate
+open file descriptors and directory cursors after every mutation. Rename
+preserves file/directory structure and user attributes but does not replace an
+existing destination. This restricted surface is not C flag or error parity.
 
 ## Traversal and allocation
 
