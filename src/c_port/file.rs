@@ -757,7 +757,7 @@ impl File {
                 io,
                 pcache,
                 rcache,
-                Tag::new(LFS_TYPE_DELETE, self.id, 0x3ff).0,
+                Tag::new(LFS_TYPE_DELETE, self.id, 0).0,
                 Source::Memory(&[]),
             )?;
             commit.finish(io, pcache, rcache, config.disk_version)?;

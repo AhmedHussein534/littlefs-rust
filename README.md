@@ -44,8 +44,8 @@ matching operation errors.
   and lookahead storage, with C-style configuration and disk limit resolution.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
-- Restricted path-based file creation/removal, directory creation, and
-  same-pair rename to an absent name in unsplit parents.
+- Restricted path-based mutations, including file creation and removal in
+  existing split chains, regular-file replacement and cross-pair moves.
 - User-attribute get, set, remove, and limited writable file-open transactions
   by metadata entry ID.
 
@@ -80,11 +80,23 @@ has no other references and neither pair contains a MOVESTATE share. It does
 not transfer global state or discover references; the caller must establish
 these prerequisites and remount after any failure before reclaiming blocks.
 
+Path mutations require a complete normalized zero global state, serialized
+access and discarded handles after mutation. File creation and rename select
+existing sorted segments but never automatically split; removal and cross-pair
+moves reject operations that would empty a split segment. Directory creation
+requires an unsplit parent. Empty directory removal is supported only when its
+parent directly precedes it in the metadata tail and the child has no global
+state share, so unlink and tail update fit in one atomic commit. Directory
+replacement and cross-pair directory moves remain guarded. Cross-pair file
+rename returns the modified destination segment and uses littlefs move state;
+after any error discard caches, remount and rebuild allocation state. A pending
+move may need C recovery if Rust's bounded recovery cannot complete it.
+
 Automatic splitting for other mutations, C's split-size policy, automatic
-empty-segment removal, directory removal, replacement or cross-pair rename, metadata
-relocation, and production firmware integration are not yet part of this crate. Mount does not perform
-orphan or move recovery or upgrade older superblocks. Separate bounded
-recovery primitives are described below. The lifecycle handle does not
+empty-segment removal, general orphan recovery, metadata relocation, and
+production firmware integration remain incomplete. Mount does not perform
+recovery or upgrade older superblocks. Separate bounded recovery primitives
+are described below. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
 live-block traversal first.
@@ -99,14 +111,12 @@ while mounted. Unmount releases resources without a device sync, matching C.
 The `c_port::mutation` operations are low-level building blocks, not a writable
 mount. They require a complete normalized **zero** global state, a current
 v2.1 superblock, matching limits, serialized access, and a complete allocator
-live set including in-flight blocks. They reject split parents (including
-their final segment), pending or unknown state, and final empty, `.` or `..`
-components. Capacity exhaustion returns `NoSpace`; splitting is not attempted.
+live set including in-flight blocks. They reject pending or unknown state and
+final empty, `.` or `..` components. Path mutations do not automatically split.
 `mkdir` publishes the child and its tail link together in the parent commit;
 interrupted writes still require cache discard and remount/recovery. Invalidate
-open file descriptors and directory cursors after every mutation. Rename
-preserves file/directory structure and user attributes but does not replace an
-existing destination. This restricted surface is not C flag or error parity.
+open file descriptors and directory cursors after every mutation. This restricted
+surface is not C flag or error parity.
 
 ## Traversal and allocation
 

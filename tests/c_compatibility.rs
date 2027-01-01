@@ -676,6 +676,294 @@ fn c_and_rust_exchange_path_mutations() {
     assert_eq!(&output, b"new C data");
 }
 
+fn rust_move(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    mutation::rename(
+        &ns,
+        &mut io,
+        &mut Cache::new(&mut prog),
+        &mut Cache::new(&mut read),
+        b"/src/file",
+        b"/dst/file",
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn c_recovers_rust_cross_pair_move_at_each_write_boundary() {
+    let fixture = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    rust_move(&mut complete).unwrap();
+    verify_recovered_namespace(complete.device.as_bytes());
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = make(Some(cut), torn);
+            assert_eq!(rust_move(&mut device), Err(Error::Io));
+            let mut rust_repaired =
+                MemoryBlockDevice::from_bytes(CONFIG, device.device.as_bytes()).unwrap();
+            if mounted_state(&mut rust_repaired).has_move() {
+                match recovery::recover_move(
+                    &mut rust_repaired,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                ) {
+                    Ok(()) => verify_recovered_namespace(rust_repaired.as_bytes()),
+                    Err(Error::Unsupported) => {}
+                    result => panic!("unexpected recovery result: {result:?}"),
+                }
+            }
+            let image = oracle("consistent", Some("-1"), device.device.as_bytes(), &[]);
+            let old = oracle("exists", Some("/src/file"), &image, &[]) != [0];
+            let new = oracle("exists", Some("/dst/file"), &image, &[]) != [0];
+            assert_ne!(old, new, "cut {cut} torn {torn}");
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some(if old { "/src/file" } else { "/dst/file" }),
+                    &image,
+                    &[]
+                ),
+                b"move data"
+            );
+        }
+    }
+}
+
+#[test]
+fn c_reads_rust_replacement_and_atomic_directory_removal() {
+    let image = oracle("write", Some("a"), &c_format(), b"first");
+    let image = oracle("write", Some("b"), &image, b"second");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    mutation::rename(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"a",
+        b"b",
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    drop(io);
+    let mid = oracle("write", Some("after"), device.as_bytes(), b"ok");
+    assert_eq!(oracle("read", Some("after"), &mid, &[]), b"ok");
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut next = 32;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    mutation::mkdir(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"empty",
+        FILE_CONFIG,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::remove(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"empty",
+        FILE_CONFIG,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    drop(io);
+    assert_eq!(oracle("read", Some("b"), device.as_bytes(), &[]), b"first");
+    assert_eq!(oracle("exists", Some("a"), device.as_bytes(), &[]), [0]);
+    assert_eq!(oracle("exists", Some("empty"), device.as_bytes(), &[]), [0]);
+    let image = oracle("write", Some("after"), device.as_bytes(), b"ok");
+    assert_eq!(oracle("read", Some("after"), &image, &[]), b"ok");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    rc.drop_contents();
+    mutation::remove(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"after",
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    drop(io);
+    let image = oracle("write", Some("aardvark"), device.as_bytes(), b"new");
+    assert_eq!(oracle("read", Some("aardvark"), &image, &[]), b"new");
+}
+
+#[test]
+fn c_reads_rust_cross_pair_replacement() {
+    let image = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let image = oracle("write", Some("/dst/file"), &image, b"replaced");
+    let mut source = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut source, GEOMETRY).unwrap();
+    let entry = ns.resolve(&mut io, &mut rc, b"/src/file", &mut 0).unwrap();
+    attributes::set(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &entry.parent.unwrap(),
+        ns.global,
+        entry.id,
+        7,
+        b"moved attribute",
+        1022,
+        FILE_CONFIG,
+        0,
+    )
+    .unwrap();
+    drop(io);
+    let mut device = RecoveryCut {
+        device: source,
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    rust_move(&mut device).unwrap();
+    verify_recovered_namespace(device.device.as_bytes());
+    assert_eq!(
+        oracle("getattr", Some("/dst/file"), device.device.as_bytes(), &[]),
+        b"moved attribute"
+    );
+    let image = oracle("write", Some("/dst/aaa"), device.device.as_bytes(), b"ok");
+    assert_eq!(oracle("read", Some("/dst/aaa"), &image, &[]), b"ok");
+}
+
+#[test]
+fn c_recovers_interrupted_rust_cross_pair_replacement() {
+    let image = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let image = oracle("write", Some("/dst/file"), &image, b"replaced");
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    rust_move(&mut complete).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = make(Some(cut), torn);
+            assert_eq!(rust_move(&mut device), Err(Error::Io));
+            let repaired = oracle("consistent", Some("-1"), device.device.as_bytes(), &[]);
+            let old = oracle("exists", Some("/src/file"), &repaired, &[]) != [0];
+            assert_eq!(
+                oracle("read", Some("/dst/file"), &repaired, &[]),
+                if old {
+                    &b"replaced"[..]
+                } else {
+                    &b"move data"[..]
+                },
+                "cut {cut} torn {torn}"
+            );
+            if old {
+                assert_eq!(
+                    oracle("read", Some("/src/file"), &repaired, &[]),
+                    b"move data"
+                );
+            }
+        }
+    }
+}
+
+fn rust_remove_empty(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    mutation::remove(
+        &ns,
+        &mut io,
+        &mut Cache::new(&mut p),
+        &mut Cache::new(&mut r),
+        b"empty",
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn c_reads_atomic_empty_directory_removal_at_each_write_boundary() {
+    let image = oracle("mkdir", Some("empty"), &c_format(), &[]);
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    rust_remove_empty(&mut complete).unwrap();
+    assert_eq!(
+        oracle("exists", Some("empty"), complete.device.as_bytes(), &[]),
+        [0]
+    );
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = make(Some(cut), torn);
+            assert_eq!(rust_remove_empty(&mut device), Err(Error::Io));
+            let repaired = oracle("consistent", Some("-1"), device.device.as_bytes(), &[]);
+            let exists = oracle("exists", Some("empty"), &repaired, &[]);
+            assert!(exists == [0] || exists == [2], "cut {cut} torn {torn}");
+            let written = oracle("write", Some("after"), &repaired, b"ok");
+            assert_eq!(oracle("read", Some("after"), &written, &[]), b"ok");
+        }
+    }
+}
+
 #[test]
 fn namespace_handles_and_writable_attributes_interoperate() {
     let mut device = MemoryBlockDevice::from_bytes(CONFIG, &c_format()).unwrap();
@@ -1468,6 +1756,80 @@ fn rust_mutates_c_split_chain() {
         oracle("read", Some("entry-28"), &restored, &[]),
         b"recreated"
     );
+}
+
+#[test]
+fn c_reads_namespace_mutations_in_split_chain() {
+    let mut image = c_format();
+    for i in 0..30 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"old");
+    }
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    mutation::remove(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"entry-29",
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    mutation::rename(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"entry-20",
+        b"entry-28",
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"entry-21a",
+        b"new",
+        &mut [0; 128],
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    drop(io);
+    assert_eq!(
+        oracle("exists", Some("entry-20"), device.as_bytes(), &[]),
+        [0]
+    );
+    assert_eq!(
+        oracle("exists", Some("entry-29"), device.as_bytes(), &[]),
+        [0]
+    );
+    assert_eq!(
+        oracle("read", Some("entry-28"), device.as_bytes(), &[]),
+        b"old"
+    );
+    assert_eq!(
+        oracle("read", Some("entry-21a"), device.as_bytes(), &[]),
+        b"new"
+    );
+    let image = oracle("write", Some("entry-20"), device.as_bytes(), b"C");
+    assert_eq!(oracle("read", Some("entry-20"), &image, &[]), b"C");
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub enum Error {
     NoAttribute,
     IsDir,
     NotDir,
+    NotEmpty,
     InvalidPath,
     NameTooLong,
     FileTooLarge,
@@ -55,13 +56,14 @@ impl CError {
             Self::NotFound => Error::NotFound,
             Self::AlreadyExists => Error::AlreadyExists,
             Self::NotDir => Error::NotDir,
+            Self::NotEmpty => Error::NotEmpty,
             Self::IsDir => Error::IsDir,
             Self::FileTooLarge => Error::FileTooLarge,
             Self::NoSpace => Error::NoSpace,
             Self::NoMemory => Error::NoMemory,
             Self::NoAttribute => Error::NoAttribute,
             Self::NameTooLong => Error::NameTooLong,
-            Self::NotEmpty | Self::BadFile | Self::Invalid => return None,
+            Self::BadFile | Self::Invalid => return None,
         })
     }
 }
@@ -99,6 +101,7 @@ impl Error {
             Self::NotFound => CError::NotFound,
             Self::AlreadyExists => CError::AlreadyExists,
             Self::NotDir => CError::NotDir,
+            Self::NotEmpty => CError::NotEmpty,
             Self::IsDir => CError::IsDir,
             Self::FileTooLarge => CError::FileTooLarge,
             Self::NoSpace => CError::NoSpace,

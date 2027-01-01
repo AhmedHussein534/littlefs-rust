@@ -28,6 +28,7 @@ fn c_error_codes_are_lossless_and_rust_specific_errors_are_not_invented() {
     assert_eq!(CError::try_from(0), Err(0));
     assert_eq!(CError::try_from(-1234), Err(-1234));
     assert_eq!(CError::Invalid.to_rust(), None);
+    assert_eq!(CError::NotEmpty.to_rust(), Some(Error::NotEmpty));
     for error in [
         Error::InvalidConfig,
         Error::InvalidPath,
