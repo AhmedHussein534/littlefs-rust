@@ -41,6 +41,13 @@ filesystem, complete global state, fresh metadata, and does not automatically
 route ordinary mounted/path commits, retry bad metadata blocks, or expand the
 root. Unsupported and ambiguous topology remains fail-closed.
 
+`TrackedManaged::sync_buffered_file` automatically discovers and relocates a
+due non-root metadata pair when the buffered write needs compaction, then
+re-resolves its registered identity before publishing. Other buffered handles
+are fixed up by the same registry transaction. C and Rust recovery are tested
+at each observed write/sync cut. This does not yet route namespace operations
+or split a full segment automatically; unsupported relocation remains guarded.
+
 ## Managed lifecycle boundary
 
 Against vendored v2.9.3 `lfs_init`, `lfs_mount_`, `lfs_alloc_drop`, and
