@@ -65,6 +65,12 @@ Custom `BlockAllocator` and `BlockTraversal` implementations must provide the
 same safety guarantees. Full C v2.9 parity for open-file tracking, relocation,
 orphan recovery, and bad-block retries is not implemented.
 
+Sparse writes and truncate extensions fill new bytes with zero, as in littlefs
+C. Mutations publish and sync individually; callers must retain the returned
+file descriptor and directory for subsequent operations. The descriptor is not
+a stateful C file handle: open modes, file position/seek, buffered writes,
+per-handle sync/close, and coordination of concurrent handles are not provided.
+
 ## Use
 
 Add the crate by path while developing locally:
