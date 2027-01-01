@@ -103,8 +103,9 @@ without resetting the allocation checkpoint whenever the registry changes.
 allows reservation scratch to be reused between allocation and registration.
 Snapshots must be dropped before mutating the registry. Reservation failure,
 revision exhaustion, or an uncertain write requires poisoning and recovery.
-The guarded `ctz::append_registered` primitive appends at most one block,
-retains each allocation in the registry, and retries corrupt destination erase
+The guarded `ctz::append_registered` and `append_registered_with_lookahead`
+primitives append at most one block, retain each allocation in the registry,
+and retry corrupt destination erase
 or program operations with a reserving allocator. It flushes and validates the
 block but does not sync or publish metadata. It is not connected to file
 handles or mounted writes. Publication and remount acknowledgments are caller
