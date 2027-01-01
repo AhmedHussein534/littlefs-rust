@@ -163,7 +163,10 @@ fn prepare_extension<D: BlockDevice>(
 /// The result is the new head, size and number of appended bytes. Data is
 /// flushed and validated, but not device-synced or published. Repeated calls
 /// can append more than one block. Any unrecoverable error poisons the registry.
-/// This primitive does not authorize mounted writes.
+/// This primitive does not authorize mounted writes. On a device larger than
+/// the filesystem, use the bounded view returned by `Mounted::unmount_bounded`.
+/// `block_cycles` governs metadata relocation, not CTZ data allocation; this
+/// primitive neither implements nor authorizes metadata wear-leveling.
 pub fn append_registered<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     rcache: &mut Cache<'_>,
@@ -1019,6 +1022,59 @@ mod tests {
                 assert_eq!(actual, expected);
                 assert_eq!(io.device.erases.iter().filter(|&&b| b == 20).count(), 1);
             }
+        }
+    }
+
+    #[test]
+    fn registered_append_respects_filesystem_bound_on_larger_device() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        for block in [15, 16, 31] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault: Fault::Sync,
+                bad: 0,
+                erases: Vec::new(),
+            };
+            {
+                let mut bounded = crate::block_device::Bounded::new(&mut device, 16);
+                let mut rb = [0; 128];
+                let mut file_buffer = [0; 128];
+                let mut rcache = Cache::new(&mut rb);
+                let mut io = BlockIo::new(&mut bounded, geometry()).unwrap();
+                let mut slots = [FileSlot::empty()];
+                let mut reservations = [ReservationSlot::empty()];
+                let mut registry = Registry::new(&mut slots, &mut reservations, 16, 1).unwrap();
+                let file = registry
+                    .register(
+                        Identity {
+                            pair: [0, 1],
+                            id: 0,
+                        },
+                        Cache::new(&mut file_buffer),
+                    )
+                    .unwrap();
+                let result = append_registered(
+                    &mut io,
+                    &mut rcache,
+                    &mut registry,
+                    file,
+                    LFS_NULL,
+                    0,
+                    &[7; 8],
+                    |_, _, _, _, _| Ok(block),
+                );
+                if block < 16 {
+                    assert_eq!(result, Ok((15, 8, 8)));
+                    assert!(!registry.is_poisoned());
+                } else {
+                    assert_eq!(result, Err(Error::Invalid));
+                    assert!(registry.is_poisoned());
+                }
+            }
+            assert_eq!(device.erases, if block < 16 { vec![15] } else { vec![] });
         }
     }
 
