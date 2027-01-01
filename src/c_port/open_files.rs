@@ -375,6 +375,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
     }
 
     /// Validate ownership without making a poisoned registry usable again.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub(super) fn contains_file(&self, id: FileId) -> bool {
         self.index(id).is_ok()
     }

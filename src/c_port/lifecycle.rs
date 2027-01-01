@@ -1870,19 +1870,15 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let result = self.with_write(|io, rcache, pcache, lookahead, registry| {
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
-                let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-                let needed = if chain.is_some() {
-                    12
-                } else {
-                    4 + file.inline.len()
-                };
                 let relocate = config.metadata_relocation_due(&directory)?
-                    && (!directory.erased
-                        || super::file::metadata_capacity(
-                            limit,
-                            directory.offset,
-                            config.disk_version,
-                        ) < needed);
+                    && super::file::File::snapshot_requires_compaction(
+                        &directory,
+                        chain,
+                        &file.inline,
+                        file.attrs.as_deref().unwrap_or(&[]),
+                        config,
+                        io.device.config().block_size,
+                    )?;
                 if relocate {
                     use super::allocator::{RegisteredTraversalScratch, TraversalPair};
                     fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {

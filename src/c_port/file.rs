@@ -999,6 +999,45 @@ impl File {
         Ok(TrackedMutation { value, change })
     }
 
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    fn snapshot_commit_size(
+        chain: Option<super::open_files::Chain>,
+        inline_len: usize,
+        attrs: &[OpenAttribute<'_>],
+    ) -> Result<usize> {
+        attrs
+            .iter()
+            .try_fold(
+                if chain.is_some() {
+                    12usize
+                } else {
+                    4 + inline_len
+                },
+                |total, attr| {
+                    if attr.buffer.len() > MAX_TAG_PAYLOAD {
+                        return None;
+                    }
+                    total.checked_add(4)?.checked_add(attr.buffer.len())
+                },
+            )
+            .ok_or(Error::NoSpace)
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn snapshot_requires_compaction(
+        directory: &Directory,
+        chain: Option<super::open_files::Chain>,
+        inline: &[u8],
+        attrs: &[OpenAttribute<'_>],
+        config: FileConfig,
+        block_size: usize,
+    ) -> Result<bool> {
+        let needed = Self::snapshot_commit_size(chain, inline.len(), attrs)?;
+        let limit = config.metadata_max.unwrap_or(block_size);
+        Ok(!directory.erased
+            || metadata_capacity(limit, directory.offset, config.disk_version) < needed)
+    }
+
     /// Publish an independently buffered inline value or a flushed, reserved
     /// CTZ chain. The caller must poison the transaction on any failure.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
@@ -1028,22 +1067,7 @@ impl File {
         Self::open(io, rcache, directory, self.global, self.id)?;
         io.sync(pcache, rcache, true)?;
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-        let needed = attrs
-            .iter()
-            .try_fold(
-                if chain.is_some() {
-                    12usize
-                } else {
-                    4 + inline.len()
-                },
-                |total, attr| {
-                    if attr.buffer.len() > MAX_TAG_PAYLOAD {
-                        return None;
-                    }
-                    total.checked_add(4)?.checked_add(attr.buffer.len())
-                },
-            )
-            .ok_or(Error::NoSpace)?;
+        let needed = Self::snapshot_commit_size(chain, inline.len(), attrs)?;
         let mut current = *directory;
         if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < needed
         {
