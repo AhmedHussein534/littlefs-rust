@@ -537,8 +537,8 @@ fn same_metadata_pair(a: [u32; 2], b: [u32; 2]) -> bool {
 /// Discover and validate every parent/tail reference before relocating a pair.
 ///
 /// The caller must serialize access and provide complete clean global state.
-/// Root relocation, orphaned or ambiguous topologies and non-v2.1 disks are
-/// rejected. The returned snapshots must not be used after any mutation.
+/// Root relocation, orphaned or ambiguous topologies and disks other than
+/// v2.0 or v2.1 are rejected. The returned snapshots must not be used after any mutation.
 pub fn discover_relocation_topology<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     cache: &mut Cache<'_>,

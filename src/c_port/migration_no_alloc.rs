@@ -15,8 +15,8 @@ use crate::{
     block_device::Bounded,
     format::{
         LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT,
-        LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL,
-        LFS_TYPE_SUPERBLOCK, Tag,
+        LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_MOVESTATE, LFS_TYPE_REG,
+        LFS_TYPE_SOFTTAIL, LFS_TYPE_SUPERBLOCK, Tag,
     },
     types::{Error, Result},
 };
@@ -83,6 +83,7 @@ pub struct SegmentSlot {
     begin: usize,
     end: usize,
     pair: [u32; 2],
+    reused: bool,
 }
 impl SegmentSlot {
     pub const fn empty() -> Self {
@@ -91,6 +92,7 @@ impl SegmentSlot {
             begin: 0,
             end: 0,
             pair: [0; 2],
+            reused: false,
         }
     }
 }
@@ -279,6 +281,7 @@ fn plan_segments(
                 begin,
                 end,
                 pair: [LFS_NULL; 2],
+                reused: false,
             };
             count += 1;
             if end == dir.end {
@@ -305,6 +308,15 @@ fn write_segment<D: BlockDevice>(
 ) -> Result<()> {
     let segment = &segments[index];
     let mut commit = Commit::new_block(io, prog, read, target, revision, None)?;
+    if segment.reused && segment.begin == segment.end {
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+            Source::Memory(&[0; 12]),
+        )?;
+    }
     if index == 0 {
         let sb = lifecycle::Superblock {
             version: lifecycle::DISK_VERSION,
@@ -407,8 +419,9 @@ fn write_segment<D: BlockDevice>(
 
 /// Migrate using only caller-provided caches and scratch. V1 split directories,
 /// shared CTZ chains, acyclic orphan directories, v2 splitting and allocatable
-/// bad-block retries are supported. Cyclic/multiply referenced directories and
-/// metadata/data overlap fail closed. As with the allocation-backed variant,
+/// bad-block retries are supported. Under space pressure, directory segments
+/// can reuse an inactive legacy metadata half. Cyclic/multiply referenced
+/// directories and metadata/data overlap fail closed. As with the allocation-backed variant,
 /// fixed superblock failures are not relocatable and the old v1 view may remain
 /// readable briefly after v2 publication. Always probe v2 first after an error.
 pub fn migrate<D: BlockDevice>(
@@ -440,7 +453,7 @@ pub fn migrate<D: BlockDevice>(
     rcache.drop_contents();
     let sb = legacy::mount(&mut io, &mut rcache)?;
     let superdir = legacy::fetch(&mut io, &mut rcache, [0, 1])?;
-    if superdir.split || !same_pair(superdir.tail, sb.root) {
+    if !same_pair(superdir.tail, sb.root) {
         return Err(Error::Unsupported);
     }
     let target = superdir.pair[1];
@@ -527,9 +540,27 @@ pub fn migrate<D: BlockDevice>(
     let count = plan_segments(dirs, entries, scratch.segments, sb.block_size as usize)?;
     let segments = &mut scratch.segments[..count];
     segments[0].pair = [0, 1];
-    for segment in segments.iter_mut().skip(1) {
-        for block in &mut segment.pair {
-            *block = allocate(blocks)?;
+    let reuse = blocks.iter().filter(|value| **value & USED == 0).count()
+        < segments.len().saturating_sub(1).saturating_mul(2);
+    let mut previous_directory = usize::MAX;
+    let mut next_legacy = None;
+    for index in 1..segments.len() {
+        let directory = segments[index].directory;
+        if directory != previous_directory {
+            previous_directory = directory;
+            next_legacy = Some(dirs[directory].old);
+        }
+        // CREATE, or zero MOVESTATE for an empty segment, leaves the last
+        // byte of the first encoded tag at least 0xf3 after a torn program.
+        if reuse && sb.block_size < 0x7300_0000 && next_legacy.is_some() {
+            let old = legacy::fetch(&mut io, &mut rcache, next_legacy.unwrap())?;
+            next_legacy = if old.split { Some(old.tail) } else { None };
+            segments[index].pair = [old.pair[1], old.pair[0]];
+            segments[index].reused = true;
+        } else {
+            for block in &mut segments[index].pair {
+                *block = allocate(blocks)?;
+            }
         }
     }
     for index in 0..segments.len() {
@@ -539,7 +570,12 @@ pub fn migrate<D: BlockDevice>(
     }
     let mut index = 1;
     while index < segments.len() {
-        let bad_half = match io.erase_validate(&mut rcache, segments[index].pair[1]) {
+        let inactive = if segments[index].reused {
+            Ok(())
+        } else {
+            io.erase_validate(&mut rcache, segments[index].pair[1])
+        };
+        let bad_half = match inactive {
             Ok(()) => match write_segment(
                 &mut io,
                 &mut rcache,
@@ -560,7 +596,9 @@ pub fn migrate<D: BlockDevice>(
                     lifecycle::DISK_VERSION,
                     &mut 0,
                 ) {
-                    Ok(_) => None,
+                    Ok(dir) if dir.pair[0] == segments[index].pair[0] && dir.revision == 1 => None,
+                    Ok(_) if segments[index].reused => return Err(Error::Unsupported),
+                    Ok(_) => Some(0),
                     Err(Error::Corrupt) => Some(0),
                     Err(error) => return Err(error),
                 },

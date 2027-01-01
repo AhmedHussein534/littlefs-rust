@@ -25,7 +25,9 @@ use crate::{
 use alloc::vec::Vec;
 
 pub(super) fn check(ns: &Namespace, config: FileConfig) -> Result<()> {
-    if ns.disk_version != 0x0002_0001 || config.disk_version != ns.disk_version {
+    if !(0x0002_0000..=0x0002_0001).contains(&ns.disk_version)
+        || config.disk_version != ns.disk_version
+    {
         return Err(Error::Unsupported);
     }
     ns.global
@@ -93,7 +95,7 @@ fn validate_name(name: &[u8], config: FileConfig) -> Result<()> {
 /// Create a new regular file, failing if the name already exists.
 ///
 /// The caller must serialize all access, supply a complete normalized mount
-/// state, a current v2.1 superblock, and an allocator excluding every live
+/// state, a current v2.0 or v2.1 superblock, and an allocator excluding every live
 /// and in-flight block. A failure requires discarding caches and remounting.
 /// Open descriptors and cursors must be discarded after mutations.
 pub fn create<D: BlockDevice>(
