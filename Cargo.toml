@@ -1,0 +1,16 @@
+[package]
+name = "littlefs-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Standalone low-level Rust port of littlefs file operations"
+license = "MIT AND BSD-3-Clause"
+readme = "README.md"
+
+[features]
+default = ["std"]
+std = []
+
+[lib]
+name = "littlefs_rust"
+path = "src/lib.rs"

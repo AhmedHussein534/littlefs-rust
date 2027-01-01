@@ -1,0 +1,1388 @@
+// Derived from littlefs lfs.c's file read and write operations.
+// Copyright (c) 2022, The littlefs authors.
+// Copyright (c) 2017, Arm Limited. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+// See LICENSE-littlefs for the full license.
+
+//! Caller-buffered file operations on one already-fetched metadata directory.
+
+use super::{
+    BlockIo, Cache,
+    allocator::BlockAllocator,
+    commit::{Commit, Source},
+    ctz,
+    metadata::{self, Directory, GlobalState, Query},
+};
+use crate::{
+    block_device::BlockDevice,
+    format::{
+        LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DELETE, LFS_TYPE_DIR,
+        LFS_TYPE_DIRSTRUCT, LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_MOVESTATE,
+        LFS_TYPE_REG, LFS_TYPE_SOFTTAIL, LFS_TYPE_SUPERBLOCK, LFS_TYPE_USERATTR, Tag,
+    },
+    types::{Error, Result},
+};
+
+const MAX_TAG_PAYLOAD: usize = 0x3fe;
+
+/// File limits and metadata commit settings supplied by the mounted caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileConfig {
+    pub disk_version: u32,
+    pub file_max: u32,
+    pub name_max: u32,
+    pub inline_max: usize,
+    pub metadata_max: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    Inline,
+    Ctz { head: u32 },
+}
+
+/// A file descriptor addressed by its ID in a fetched metadata directory.
+///
+/// The caller owns live-block traversal, caches, and the device. After a
+/// successful mutation, replace both this descriptor and the supplied
+/// directory with the returned values before doing further operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct File {
+    id: u16,
+    size: u32,
+    storage: Storage,
+    global: Option<GlobalState>,
+}
+
+impl File {
+    /// Opens a regular file by its metadata ID.
+    pub fn open<D: BlockDevice>(
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: Option<GlobalState>,
+        id: u16,
+    ) -> Result<Self> {
+        let reg = match get_tag(io, rcache, directory, global, LFS_TYPE_REG, id, &mut []) {
+            Ok(tag) => tag,
+            Err(Error::NotFound) => {
+                return match get_tag(io, rcache, directory, global, LFS_TYPE_DIR, id, &mut []) {
+                    Ok(_) => Err(Error::IsDir),
+                    Err(Error::NotFound) => Err(Error::NotFound),
+                    Err(error) => Err(error),
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        if Tag(reg).type3() != LFS_TYPE_REG {
+            return Err(Error::Corrupt);
+        }
+
+        let mut payload = [0; 8];
+        let struct_tag = get_struct_tag(io, rcache, directory, global, id, 0, &mut payload)?;
+        match Tag(struct_tag).type3() {
+            LFS_TYPE_INLINESTRUCT => Ok(Self {
+                id,
+                size: Tag(struct_tag).size() as u32,
+                storage: Storage::Inline,
+                global,
+            }),
+            LFS_TYPE_CTZSTRUCT => {
+                if Tag(struct_tag).size() != 8 {
+                    return Err(Error::Corrupt);
+                }
+                let head = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                let size = u32::from_le_bytes(payload[4..].try_into().unwrap());
+                if size == 0 || head as usize >= io.device.config().block_count {
+                    return Err(Error::Corrupt);
+                }
+                Ok(Self {
+                    id,
+                    size,
+                    storage: Storage::Ctz { head },
+                    global,
+                })
+            }
+            _ => Err(Error::Corrupt),
+        }
+    }
+
+    pub fn id(self) -> u16 {
+        self.id
+    }
+
+    pub fn size(self) -> u32 {
+        self.size
+    }
+
+    pub fn is_inline(self) -> bool {
+        matches!(self.storage, Storage::Inline)
+    }
+
+    /// Reads up to `out.len()` bytes starting at `offset`.
+    pub fn read_at<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let size = self.size as usize;
+        if offset >= size || out.is_empty() {
+            return Ok(0);
+        }
+        let wanted = core::cmp::min(out.len(), size - offset);
+        match self.storage {
+            Storage::Inline => {
+                let tag = get_struct_tag(
+                    io,
+                    rcache,
+                    directory,
+                    self.global,
+                    self.id,
+                    offset,
+                    &mut out[..wanted],
+                )?;
+                if Tag(tag).type3() != LFS_TYPE_INLINESTRUCT {
+                    return Err(Error::Corrupt);
+                }
+                Ok(wanted)
+            }
+            Storage::Ctz { head } => {
+                let mut copied = 0;
+                while copied < wanted {
+                    let position =
+                        u32::try_from(offset + copied).map_err(|_| Error::OutOfBounds)?;
+                    let (block, block_off) =
+                        ctz::find(io, None, rcache, head, self.size, position)?;
+                    let len =
+                        core::cmp::min(wanted - copied, io.device.config().block_size - block_off);
+                    io.read(
+                        None,
+                        rcache,
+                        len,
+                        block,
+                        block_off,
+                        &mut out[copied..copied + len],
+                    )?;
+                    copied += len;
+                }
+                Ok(copied)
+            }
+        }
+    }
+
+    /// Creates a file at the next metadata ID.
+    ///
+    /// The caller must ensure `name` sorts after the existing entries in this
+    /// directory; inserting between existing names requires ID-splice support.
+    pub fn create<D: BlockDevice>(
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        validate_name(name, config.name_max)?;
+        let id = directory.count;
+        if id >= 0x3ff {
+            return Err(Error::NoSpace);
+        }
+        publish(
+            io,
+            pcache,
+            rcache,
+            directory,
+            id,
+            Some(name),
+            data.len(),
+            scratch,
+            config,
+            seed,
+            None,
+            |_, _, offset, out| {
+                let end = offset.checked_add(out.len()).ok_or(Error::NoSpace)?;
+                out.copy_from_slice(data.get(offset..end).ok_or(Error::Corrupt)?);
+                Ok(())
+            },
+            &mut allocate,
+        )
+    }
+
+    /// Replaces all file contents with `data`.
+    pub fn replace<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        self.rewrite(
+            io,
+            pcache,
+            rcache,
+            directory,
+            data.len(),
+            scratch,
+            config,
+            seed,
+            |_, _, offset, out| {
+                let end = offset.checked_add(out.len()).ok_or(Error::NoSpace)?;
+                out.copy_from_slice(data.get(offset..end).ok_or(Error::Corrupt)?);
+                Ok(())
+            },
+            &mut allocate,
+        )
+    }
+
+    /// Writes at `offset`, preserving unaffected bytes and filling any gap
+    /// with erased-value bytes.
+    pub fn write_at<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        offset: usize,
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        self.write_at_inner(
+            io,
+            pcache,
+            rcache,
+            directory,
+            offset,
+            data,
+            scratch,
+            config,
+            seed,
+            &mut allocate,
+        )
+    }
+
+    fn write_at_inner<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        offset: usize,
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: &mut impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        if data.is_empty() {
+            return Ok((*directory, *self));
+        }
+        let patch_end = offset.checked_add(data.len()).ok_or(Error::FileTooLarge)?;
+        let new_size = core::cmp::max(self.size as usize, patch_end);
+        self.rewrite(
+            io,
+            pcache,
+            rcache,
+            directory,
+            new_size,
+            scratch,
+            config,
+            seed,
+            |io, rcache, source_off, out| {
+                out.fill(0xff);
+                let source_end = source_off.checked_add(out.len()).ok_or(Error::NoSpace)?;
+                let old_len =
+                    core::cmp::min(out.len(), (self.size as usize).saturating_sub(source_off));
+                if old_len > 0
+                    && self.read_at(io, rcache, directory, source_off, &mut out[..old_len])?
+                        != old_len
+                {
+                    return Err(Error::Corrupt);
+                }
+                let start = core::cmp::max(source_off, offset);
+                let end = core::cmp::min(source_end, patch_end);
+                if start < end {
+                    out[start - source_off..end - source_off]
+                        .copy_from_slice(&data[start - offset..end - offset]);
+                }
+                Ok(())
+            },
+            allocate,
+        )
+    }
+
+    /// Appends bytes by copy-on-write; the old file remains visible until the
+    /// replacement metadata commit succeeds.
+    pub fn append<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        self.write_at_inner(
+            io,
+            pcache,
+            rcache,
+            directory,
+            self.size as usize,
+            data,
+            scratch,
+            config,
+            seed,
+            &mut allocate,
+        )
+    }
+
+    /// Changes the file length. Extensions contain `0xff` bytes.
+    pub fn truncate<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        new_size: usize,
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        if new_size == self.size as usize {
+            return Ok((*directory, *self));
+        }
+        self.rewrite(
+            io,
+            pcache,
+            rcache,
+            directory,
+            new_size,
+            scratch,
+            config,
+            seed,
+            |io, rcache, source_off, out| {
+                out.fill(0xff);
+                let old_len =
+                    core::cmp::min(out.len(), (self.size as usize).saturating_sub(source_off));
+                if old_len > 0
+                    && self.read_at(io, rcache, directory, source_off, &mut out[..old_len])?
+                        != old_len
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            },
+            &mut allocate,
+        )
+    }
+
+    /// Removes the file record. Its data blocks become reclaimable to the
+    /// caller's allocator after the updated directory is accepted.
+    pub fn remove<D: BlockDevice>(
+        self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<Directory> {
+        Self::open(io, rcache, directory, self.global, self.id)?;
+        let metadata_limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+        let mut current_directory = *directory;
+        if !current_directory.erased
+            || metadata_capacity(
+                metadata_limit,
+                current_directory.offset,
+                config.disk_version,
+            ) < 4
+        {
+            current_directory = compact_directory(
+                io,
+                pcache,
+                rcache,
+                &current_directory,
+                self.global,
+                config,
+                seed,
+            )?;
+        }
+        let mut commit = Commit::append(io, pcache, &current_directory, config.metadata_max)?;
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_DELETE, self.id, 0x3ff).0,
+            Source::Memory(&[]),
+        )?;
+        commit.finish(io, pcache, rcache, config.disk_version)?;
+        let updated = refresh_directory(io, rcache, &current_directory, config.disk_version, seed)?;
+        allocate.committed();
+        Ok(updated)
+    }
+
+    fn rewrite<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        size: usize,
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
+        allocate: &mut impl BlockAllocator<D>,
+    ) -> Result<(Directory, Self)> {
+        Self::open(io, rcache, directory, self.global, self.id)?;
+        publish(
+            io,
+            pcache,
+            rcache,
+            directory,
+            self.id,
+            None,
+            size,
+            scratch,
+            config,
+            seed,
+            self.global,
+            read_data,
+            allocate,
+        )
+    }
+}
+
+fn publish<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    id: u16,
+    create_name: Option<&[u8]>,
+    size: usize,
+    scratch: &mut [u8],
+    config: FileConfig,
+    seed: u32,
+    global: Option<GlobalState>,
+    mut read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
+    allocate: &mut impl BlockAllocator<D>,
+) -> Result<(Directory, File)> {
+    if size > config.file_max as usize {
+        return Err(Error::FileTooLarge);
+    }
+    if create_name.is_some() && id != directory.count {
+        return Err(Error::InvalidConfig);
+    }
+    let mut current_directory = *directory;
+    let block_size = io.device.config().block_size;
+    let metadata_limit = config.metadata_max.unwrap_or(block_size);
+    let fixed_size = if let Some(name) = create_name {
+        8usize.checked_add(name.len()).ok_or(Error::NoSpace)?
+    } else {
+        0
+    };
+    let inline_attr_size = fixed_size
+        .checked_add(4)
+        .and_then(|attrs| attrs.checked_add(size))
+        .ok_or(Error::NoSpace)?;
+    let ctz_size = fixed_size.checked_add(12).ok_or(Error::NoSpace)?;
+    let inline_limit = core::cmp::min(config.inline_max, MAX_TAG_PAYLOAD);
+    let will_inline = size == 0 || (size <= inline_limit && size <= scratch.len());
+    let required = if will_inline {
+        inline_attr_size
+    } else {
+        ctz_size
+    };
+    let available = metadata_capacity(
+        metadata_limit,
+        current_directory.offset,
+        config.disk_version,
+    );
+    if !current_directory.erased || required > available {
+        current_directory =
+            compact_directory(io, pcache, rcache, &current_directory, global, config, seed)?;
+    }
+
+    let available = metadata_capacity(
+        metadata_limit,
+        current_directory.offset,
+        config.disk_version,
+    );
+    let mut commit = Commit::append(io, pcache, &current_directory, config.metadata_max)?;
+    let can_inline = inline_attr_size <= available;
+    let can_ctz = ctz_size <= available;
+    if size == 0 && !can_inline {
+        return Err(Error::NoSpace);
+    }
+    let is_inline = size == 0 || (size <= inline_limit && size <= scratch.len() && can_inline);
+    if !is_inline && !can_ctz {
+        return Err(Error::NoSpace);
+    }
+    if !is_inline && scratch.is_empty() {
+        return Err(Error::InvalidConfig);
+    }
+    let mut ctz_payload = [0; 8];
+    let inline_size;
+    if is_inline {
+        if size > 0 {
+            read_data(io, rcache, 0, &mut scratch[..size])?;
+        }
+        inline_size = Some(size);
+    } else {
+        let (head, written) = ctz::write_new_from(
+            io,
+            pcache,
+            rcache,
+            size,
+            scratch,
+            |io, rcache, offset, out| read_data(io, rcache, offset, out),
+            |io, rcache| allocate.allocate(io, rcache, directory),
+        )?;
+        if written as usize != size || head == LFS_NULL {
+            return Err(Error::Corrupt);
+        }
+        ctz_payload[..4].copy_from_slice(&head.to_le_bytes());
+        ctz_payload[4..].copy_from_slice(&written.to_le_bytes());
+        inline_size = None;
+    }
+
+    if let Some(name) = create_name {
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_CREATE, id, 0).0,
+            Source::Memory(&[]),
+        )?;
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(
+                LFS_TYPE_REG,
+                id,
+                u16::try_from(name.len()).map_err(|_| Error::NameTooLong)?,
+            )
+            .0,
+            Source::Memory(name),
+        )?;
+    }
+
+    if let Some(size) = inline_size {
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(
+                LFS_TYPE_INLINESTRUCT,
+                id,
+                u16::try_from(size).map_err(|_| Error::FileTooLarge)?,
+            )
+            .0,
+            Source::Memory(&scratch[..size]),
+        )?;
+    } else {
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_CTZSTRUCT, id, 8).0,
+            Source::Memory(&ctz_payload),
+        )?;
+    }
+    commit.finish(io, pcache, rcache, config.disk_version)?;
+
+    let updated = refresh_directory(io, rcache, &current_directory, config.disk_version, seed)?;
+    let file = File::open(io, rcache, &updated, global, id)?;
+    allocate.committed();
+    Ok((updated, file))
+}
+
+fn compact_directory<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    config: FileConfig,
+    seed: u32,
+) -> Result<Directory> {
+    if directory.pair[0] == directory.pair[1] {
+        return Err(Error::Corrupt);
+    }
+    if directory.split && directory.tail == [LFS_NULL; 2]
+        || (directory.tail[0] == LFS_NULL) != (directory.tail[1] == LFS_NULL)
+    {
+        return Err(Error::Corrupt);
+    }
+    match find_attribute(io, rcache, directory, global, LFS_TYPE_MOVESTATE, 0x3ff) {
+        Ok(_) => return Err(Error::Unsupported),
+        Err(Error::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+    let has_user_attributes = metadata::has_user_attributes(io, rcache, directory)?;
+    let target = directory.pair[1];
+    let mut commit = Commit::new_block(
+        io,
+        pcache,
+        rcache,
+        target,
+        directory.revision.wrapping_add(1),
+        config.metadata_max,
+    )?;
+
+    for id in 0..directory.count {
+        let superblock = if id == 0 {
+            find_attribute(io, rcache, directory, global, LFS_TYPE_SUPERBLOCK, id)
+        } else {
+            Err(Error::NotFound)
+        };
+        let name = match superblock {
+            Ok(located) => located,
+            Err(Error::NotFound) => {
+                match find_attribute(io, rcache, directory, global, LFS_TYPE_REG, id) {
+                    Ok(located) => located,
+                    Err(Error::NotFound) => {
+                        find_attribute(io, rcache, directory, global, LFS_TYPE_DIR, id)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        copy_attribute(io, pcache, rcache, &mut commit, name)?;
+
+        let structure = find_struct(io, rcache, directory, global, id)?;
+        copy_attribute(io, pcache, rcache, &mut commit, structure)?;
+
+        if has_user_attributes {
+            for attr_type in 0..=u8::MAX {
+                let tag = Tag::new(LFS_TYPE_USERATTR + u16::from(attr_type), id, 0);
+                match metadata::find_tag(
+                    io,
+                    rcache,
+                    directory,
+                    global,
+                    Query {
+                        mask: (0x7ff << 20) | (0x3ff << 10),
+                        tag: tag.0,
+                        offset: 0,
+                    },
+                ) {
+                    Ok(attribute) => copy_attribute(io, pcache, rcache, &mut commit, attribute)?,
+                    Err(Error::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    if directory.tail != [LFS_NULL; 2] {
+        let mut tail = [0; 8];
+        tail[..4].copy_from_slice(&directory.tail[0].to_le_bytes());
+        tail[4..].copy_from_slice(&directory.tail[1].to_le_bytes());
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(
+                if directory.split {
+                    LFS_TYPE_HARDTAIL
+                } else {
+                    LFS_TYPE_SOFTTAIL
+                },
+                0x3ff,
+                8,
+            )
+            .0,
+            Source::Memory(&tail),
+        )?;
+    }
+
+    commit.finish(io, pcache, rcache, config.disk_version)?;
+    let mut verification_seed = seed;
+    metadata::fetch(
+        io,
+        rcache,
+        [target, directory.pair[0]],
+        config.disk_version,
+        &mut verification_seed,
+    )
+}
+
+fn find_attribute<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    type3: u16,
+    id: u16,
+) -> Result<metadata::LocatedTag> {
+    let query = Tag::new(type3, id, 0);
+    metadata::find_tag(
+        io,
+        rcache,
+        directory,
+        global,
+        Query {
+            mask: query.lookup_mask().0,
+            tag: query.0,
+            offset: 0,
+        },
+    )
+}
+
+fn find_struct<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    id: u16,
+) -> Result<metadata::LocatedTag> {
+    let tag = Tag::new(LFS_TYPE_DIRSTRUCT, id, 0);
+    metadata::find_tag(
+        io,
+        rcache,
+        directory,
+        global,
+        Query {
+            mask: (0x700 << 20) | (0x3ff << 10),
+            tag: tag.0,
+            offset: 0,
+        },
+    )
+}
+
+fn copy_attribute<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    commit: &mut Commit,
+    attribute: metadata::LocatedTag,
+) -> Result<()> {
+    commit.attr(
+        io,
+        pcache,
+        rcache,
+        attribute.tag,
+        Source::Disk {
+            block: attribute.block,
+            offset: attribute.offset,
+        },
+    )
+}
+
+fn metadata_capacity(limit: usize, offset: usize, disk_version: u32) -> usize {
+    let reserve = if disk_version > 0x0002_0000 { 20 } else { 8 };
+    limit
+        .checked_sub(reserve)
+        .and_then(|end| end.checked_sub(offset))
+        .unwrap_or(0)
+}
+
+fn refresh_directory<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    disk_version: u32,
+    seed: u32,
+) -> Result<Directory> {
+    let mut verification_seed = seed;
+    metadata::fetch(
+        io,
+        rcache,
+        directory.pair,
+        disk_version,
+        &mut verification_seed,
+    )
+}
+
+fn get_tag<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    type3: u16,
+    id: u16,
+    out: &mut [u8],
+) -> Result<u32> {
+    let tag = Tag::new(type3, id, 0);
+    get_tag_with_mask(io, rcache, directory, global, tag, tag.lookup_mask().0, out)
+}
+
+fn get_struct_tag<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    id: u16,
+    offset: usize,
+    out: &mut [u8],
+) -> Result<u32> {
+    let tag = Tag::new(LFS_TYPE_DIRSTRUCT, id, 0);
+    let mask = (0x700 << 20) | (0x3ff << 10);
+    metadata::get_slice(
+        io,
+        rcache,
+        directory,
+        global,
+        Query {
+            mask,
+            tag: tag.0,
+            offset,
+        },
+        if out.is_empty() { &mut [] } else { out },
+    )
+}
+
+fn get_tag_with_mask<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    tag: Tag,
+    mask: u32,
+    out: &mut [u8],
+) -> Result<u32> {
+    let mut empty = [];
+    metadata::get_slice(
+        io,
+        rcache,
+        directory,
+        global,
+        Query {
+            mask,
+            tag: tag.0,
+            offset: 0,
+        },
+        if out.is_empty() { &mut empty } else { out },
+    )
+}
+
+fn validate_name(name: &[u8], name_max: u32) -> Result<()> {
+    if name.len() > name_max as usize || name.len() > MAX_TAG_PAYLOAD {
+        return Err(Error::NameTooLong);
+    }
+    if name.is_empty() || name.contains(&0) || name.contains(&b'/') || name == b"." || name == b".."
+    {
+        return Err(Error::InvalidPath);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        MemoryBlockDevice,
+        c_port::allocator::{Lookahead, LookaheadAllocator},
+        types::Config as DeviceConfig,
+    };
+    use core::cell::Cell;
+
+    fn empty_root_image(cfg: DeviceConfig) -> alloc::vec::Vec<u8> {
+        let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 0, None)
+            .unwrap()
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        drop(io);
+        device.as_bytes().to_vec()
+    }
+
+    fn file_config() -> FileConfig {
+        FileConfig {
+            disk_version: 0x0002_0001,
+            file_max: i32::MAX as u32,
+            name_max: 255,
+            inline_max: 64,
+            metadata_max: None,
+        }
+    }
+
+    fn geometry() -> super::super::Geometry {
+        super::super::Geometry {
+            read_size: 16,
+            prog_size: 16,
+            cache_size: 128,
+        }
+    }
+
+    #[test]
+    fn creates_reads_replaces_appends_patches_truncates_and_removes() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 64,
+        };
+        let image = empty_root_image(cfg);
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &image).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut seed = 0;
+        let mut directory =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        // The builder's initial commit predates forward-CRC erased-tail
+        // markers, so verify the tail directly before enabling append.
+        let erased = [0xff; 16];
+        let mut tail_off = directory.offset;
+        while tail_off < cfg.block_size {
+            let len = core::cmp::min(erased.len(), cfg.block_size - tail_off);
+            assert_eq!(
+                io.compare(
+                    None,
+                    &mut rcache,
+                    len,
+                    directory.pair[0],
+                    tail_off,
+                    &erased[..len]
+                )
+                .unwrap(),
+                core::cmp::Ordering::Equal
+            );
+            tail_off += len;
+        }
+        directory.erased = true;
+        let mut next_block = 2;
+        let config = file_config();
+
+        let (updated, mut file) = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"record.bin",
+            b"initial",
+            &mut scratch,
+            config,
+            seed,
+            || {
+                let block = next_block;
+                next_block += 1;
+                Ok(block)
+            },
+        )
+        .unwrap();
+        directory = updated;
+        assert!(file.is_inline());
+        assert!(directory.erased, "{directory:?}");
+        let mut bytes = [0; 16];
+        assert_eq!(
+            file.read_at(&mut io, &mut rcache, &directory, 0, &mut bytes)
+                .unwrap(),
+            7
+        );
+        assert_eq!(&bytes[..7], b"initial");
+        let mut inline_slice = [0; 4];
+        assert_eq!(
+            file.read_at(&mut io, &mut rcache, &directory, 3, &mut inline_slice)
+                .unwrap(),
+            4
+        );
+        assert_eq!(&inline_slice, b"tial");
+
+        let data = [0x31; 1300];
+        let (updated, updated_file) = file
+            .replace(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                &data,
+                &mut scratch,
+                config,
+                seed,
+                || {
+                    let block = next_block;
+                    next_block += 1;
+                    Ok(block)
+                },
+            )
+            .unwrap();
+        directory = updated;
+        file = updated_file;
+        assert!(!file.is_inline());
+        assert_eq!(file.size(), data.len() as u32);
+
+        let suffix = [0x72; 31];
+        let (updated, updated_file) = file
+            .append(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                &suffix,
+                &mut scratch,
+                config,
+                seed,
+                || {
+                    let block = next_block;
+                    next_block += 1;
+                    Ok(block)
+                },
+            )
+            .unwrap();
+        directory = updated;
+        file = updated_file;
+        assert_eq!(file.size(), (data.len() + suffix.len()) as u32);
+
+        let patch = [0x55; 4];
+        let (updated, updated_file) = file
+            .write_at(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                510,
+                &patch,
+                &mut scratch,
+                config,
+                seed,
+                || {
+                    let block = next_block;
+                    next_block += 1;
+                    Ok(block)
+                },
+            )
+            .unwrap();
+        directory = updated;
+        file = updated_file;
+        let mut actual = [0; 4];
+        file.read_at(&mut io, &mut rcache, &directory, 510, &mut actual)
+            .unwrap();
+        assert_eq!(actual, patch);
+
+        let extension = [0x44];
+        let (updated, updated_file) = file
+            .write_at(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                1340,
+                &extension,
+                &mut scratch,
+                config,
+                seed,
+                || {
+                    let block = next_block;
+                    next_block += 1;
+                    Ok(block)
+                },
+            )
+            .unwrap();
+        directory = updated;
+        file = updated_file;
+        let mut gap = [0; 10];
+        file.read_at(&mut io, &mut rcache, &directory, 1331, &mut gap)
+            .unwrap();
+        assert_eq!(&gap[..9], &[0xff; 9]);
+        assert_eq!(gap[9], extension[0]);
+
+        let (updated, updated_file) = file
+            .truncate(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                40,
+                &mut scratch,
+                config,
+                seed,
+                || {
+                    let block = next_block;
+                    next_block += 1;
+                    Ok(block)
+                },
+            )
+            .unwrap();
+        directory = updated;
+        file = updated_file;
+        assert!(file.is_inline());
+        assert_eq!(file.size(), 40);
+        let mut readback = [0; 40];
+        assert_eq!(
+            file.read_at(&mut io, &mut rcache, &directory, 0, &mut readback)
+                .unwrap(),
+            readback.len()
+        );
+        assert_eq!(readback, [0x31; 40]);
+
+        let removed = file
+            .remove(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                config,
+                seed,
+                || Ok(0),
+            )
+            .unwrap();
+        assert!(matches!(
+            File::open(&mut io, &mut rcache, &removed, None, file.id()),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            File::open(&mut io, &mut rcache, &removed, None, file.id()),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn lookahead_allocator_reclaims_replaced_and_removed_file_blocks() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 6,
+        };
+        let image = empty_root_image(cfg);
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &image).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut seed = 0;
+        let mut directory =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        directory.erased = true;
+
+        let mut lookahead_bitmap = [0; 1];
+        let mut lookahead =
+            Lookahead::new(cfg.block_count as u32, seed, &mut lookahead_bitmap).unwrap();
+        let current_file = Cell::new(None);
+        let mut traversal = |io: &mut BlockIo<'_, MemoryBlockDevice>,
+                             rcache: &mut Cache<'_>,
+                             directory: &Directory,
+                             visit: &mut dyn FnMut(u32) -> Result<()>| {
+            visit(directory.pair[0])?;
+            visit(directory.pair[1])?;
+            if let Some((head, size)) = current_file.get() {
+                ctz::traverse(io, None, rcache, head, size, |block| visit(block))?;
+            }
+            Ok(())
+        };
+        let config = FileConfig {
+            inline_max: 16,
+            ..file_config()
+        };
+
+        let (updated, mut file) = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"record.bin",
+            &[0x31; 1000],
+            &mut scratch,
+            config,
+            seed,
+            LookaheadAllocator::new(&mut lookahead, &mut traversal),
+        )
+        .unwrap();
+        directory = updated;
+        let Storage::Ctz { head } = file.storage else {
+            panic!("large file should use CTZ storage");
+        };
+        current_file.set(Some((head, file.size())));
+
+        for byte in [0x42, 0x53, 0x64, 0x75] {
+            let (updated, updated_file) = file
+                .replace(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    &directory,
+                    &[byte; 1000],
+                    &mut scratch,
+                    config,
+                    seed,
+                    LookaheadAllocator::new(&mut lookahead, &mut traversal),
+                )
+                .unwrap();
+            directory = updated;
+            file = updated_file;
+            let Storage::Ctz { head } = file.storage else {
+                panic!("large file should use CTZ storage");
+            };
+            current_file.set(Some((head, file.size())));
+        }
+
+        let mut readback = [0; 1000];
+        assert_eq!(
+            file.read_at(&mut io, &mut rcache, &directory, 0, &mut readback)
+                .unwrap(),
+            readback.len()
+        );
+        assert_eq!(readback, [0x75; 1000]);
+
+        let directory = file
+            .remove(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                config,
+                seed,
+                LookaheadAllocator::new(&mut lookahead, &mut traversal),
+            )
+            .unwrap();
+        current_file.set(None);
+        let (_, recreated) = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"record.bin",
+            &[0x86; 1000],
+            &mut scratch,
+            config,
+            seed,
+            LookaheadAllocator::new(&mut lookahead, &mut traversal),
+        )
+        .unwrap();
+        assert_eq!(recreated.size(), 1000);
+    }
+
+    #[test]
+    fn compacts_a_full_metadata_pair_and_preserves_the_file() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 16,
+        };
+        let image = empty_root_image(cfg);
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &image).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut seed = 0;
+        let mut directory =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        directory.erased = true;
+        let config = FileConfig {
+            metadata_max: Some(256),
+            ..file_config()
+        };
+        let (updated, mut file) = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"record.bin",
+            &[0x11; 32],
+            &mut scratch,
+            config,
+            seed,
+            || Ok(2),
+        )
+        .unwrap();
+        directory = updated;
+
+        let attr_payload = [0xa1, 0xb2, 0xc3];
+        let mut attr_commit = Commit::append(&io, &pcache, &directory, None).unwrap();
+        attr_commit
+            .attr(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                Tag::new(LFS_TYPE_USERATTR + 3, file.id(), attr_payload.len() as u16).0,
+                Source::Memory(&attr_payload),
+            )
+            .unwrap();
+        attr_commit
+            .finish(&mut io, &mut pcache, &mut rcache, config.disk_version)
+            .unwrap();
+        directory =
+            refresh_directory(&mut io, &mut rcache, &directory, config.disk_version, seed).unwrap();
+        file = File::open(&mut io, &mut rcache, &directory, None, file.id()).unwrap();
+
+        for byte in 0x20..0x40 {
+            let (updated, updated_file) = file
+                .replace(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    &directory,
+                    &[byte; 32],
+                    &mut scratch,
+                    config,
+                    seed,
+                    || Ok(2),
+                )
+                .unwrap();
+            directory = updated;
+            file = updated_file;
+        }
+
+        let mut readback = [0; 32];
+        assert_eq!(
+            file.read_at(&mut io, &mut rcache, &directory, 0, &mut readback)
+                .unwrap(),
+            readback.len()
+        );
+        assert_eq!(readback, [0x3f; 32]);
+        let mut attr_readback = [0; 3];
+        metadata::get_slice(
+            &mut io,
+            &mut rcache,
+            &directory,
+            None,
+            Query {
+                mask: (0x7ff << 20) | (0x3ff << 10),
+                tag: Tag::new(LFS_TYPE_USERATTR + 3, file.id(), 0).0,
+                offset: 0,
+            },
+            &mut attr_readback,
+        )
+        .unwrap();
+        assert_eq!(attr_readback, attr_payload);
+        let id = file.id();
+        let removed = file
+            .remove(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                config,
+                seed,
+                || Ok(2),
+            )
+            .unwrap();
+        assert_eq!(
+            File::open(&mut io, &mut rcache, &removed, None, id),
+            Err(Error::NotFound)
+        );
+    }
+}
