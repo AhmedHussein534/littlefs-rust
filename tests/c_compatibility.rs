@@ -15,8 +15,8 @@ use littlefs_rust::{
         commit::{Commit, Source},
         config::DISABLED,
         file::{
-            File, FileConfig, commit_tail_and_state, drop_empty_segment, relocate_hard_tail,
-            split_directory,
+            File, FileConfig, commit_tail_and_state, drop_empty_segment,
+            relocate_child_in_parent_tail, relocate_hard_tail, split_directory,
         },
         file_handle::{DirectFileHandle, FileHandle, HandleTracker, OpenFlags, SeekFrom},
         lifecycle::{self, Limits, Options},
@@ -3228,6 +3228,233 @@ fn relocate_split_tail<D: BlockDevice>(
         0,
     )?;
     Ok(())
+}
+
+fn relocate_child<D: BlockDevice>(
+    device: &mut D,
+    replacement: u32,
+) -> littlefs_rust::types::Result<()> {
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let parent = metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0)?;
+    let child = metadata::fetch(
+        &mut io,
+        &mut rc,
+        parent.tail,
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )?;
+    relocate_child_in_parent_tail(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &parent,
+        1,
+        &child,
+        GlobalState::default(),
+        replacement,
+        FILE_CONFIG,
+        0,
+    )?;
+    Ok(())
+}
+
+fn assert_nested_readable(image: &[u8]) {
+    assert_eq!(oracle("read", Some("dir/record"), image, &[]), b"nested");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+    let mounted = lifecycle::mount(
+        &mut device,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    assert_eq!(mounted.global_state, GlobalState::default());
+    let namespace = Namespace {
+        root: mounted.root.pair,
+        disk_version: mounted.superblock.version,
+        global: Some(mounted.global_state),
+    };
+    let mut seed = mounted.seed;
+    let mut io = BlockIo::new(mounted.unmount(), GEOMETRY).unwrap();
+    let mut read = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let entry = namespace
+        .resolve(&mut io, &mut rc, b"dir/record", &mut seed)
+        .unwrap();
+    let parent = entry.parent.unwrap();
+    let file = File::open(&mut io, &mut rc, &parent, None, entry.id).unwrap();
+    let mut data = [0; 6];
+    assert_eq!(
+        file.read_at(&mut io, &mut rc, &parent, 0, &mut data)
+            .unwrap(),
+        6
+    );
+    assert_eq!(&data, b"nested");
+}
+
+fn add_balanced_child_shares(image: &[u8]) -> Vec<u8> {
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let parent =
+        metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0).unwrap();
+    let child = metadata::fetch(
+        &mut io,
+        &mut rc,
+        parent.tail,
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    let delta = GlobalState {
+        tag: 0x1000_0000,
+        pair: [7, 8],
+    };
+    for directory in [&parent, &child] {
+        commit_tail_and_state(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            directory,
+            None,
+            None,
+            delta,
+            FILE_CONFIG,
+            0,
+        )
+        .unwrap();
+    }
+    drop(io);
+    device.as_bytes().to_vec()
+}
+
+#[test]
+fn c_and_rust_read_colocated_parent_tail_relocation_at_all_cuts() {
+    let base = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let shared = add_balanced_child_shares(&base);
+    for image in [&base, &shared] {
+        assert_nested_readable(image);
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        relocate_child(&mut complete, 60).unwrap();
+        assert_nested_readable(complete.device.as_bytes());
+        let updated = oracle("write", Some("dir/new"), complete.device.as_bytes(), b"new");
+        assert_eq!(oracle("read", Some("dir/new"), &updated, &[]), b"new");
+        assert_nested_readable(&updated);
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(relocate_child(&mut failed, 60).is_err());
+                assert_nested_readable(failed.device.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn colocated_parent_tail_relocation_rejects_bad_inputs_before_writing() {
+    let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    {
+        let mut read = [0; 128];
+        let mut prog = [0; 128];
+        let mut rc = Cache::new(&mut read);
+        let mut pc = Cache::new(&mut prog);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let parent =
+            metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0).unwrap();
+        let child = metadata::fetch(
+            &mut io,
+            &mut rc,
+            parent.tail,
+            FILE_CONFIG.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(
+            relocate_child_in_parent_tail(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &child,
+                GlobalState::default(),
+                parent.pair[0],
+                FILE_CONFIG,
+                0
+            ),
+            Err(Error::InvalidConfig)
+        );
+        assert_eq!(
+            relocate_child_in_parent_tail(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                parent.count,
+                &child,
+                GlobalState::default(),
+                60,
+                FILE_CONFIG,
+                0
+            ),
+            Err(Error::InvalidConfig)
+        );
+        let mut stale = child;
+        stale.revision = stale.revision.wrapping_add(1);
+        assert_eq!(
+            relocate_child_in_parent_tail(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &stale,
+                GlobalState::default(),
+                60,
+                FILE_CONFIG,
+                0
+            ),
+            Err(Error::InvalidConfig)
+        );
+        let limited = FileConfig {
+            metadata_max: Some(128),
+            ..FILE_CONFIG
+        };
+        assert_eq!(
+            relocate_child_in_parent_tail(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &parent,
+                1,
+                &child,
+                GlobalState::default(),
+                60,
+                limited,
+                0
+            ),
+            Err(Error::Unsupported)
+        );
+    }
+    assert_eq!(device.as_bytes(), image);
 }
 
 #[test]
