@@ -406,6 +406,92 @@ fn managed_lookahead_scan_failure_requires_remount() {
 }
 
 #[test]
+fn failed_mount_reads_can_retry_with_the_same_working_buffers() {
+    use std::cell::Cell;
+
+    struct FaultyRead {
+        inner: MemoryBlockDevice,
+        calls: Cell<usize>,
+        fail_at: Cell<usize>,
+    }
+    impl BlockDevice for FaultyRead {
+        fn config(&self) -> Config {
+            self.inner.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<(), Error> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call == self.fail_at.get() {
+                out.fill(0x5a);
+                return Err(Error::Io);
+            }
+            self.inner.read(block, off, out)
+        }
+        fn prog(&mut self, _: u32, _: usize, _: &[u8]) -> Result<(), Error> {
+            panic!("mount must not program")
+        }
+        fn erase(&mut self, _: u32) -> Result<(), Error> {
+            panic!("mount must not erase")
+        }
+        fn sync(&mut self) -> Result<(), Error> {
+            panic!("mount and unmount must not sync")
+        }
+    }
+
+    let image = include_bytes!("c_v2_9_3.img");
+    let mut device = FaultyRead {
+        inner: MemoryBlockDevice::from_bytes(CFG, image).unwrap(),
+        calls: Cell::new(0),
+        fail_at: Cell::new(usize::MAX),
+    };
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut bitmap = [0; 8];
+    lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap()
+    .unmount();
+    let mount_reads = device.calls.get();
+    assert!(mount_reads > 0);
+
+    for fail_at in 0..mount_reads {
+        device.calls.set(0);
+        device.fail_at.set(fail_at);
+        assert!(matches!(
+            lifecycle::mount_managed(
+                &mut device,
+                managed_options(),
+                &mut read,
+                &mut program,
+                &mut bitmap,
+            ),
+            Err(Error::Io)
+        ));
+        device.fail_at.set(usize::MAX);
+        let mut mounted = lifecycle::mount_managed(
+            &mut device,
+            managed_options(),
+            &mut read,
+            &mut program,
+            &mut bitmap,
+        )
+        .unwrap();
+        let mut file = mounted.open_file(b"/dir/data").unwrap();
+        let mut out = [0; 6];
+        assert_eq!(file.read(&mut out), Ok(6));
+        assert_eq!(&out, b"oracle");
+        drop(file);
+        mounted.unmount();
+        assert_eq!(device.inner.as_bytes(), image);
+    }
+}
+
+#[test]
 fn formats_remounts_and_recovers_one_damaged_half() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
