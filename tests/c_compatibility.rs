@@ -2480,6 +2480,86 @@ fn c_reads_interrupted_atomic_directory_removal_in_split_parent() {
     }
 }
 
+fn rust_remove_separate_predecessor(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    mutation::remove(
+        &ns,
+        &mut io,
+        &mut Cache::new(&mut prog),
+        &mut Cache::new(&mut read),
+        b"a",
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn c_recovers_directory_removal_with_separate_predecessor() {
+    let mut fixture = oracle("mkdir", Some("a"), &c_format(), &[]);
+    fixture = oracle("mkdir", Some("b"), &fixture, &[]);
+    fixture = oracle("write", Some("b/file"), &fixture, b"data");
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    rust_remove_separate_predecessor(&mut complete).unwrap();
+    assert_eq!(
+        oracle("exists", Some("a"), complete.device.as_bytes(), &[]),
+        [0]
+    );
+    assert_eq!(
+        oracle("read", Some("b/file"), complete.device.as_bytes(), &[]),
+        b"data"
+    );
+    let mut orphan_seen = false;
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = make(Some(cut), torn);
+            assert_eq!(
+                rust_remove_separate_predecessor(&mut failed),
+                Err(Error::Io)
+            );
+            let mut rust_image =
+                MemoryBlockDevice::from_bytes(CONFIG, failed.device.as_bytes()).unwrap();
+            let state = mounted_state(&mut rust_image);
+            orphan_seen |= state.orphan_count() != 0;
+            if state != GlobalState::default() {
+                recovery::recover_orphans(
+                    &mut rust_image,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+            }
+            assert_eq!(mounted_state(&mut rust_image), GlobalState::default());
+            let c_image = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+            for image in [rust_image.as_bytes(), c_image.as_slice()] {
+                assert_eq!(
+                    oracle("read", Some("b/file"), image, &[]),
+                    b"data",
+                    "cut {cut} torn {torn}"
+                );
+                let a = oracle("exists", Some("a"), image, &[]);
+                assert!(a == [0] || a == [2], "cut {cut} torn {torn}");
+            }
+        }
+    }
+    assert!(orphan_seen);
+}
+
 fn rust_mkdir_split_parent(
     device: &mut RecoveryCut,
     pair: [u32; 2],

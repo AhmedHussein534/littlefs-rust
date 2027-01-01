@@ -1349,7 +1349,7 @@ fn same_pair_replacement_and_atomic_empty_directory_removal() {
 }
 
 #[test]
-fn directory_removal_requires_direct_predecessor() {
+fn directory_removal_with_separate_predecessor() {
     let (mut device, ns) = setup();
     let mut r = [0; 128];
     let mut p = [0; 128];
@@ -1381,20 +1381,35 @@ fn directory_removal_requires_direct_predecessor() {
         ),
         Err(Error::Unsupported)
     ));
-    assert!(matches!(
-        mutation::remove(
-            &ns, &mut io, &mut pc, &mut rc, b"a", FC, &mut seed, &mut alloc
-        ),
-        Err(Error::Unsupported)
-    ));
-    mutation::remove(
-        &ns, &mut io, &mut pc, &mut rc, b"b", FC, &mut seed, &mut alloc,
-    )
-    .unwrap();
     mutation::remove(
         &ns, &mut io, &mut pc, &mut rc, b"a", FC, &mut seed, &mut alloc,
     )
     .unwrap();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"a", &mut seed),
+        Err(Error::NotFound)
+    ));
+    assert!(ns.resolve(&mut io, &mut rc, b"b", &mut seed).is_ok());
+    mutation::remove(
+        &ns, &mut io, &mut pc, &mut rc, b"b", FC, &mut seed, &mut alloc,
+    )
+    .unwrap();
+    drop(io);
+    assert_eq!(
+        lifecycle::mount(
+            &mut device,
+            Options {
+                geometry: GEO,
+                disk_version: FC.disk_version,
+                limits: Limits::default()
+            },
+            &mut [0; 128],
+            &mut [0; 128]
+        )
+        .unwrap()
+        .global_state,
+        GlobalState::default()
+    );
 }
 
 #[test]

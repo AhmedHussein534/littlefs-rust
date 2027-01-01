@@ -99,7 +99,8 @@ pub fn create<D: BlockDevice>(
     )
 }
 
-/// Remove a file, or an empty directory when its unlink can be atomic.
+/// Remove a file or an empty directory, using an orphan marker when its
+/// predecessor differs from its parent. Split segments cannot be left empty.
 pub fn remove<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -121,7 +122,7 @@ pub fn remove<D: BlockDevice>(
         config.disk_version,
         seed,
     )?;
-    let mut dir = found.directory;
+    let dir = found.directory;
     match found.entry_type {
         None => Err(Error::NotFound),
         Some(LFS_TYPE_DIR) => {
@@ -134,51 +135,109 @@ pub fn remove<D: BlockDevice>(
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, rcache, &child, &mut share)?;
             if ((head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1)
-                || !same_pair(dir.tail, child.pair)
-                || share != GlobalState::default()
-                || same_pair(child.tail, child.pair)
-                || same_pair(child.tail, dir.pair)
+                || child.pair.iter().any(|b| dir.pair.contains(b))
+                || child
+                    .tail
+                    .iter()
+                    .any(|b| child.pair.contains(b) || dir.pair.contains(b))
             {
                 return Err(Error::Unsupported);
             }
-            allocator.begin()?;
-            let result = (|| {
-                let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-                if !dir.erased
-                    || file::metadata_capacity(limit, dir.offset, config.disk_version) < 16
+            if !same_pair(dir.tail, child.pair) {
+                let mut predecessor =
+                    metadata::fetch(io, rcache, [0, 1], config.disk_version, seed)?;
+                let mut visited = Vec::new();
+                loop {
+                    if visited.len() >= io.device.config().block_count {
+                        return Err(Error::Corrupt);
+                    }
+                    if visited
+                        .iter()
+                        .any(|pair: &[u32; 2]| pair.iter().any(|b| predecessor.pair.contains(b)))
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    visited.push(predecessor.pair);
+                    if same_pair(predecessor.tail, child.pair) {
+                        break;
+                    }
+                    predecessor =
+                        metadata::fetch(io, rcache, predecessor.tail, config.disk_version, seed)?;
+                }
+                if predecessor.split
+                    || predecessor.pair.iter().any(|b| {
+                        dir.pair.contains(b) || child.pair.contains(b) || child.tail.contains(b)
+                    })
                 {
-                    dir = file::compact_directory(
-                        io, pcache, rcache, &dir, ns.global, config, *seed,
+                    return Err(Error::Unsupported);
+                }
+                allocator.begin()?;
+                let result = (|| {
+                    let delta = GlobalState {
+                        tag: 0x8000_0000,
+                        pair: [0, 0],
+                    };
+                    file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &predecessor,
+                        None,
+                        None,
+                        GlobalState::default(),
+                        config,
+                        *seed,
                     )?;
+                    let updated = file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &dir,
+                        None,
+                        Some(found.id),
+                        delta,
+                        config,
+                        *seed,
+                    )?;
+                    let mut unlink_delta = delta;
+                    unlink_delta.xor(share);
+                    file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &predecessor,
+                        Some((child.tail, false)),
+                        None,
+                        unlink_delta,
+                        config,
+                        *seed,
+                    )?;
+                    allocator.committed();
+                    Ok(updated)
+                })();
+                if result.is_err() {
+                    allocator.failed();
                 }
-                if file::metadata_capacity(limit, dir.offset, config.disk_version) < 16 {
-                    return Err(Error::NoSpace);
-                }
-                let mut tail = [0; 8];
-                tail[..4].copy_from_slice(&child.tail[0].to_le_bytes());
-                tail[4..].copy_from_slice(&child.tail[1].to_le_bytes());
-                let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
-                commit.attr(
-                    io,
-                    pcache,
-                    rcache,
-                    Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
-                    Source::Memory(&[]),
-                )?;
-                commit.attr(
-                    io,
-                    pcache,
-                    rcache,
-                    Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
-                    Source::Memory(&tail),
-                )?;
-                commit.finish(io, pcache, rcache, config.disk_version)?;
-                let updated =
-                    file::refresh_directory(io, rcache, &dir, config.disk_version, *seed)?;
+                return result;
+            }
+            if dir.split {
+                return Err(Error::Unsupported);
+            }
+            allocator.begin()?;
+            let result = file::commit_tail_and_state(
+                io,
+                pcache,
+                rcache,
+                &dir,
+                Some((child.tail, false)),
+                Some(found.id),
+                share,
+                config,
+                *seed,
+            );
+            if result.is_ok() {
                 allocator.committed();
-                Ok(updated)
-            })();
-            if result.is_err() {
+            } else {
                 allocator.failed();
             }
             result
