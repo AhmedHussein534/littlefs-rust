@@ -194,8 +194,8 @@ pub fn remove<D: BlockDevice>(
     }
 }
 
-/// Create a directory in an unsplit parent using a single parent commit.
-/// Split parents, relocation, and recovery are not implemented. Corrupt
+/// Create a directory when its containing segment is the tail predecessor.
+/// Other split segments, relocation, and recovery are not implemented. Corrupt
 /// freshly allocated child blocks are retried only when the allocator
 /// explicitly guarantees they remain reserved for the transaction.
 pub fn mkdir<D: BlockDevice>(
@@ -209,14 +209,23 @@ pub fn mkdir<D: BlockDevice>(
     mut allocator: impl BlockAllocator<D>,
 ) -> Result<Directory> {
     check(ns, config)?;
-    let (mut dir, name) = parent(ns, io, rcache, path, seed)?;
-    if dir.split {
-        return Err(Error::Unsupported);
-    }
+    let (head, name) = parent(ns, io, rcache, path, seed)?;
     validate_name(name, config)?;
-    let found = metadata::lookup_name(io, rcache, &dir, ns.global, name)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        &head,
+        ns.global,
+        name,
+        config.disk_version,
+        seed,
+    )?;
     if found.entry_type.is_some() {
         return Err(Error::AlreadyExists);
+    }
+    let mut dir = found.directory;
+    if dir.split {
+        return Err(Error::Unsupported);
     }
     if dir.count >= 0x3ff {
         return Err(Error::NoSpace);

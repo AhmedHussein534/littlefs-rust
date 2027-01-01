@@ -87,11 +87,12 @@ Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
 moves reject operations that would empty a split segment. Directory creation
-requires an unsplit parent. Empty directory removal is supported only when its
+supports an unsplit parent or the last segment of a split parent; earlier
+segments remain guarded. Empty directory removal is supported only when its
 parent directly precedes it in the metadata tail and the child has no global
 state share, so unlink and tail update fit in one atomic commit. Directory
-replacement and cross-pair directory moves remain guarded. Cross-pair file
-rename returns the modified destination segment and uses littlefs move state;
+replacement and cross-pair directory moves are supported with restrictions.
+Cross-pair rename returns the modified destination segment and uses littlefs move state;
 after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
