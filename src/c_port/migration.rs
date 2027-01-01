@@ -458,27 +458,55 @@ pub fn migrate<D: BlockDevice>(
             dirs[segments[index].directory].new = segments[index].pair;
         }
     }
-    for index in 1..segments.len() {
-        io.erase_validate(&mut rcache, segments[index].pair[1])?;
-        write_directory(
-            &mut io,
-            &mut rcache,
-            &mut pcache,
-            &dirs,
-            &segments,
-            index,
-            segments[index].pair[0],
-            limits,
-            1,
-            sb.block_count,
-        )?;
-        metadata::fetch(
-            &mut io,
-            &mut rcache,
-            segments[index].pair,
-            lifecycle::DISK_VERSION,
-            &mut 0,
-        )?;
+    let mut index = 1;
+    while index < segments.len() {
+        let bad_half = match io.erase_validate(&mut rcache, segments[index].pair[1]) {
+            Ok(()) => {
+                match write_directory(
+                    &mut io,
+                    &mut rcache,
+                    &mut pcache,
+                    &dirs,
+                    &segments,
+                    index,
+                    segments[index].pair[0],
+                    limits,
+                    1,
+                    sb.block_count,
+                ) {
+                    Ok(()) => match metadata::fetch(
+                        &mut io,
+                        &mut rcache,
+                        segments[index].pair,
+                        lifecycle::DISK_VERSION,
+                        &mut 0,
+                    ) {
+                        Ok(_) => None,
+                        Err(Error::Corrupt) => Some(0),
+                        Err(error) => return Err(error),
+                    },
+                    Err(Error::Corrupt) => Some(0),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(Error::Corrupt) => Some(1),
+            Err(error) => return Err(error),
+        };
+        if let Some(half) = bad_half {
+            // No v2 metadata is published yet. Abandon the bad block and
+            // rewrite every segment because directory pointers may change.
+            pcache.zero();
+            rcache.zero();
+            let replacement = used.iter().position(|used| !used).ok_or(Error::NoSpace)?;
+            used[replacement] = true;
+            segments[index].pair[half] = replacement as u32;
+            if segments[index - 1].directory != segments[index].directory {
+                dirs[segments[index].directory].new = segments[index].pair;
+            }
+            index = 1;
+        } else {
+            index += 1;
+        }
     }
     write_directory(
         &mut io,

@@ -90,20 +90,25 @@ mod migration_tests {
             }
         });
     }
-    fn oracle(image: &[u8], command: &str) -> Option<Vec<u8>> {
+    fn oracle_result(image: &[u8], command: &str) -> Option<std::process::Output> {
         let path = std::env::var_os("LFS_C_V1_MIGRATION_ORACLE")?;
         let mut child = Command::new(path)
             .arg(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(image).unwrap();
-        let output = child.wait_with_output().unwrap();
+        Some(child.wait_with_output().unwrap())
+    }
+    fn oracle(image: &[u8], command: &str) -> Option<Vec<u8>> {
+        let output = oracle_result(image, command)?;
         assert!(
             output.status.success(),
-            "C oracle {command}: {:?}",
-            output.status
+            "C oracle {command}: {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
         Some(output.stdout)
     }
@@ -861,6 +866,185 @@ mod migration_tests {
         mount.close_append_file(&mut file).unwrap();
         assert!(mount.try_unmount().is_ok());
         oracle(&image, "check-many-written").unwrap();
+    }
+
+    struct BadBlocks<'a> {
+        inner: Fault<'a>,
+        mask: u32,
+        operation: u8,
+    }
+    impl BlockDevice for BadBlocks<'_> {
+        fn config(&self) -> Config {
+            self.inner.config()
+        }
+        fn read(&self, block: u32, offset: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+            if self.operation == 2 && self.mask & (1u32 << block) != 0 {
+                return Err(Error::Corrupt);
+            }
+            self.inner.read(block, offset, out)
+        }
+        fn prog(&mut self, block: u32, offset: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+            if self.operation == 1 && self.mask & (1u32 << block) != 0 {
+                return Err(Error::Corrupt);
+            }
+            self.inner.prog(block, offset, data)
+        }
+        fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+            if self.operation == 0 && self.mask & (1u32 << block) != 0 {
+                return Err(Error::Corrupt);
+            }
+            self.inner.erase(block)
+        }
+        fn sync(&mut self) -> littlefs_rust::Result<()> {
+            self.inner.sync()
+        }
+    }
+
+    #[test]
+    fn retries_bad_metadata_blocks_and_preserves_cross_segment_pointers() {
+        let input = many_fixture();
+        for (operation, mask) in [
+            (0, 1 << 12),
+            (0, 1 << 13),
+            (0, 1 << 14),
+            (0, 1 << 15),
+            (1, 1 << 12),
+            (1, 1 << 14),
+            (2, 1 << 13),
+            (2, 1 << 15),
+            (0, 0xf000),
+        ] {
+            let mut image = input;
+            let mut dev = BadBlocks {
+                inner: Fault {
+                    image: &mut image,
+                    call: 0,
+                    fail: usize::MAX,
+                    mode: 0,
+                },
+                mask,
+                operation,
+            };
+            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+            verify_many(&mut image);
+            oracle(&image, "check-many");
+        }
+    }
+
+    #[test]
+    fn c_migration_bad_block_observations() {
+        let input = many_fixture();
+        for (command, succeeds) in [("bad-erase-12", false), ("bad-program-12", false),
+            ("bad-erase-14", true), ("bad-program-14", true)] {
+            if let Some(output) = oracle_result(&input, command) {
+                assert_eq!(output.status.success(), succeeds, "{command}: {}", String::from_utf8_lossy(&output.stderr));
+                if succeeds {
+                    let mut image = output.stdout;
+                    verify_many(&mut image);
+                    oracle(&image, "check-many").unwrap();
+                } else {
+                    assert_eq!(output.status.code(), Some(4));
+                    assert!(String::from_utf8_lossy(&output.stderr).contains("-84"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bad_block_retry_survives_every_write_interruption() {
+        let input = many_fixture();
+        let mut baseline = input;
+        let mut complete = BadBlocks {
+            inner: Fault {
+                image: &mut baseline,
+                call: 0,
+                fail: usize::MAX,
+                mode: 0,
+            },
+            mask: 1 << 14,
+            operation: 1,
+        };
+        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        let calls = complete.inner.call;
+        for mode in 0..3 {
+            for cut in 0..calls {
+                let mut image = input;
+                let mut fault = BadBlocks {
+                    inner: Fault {
+                        image: &mut image,
+                        call: 0,
+                        fail: cut,
+                        mode,
+                    },
+                    mask: 1 << 14,
+                    operation: 1,
+                };
+                assert!(
+                    migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err()
+                );
+                let cfg = Config {
+                    block_size: 512,
+                    block_count: 32,
+                };
+                let mut dev = SliceBlockDevice::new(cfg, &mut image).unwrap();
+                if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
+                    let mut io = BlockIo::new(&mut dev, GEOMETRY).unwrap();
+                    let mut buffer = [0; 64];
+                    let mut cache = Cache::new(&mut buffer);
+                    let sb = legacy::mount(&mut io, &mut cache).unwrap();
+                    let root = legacy::fetch(&mut io, &mut cache, sb.root).unwrap();
+                    let mut offset = 16;
+                    let mut count = 0;
+                    while let Some(entry) =
+                        legacy::entry(&mut io, &mut cache, &root, offset).unwrap()
+                    {
+                        offset = entry.next_offset;
+                        count += 1;
+                    }
+                    assert_eq!(count, 28);
+                    drop(io);
+                    let mut retry = BadBlocks {
+                        inner: Fault {
+                            image: &mut image,
+                            call: 0,
+                            fail: usize::MAX,
+                            mode: 0,
+                        },
+                        mask: 1 << 14,
+                        operation: 1,
+                    };
+                    migration::migrate(&mut retry, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                }
+                verify_many(&mut image);
+                oracle(&image, "check-many");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_superblock_failure_and_exhausted_retries_remain_fail_closed() {
+        for (mask, operation, expected) in [
+            (1 << 1, 0, Error::Corrupt),
+            (1 << 1, 1, Error::Corrupt),
+            (0xf000, 0, Error::NoSpace),
+        ] {
+            let mut image = *include_bytes!("c_v1_7_2.img");
+            let mut dev = BadBlocks {
+                inner: Fault {
+                    image: &mut image,
+                    call: 0,
+                    fail: usize::MAX,
+                    mode: 0,
+                },
+                mask,
+                operation,
+            };
+            assert_eq!(
+                migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+                Err(expected)
+            );
+            verify_v1(&mut image);
+        }
     }
 
     #[test]

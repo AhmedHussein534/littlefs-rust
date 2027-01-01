@@ -353,8 +353,9 @@ directories are combined, and oversized directories are divided into v2
 segments. Cyclic or multiply referenced directories and metadata/data overlap
 fail closed; unlike C, two free blocks are required for every non-root segment. Shared CTZ blocks are
 reserved once but every file chain is independently checked for cycles and
-inconsistent skip pointers. It does not retry bad blocks or migrate in
-`no-alloc` mode.
+inconsistent skip pointers. Corrupt allocatable metadata blocks are retried;
+a retry can exhaust free space after changing unused blocks. Migration in
+`no-alloc` mode is not implemented.
 
 The C v2.9.3 reference (`tests/c_oracle/littlefs/lfs.c`) handles these cases as
 follows:
@@ -368,8 +369,10 @@ follows:
   without an explicit shared-file-block rejection or CTZ consistency validation.
 - `lfs_dir_compact` retries `LFS_ERR_CORRUPT` on allocatable metadata blocks but
   refuses to relocate the superblock. The migration's fixed copy into
-  `dir1.head[1]` returns erase/program errors directly without retry. Rust also
-  fails on bad fixed superblock blocks, although its error need not match C.
+  `dir1.head[1]` returns erase/program errors directly without retry. In the
+  oversized fixture, C returns `CORRUPT` for bad erase or program on free block
+  12 but succeeds with the same failures on block 14; Rust retries both. Rust
+  also fails on bad fixed superblock blocks, although its error need not match C.
 - `lfs1_mount` calls `lfs_init`; with `LFS_NO_MALLOC`, configured read, program
   and lookahead buffers allow the C migration to run without dynamic allocation.
 

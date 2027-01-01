@@ -10,6 +10,8 @@
 enum { BLOCK_SIZE = 512, MAX_BLOCK_COUNT = 32 };
 static unsigned char image[BLOCK_SIZE * MAX_BLOCK_COUNT];
 static unsigned char read_buffer[64], prog_buffer[64], lookahead_buffer[8];
+static lfs_block_t bad_block = (lfs_block_t)-1;
+static bool bad_program;
 
 static int rd(const struct lfs_config *c, lfs_block_t b, lfs_off_t off,
         void *buffer, lfs_size_t size) {
@@ -22,12 +24,14 @@ static int prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t off,
         const void *buffer, lfs_size_t size) {
     (void)c;
     if (b >= c->block_count || off > BLOCK_SIZE || size > BLOCK_SIZE - off) return LFS_ERR_IO;
+    if (b == bad_block && bad_program) return LFS_ERR_CORRUPT;
     for (lfs_size_t i = 0; i < size; i++) image[b * BLOCK_SIZE + off + i] &= ((const unsigned char *)buffer)[i];
     return 0;
 }
 static int erase(const struct lfs_config *c, lfs_block_t b) {
     (void)c;
     if (b >= c->block_count) return LFS_ERR_IO;
+    if (b == bad_block && !bad_program) return LFS_ERR_CORRUPT;
     memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE);
     return 0;
 }
@@ -61,8 +65,16 @@ int main(int argc, char **argv) {
         .lookahead_buffer = lookahead_buffer,
     };
     lfs_t lfs;
-    if (!strcmp(argv[1], "migrate")) {
-        if (lfs_migrate(&lfs, &cfg)) return 4;
+    unsigned int bad;
+    if (sscanf(argv[1], "bad-erase-%u", &bad) == 1) {
+        bad_block = bad;
+    } else if (sscanf(argv[1], "bad-program-%u", &bad) == 1) {
+        bad_block = bad;
+        bad_program = true;
+    }
+    if (!strcmp(argv[1], "migrate") || bad_block != (lfs_block_t)-1) {
+        int error = lfs_migrate(&lfs, &cfg);
+        if (error) { fprintf(stderr, "lfs_migrate: %d\n", error); return 4; }
         return fwrite(image, 1, image_size, stdout) == image_size ? 0 : 5;
     }
     if (strcmp(argv[1], "check") && strcmp(argv[1], "check-move") &&
