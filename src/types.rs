@@ -5,6 +5,7 @@ pub enum Error {
     OutOfBounds,
     Corrupt,
     NotFound,
+    AlreadyExists,
     IsDir,
     InvalidPath,
     NameTooLong,

@@ -13,18 +13,27 @@ default `std` feature also provides a file-backed block device.
 
 - Synchronous `BlockDevice` API with memory and optional file-backed devices.
 - Metadata commit encoding, metadata lookup, and CTZ traversal.
+- Sorted name lookup in a pair or across hard-tail directory chains.
 - Caller-owned caches and geometry, plus lookahead allocation primitives.
 - File open, read, create, replace, append, write-at, truncate, and remove.
 - Same-pair metadata compaction for supported file mutations.
 - littlefs v2.0/v2.1 disk formatting, superblock validation and read-only
   mount/unmount with metadata-tail scanning and global-state reporting.
 
-Directory splitting, relocation/bad-block recovery, filesystem-wide live-block
-traversal, path namespace support, and firmware integration are not yet part of
-this crate. Mount does not perform orphan/move recovery or upgrade older
-superblocks. The lifecycle handle does not integrate the low-level mutation
-primitives; do not use those primitives for mounted writes without implementing
-recovery, upgrades, and a complete live-block traversal first.
+File creation inserts sorted IDs and rejects duplicate file or directory names
+in an unsplit directory. Insertions and removals shift later IDs; reopen other
+file descriptors after either operation. Creation requires the caller to supply
+a pair that is not part of a split directory; a final segment cannot be
+identified as such from its own tail alone. Name lookup does not support active
+global moves affecting the pair.
+
+Directory creation, splitting or mutating across pairs, relocation/bad-block
+recovery, filesystem-wide live-block traversal, path namespace support, and
+firmware integration are not yet part of this crate. Mount does not perform
+orphan/move recovery or upgrade older superblocks. The lifecycle handle does not
+integrate the low-level mutation primitives; do not use those primitives for
+mounted writes without implementing recovery, upgrades, and a complete
+live-block traversal first.
 
 ## Use
 

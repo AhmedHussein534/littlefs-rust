@@ -46,6 +46,7 @@ enum Storage {
 /// The caller owns live-block traversal, caches, and the device. After a
 /// successful mutation, replace both this descriptor and the supplied
 /// directory with the returned values before doing further operations.
+/// Insertions and removals shift IDs, so reopen other descriptors afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct File {
     id: u16,
@@ -173,10 +174,10 @@ impl File {
         }
     }
 
-    /// Creates a file at the next metadata ID.
+    /// Creates a file at its sorted metadata ID in an unsplit directory.
     ///
-    /// The caller must ensure `name` sorts after the existing entries in this
-    /// directory; inserting between existing names requires ID-splice support.
+    /// The caller must ensure the pair is not part of a split directory,
+    /// including its final segment (which cannot be identified from its tail).
     pub fn create<D: BlockDevice>(
         io: &mut BlockIo<'_, D>,
         pcache: &mut Cache<'_>,
@@ -190,10 +191,17 @@ impl File {
         mut allocate: impl BlockAllocator<D>,
     ) -> Result<(Directory, Self)> {
         validate_name(name, config.name_max)?;
-        let id = directory.count;
-        if id >= 0x3ff {
+        if directory.split {
+            return Err(Error::Unsupported);
+        }
+        let lookup = metadata::lookup_name(io, rcache, directory, None, name)?;
+        if lookup.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        if directory.count >= 0x3ff {
             return Err(Error::NoSpace);
         }
+        let id = lookup.id;
         publish(
             io,
             pcache,
@@ -490,7 +498,7 @@ fn publish<D: BlockDevice>(
     if size > config.file_max as usize {
         return Err(Error::FileTooLarge);
     }
-    if create_name.is_some() && id != directory.count {
+    if create_name.is_some() && id > directory.count {
         return Err(Error::InvalidConfig);
     }
     let mut current_directory = *directory;
@@ -931,6 +939,387 @@ mod tests {
             prog_size: 16,
             cache_size: 128,
         }
+    }
+
+    #[test]
+    fn sorted_creates_splice_ids_and_survive_compaction_and_removal() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 16,
+        };
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &empty_root_image(cfg)).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut seed = 0;
+        let mut dir =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let config = file_config();
+        for (name, data, expected_id) in [
+            (&b"zebra"[..], &b"z"[..], 0),
+            (&b"apple"[..], &b"a"[..], 0),
+            (&b"middle"[..], &b"m"[..], 1),
+            (&b"app"[..], &b"p"[..], 0),
+        ] {
+            if name == b"middle" {
+                dir.erased = false;
+            }
+            let (updated, file) = File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &dir,
+                name,
+                data,
+                &mut scratch,
+                config,
+                seed,
+                || Ok(2),
+            )
+            .unwrap();
+            assert_eq!(file.id(), expected_id);
+            dir = updated;
+            if name == b"zebra" {
+                let mut commit = Commit::append(&io, &pcache, &dir, None).unwrap();
+                commit
+                    .attr(
+                        &mut io,
+                        &mut pcache,
+                        &mut rcache,
+                        Tag::new(LFS_TYPE_USERATTR + 7, 0, 1).0,
+                        Source::Memory(b"u"),
+                    )
+                    .unwrap();
+                commit
+                    .finish(&mut io, &mut pcache, &mut rcache, config.disk_version)
+                    .unwrap();
+                dir = refresh_directory(&mut io, &mut rcache, &dir, config.disk_version, seed)
+                    .unwrap();
+            }
+        }
+        let before = io.device.as_bytes().to_vec();
+        assert!(matches!(
+            File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &dir,
+                b"apple",
+                b"x",
+                &mut scratch,
+                config,
+                seed,
+                || Ok(2)
+            ),
+            Err(Error::AlreadyExists)
+        ));
+        assert_eq!(io.device.as_bytes(), before);
+
+        // Force a compacted write after several insertions.
+        dir.erased = false;
+        let middle = File::open(&mut io, &mut rcache, &dir, None, 2).unwrap();
+        let (updated, middle) = middle
+            .replace(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &dir,
+                b"M",
+                &mut scratch,
+                config,
+                seed,
+                || Ok(2),
+            )
+            .unwrap();
+        dir = middle
+            .remove(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &updated,
+                config,
+                seed,
+                || Ok(2),
+            )
+            .unwrap();
+
+        for (id, name, expected) in [
+            (0, &b"app"[..], b'p'),
+            (1, &b"apple"[..], b'a'),
+            (2, &b"zebra"[..], b'z'),
+        ] {
+            let found = metadata::lookup_name(&mut io, &mut rcache, &dir, None, name).unwrap();
+            assert_eq!((found.id, found.entry_type), (id, Some(LFS_TYPE_REG)));
+            let file = File::open(&mut io, &mut rcache, &dir, None, id).unwrap();
+            let mut out = [0];
+            assert_eq!(
+                file.read_at(&mut io, &mut rcache, &dir, 0, &mut out)
+                    .unwrap(),
+                1
+            );
+            assert_eq!(out[0], expected);
+        }
+        let found = metadata::lookup_name(&mut io, &mut rcache, &dir, None, b"middle").unwrap();
+        assert_eq!((found.id, found.entry_type), (2, None));
+        let mut attr = [0];
+        metadata::get_slice(
+            &mut io,
+            &mut rcache,
+            &dir,
+            None,
+            Query {
+                mask: (0x7ff << 20) | (0x3ff << 10),
+                tag: Tag::new(LFS_TYPE_USERATTR + 7, 2, 0).0,
+                offset: 0,
+            },
+            &mut attr,
+        )
+        .unwrap();
+        assert_eq!(&attr, b"u");
+    }
+
+    #[test]
+    fn lookup_skips_root_superblock_and_detects_directory_duplicates() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 8,
+        };
+        let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut commit = Commit::new_block(&mut io, &mut pcache, &mut rcache, 0, 0, None).unwrap();
+        for (tag, payload) in [
+            (Tag::new(LFS_TYPE_SUPERBLOCK, 0, 8), &b"littlefs"[..]),
+            (Tag::new(LFS_TYPE_INLINESTRUCT, 0, 0), &b""[..]),
+            (Tag::new(LFS_TYPE_DIR, 1, 3), &b"dir"[..]),
+            (
+                Tag::new(LFS_TYPE_DIRSTRUCT, 1, 8),
+                &[2, 0, 0, 0, 3, 0, 0, 0][..],
+            ),
+        ] {
+            commit
+                .attr(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    tag.0,
+                    Source::Memory(payload),
+                )
+                .unwrap();
+        }
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let mut seed = 0;
+        let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let result = metadata::lookup_name(&mut io, &mut rcache, &dir, None, b"aaa").unwrap();
+        assert_eq!((result.id, result.entry_type), (1, None));
+        let result = metadata::lookup_name(&mut io, &mut rcache, &dir, None, b"dir").unwrap();
+        assert_eq!((result.id, result.entry_type), (1, Some(LFS_TYPE_DIR)));
+        assert!(matches!(
+            File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &dir,
+                b"dir",
+                b"",
+                &mut scratch,
+                file_config(),
+                seed,
+                || Ok(4)
+            ),
+            Err(Error::AlreadyExists)
+        ));
+        let (dir, file) = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &dir,
+            b"aaa",
+            b"x",
+            &mut scratch,
+            file_config(),
+            seed,
+            || Ok(4),
+        )
+        .unwrap();
+        assert_eq!(file.id(), 1);
+        let result = metadata::lookup_name(&mut io, &mut rcache, &dir, None, b"dir").unwrap();
+        assert_eq!((result.id, result.entry_type), (2, Some(LFS_TYPE_DIR)));
+        let global = GlobalState {
+            tag: Tag::new(LFS_TYPE_DELETE, 1, 0).0,
+            pair: dir.pair,
+        };
+        assert_eq!(
+            metadata::lookup_name(&mut io, &mut rcache, &dir, Some(global), b"dir"),
+            Err(Error::Unsupported)
+        );
+    }
+
+    #[test]
+    fn name_lookup_follows_only_hard_tails_and_bounds_cycles() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 8,
+        };
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &empty_root_image(cfg)).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        Commit::new_block(&mut io, &mut pcache, &mut rcache, 2, 0, None)
+            .unwrap()
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        let mut seed = 0;
+        let mut first =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let second = metadata::fetch(&mut io, &mut rcache, [2, 3], 0x0002_0001, &mut seed).unwrap();
+        first = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &first,
+            b"alpha",
+            b"a",
+            &mut scratch,
+            file_config(),
+            seed,
+            || Ok(4),
+        )
+        .unwrap()
+        .0;
+        let mut second = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &second,
+            b"zeta",
+            b"z",
+            &mut scratch,
+            file_config(),
+            seed,
+            || Ok(4),
+        )
+        .unwrap()
+        .0;
+
+        let mut tail = [0; 8];
+        tail[..4].copy_from_slice(&second.pair[0].to_le_bytes());
+        tail[4..].copy_from_slice(&second.pair[1].to_le_bytes());
+        let mut commit = Commit::append(&io, &pcache, &first, None).unwrap();
+        commit
+            .attr(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                Tag::new(LFS_TYPE_HARDTAIL, 0x3ff, 8).0,
+                Source::Memory(&tail),
+            )
+            .unwrap();
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        first = refresh_directory(&mut io, &mut rcache, &first, 0x0002_0001, seed).unwrap();
+        let found = metadata::lookup_name_chain(
+            &mut io,
+            &mut rcache,
+            &first,
+            None,
+            b"zeta",
+            0x0002_0001,
+            &mut seed,
+        )
+        .unwrap();
+        assert_eq!(
+            (found.directory.pair, found.id, found.entry_type),
+            (second.pair, 0, Some(LFS_TYPE_REG))
+        );
+        let found = metadata::lookup_name_chain(
+            &mut io,
+            &mut rcache,
+            &first,
+            None,
+            b"before",
+            0x0002_0001,
+            &mut seed,
+        )
+        .unwrap();
+        assert_eq!(
+            (found.directory.pair, found.id, found.entry_type),
+            (second.pair, 0, None)
+        );
+        let mut soft = first;
+        soft.split = false;
+        let found = metadata::lookup_name_chain(
+            &mut io,
+            &mut rcache,
+            &soft,
+            None,
+            b"zeta",
+            0x0002_0001,
+            &mut seed,
+        )
+        .unwrap();
+        assert_eq!(
+            (found.directory.pair, found.id, found.entry_type),
+            (first.pair, 1, None)
+        );
+        assert!(matches!(
+            File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &first,
+                b"beta",
+                b"",
+                &mut scratch,
+                file_config(),
+                seed,
+                || Ok(4)
+            ),
+            Err(Error::Unsupported)
+        ));
+
+        tail[..4].copy_from_slice(&first.pair[0].to_le_bytes());
+        tail[4..].copy_from_slice(&first.pair[1].to_le_bytes());
+        let mut commit = Commit::append(&io, &pcache, &second, None).unwrap();
+        commit
+            .attr(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                Tag::new(LFS_TYPE_HARDTAIL, 0x3ff, 8).0,
+                Source::Memory(&tail),
+            )
+            .unwrap();
+        commit
+            .finish(&mut io, &mut pcache, &mut rcache, 0x0002_0001)
+            .unwrap();
+        second = refresh_directory(&mut io, &mut rcache, &second, 0x0002_0001, seed).unwrap();
+        assert!(second.split);
+        assert_eq!(
+            metadata::lookup_name_chain(
+                &mut io,
+                &mut rcache,
+                &first,
+                None,
+                b"zzzz",
+                0x0002_0001,
+                &mut seed
+            ),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]
