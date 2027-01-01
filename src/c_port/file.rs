@@ -2510,7 +2510,6 @@ fn publish_inner<D: BlockDevice>(
         current_directory.offset,
         config.disk_version,
     );
-    let mut commit = Commit::append(io, pcache, &current_directory, config.metadata_max)?;
     let can_inline = inline_attr_size <= available;
     let can_ctz = ctz_size <= available;
     if size == 0 && !can_inline {
@@ -2549,65 +2548,95 @@ fn publish_inner<D: BlockDevice>(
         inline_size = None;
     }
 
-    if let Some(name) = create_name {
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_CREATE, id, 0).0,
-            Source::Memory(&[]),
-        )?;
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(
-                LFS_TYPE_REG,
-                id,
-                u16::try_from(name.len()).map_err(|_| Error::NameTooLong)?,
-            )
-            .0,
-            Source::Memory(name),
-        )?;
-    }
+    let mut retried = false;
+    loop {
+        let mut attempt =
+            super::allocator::MetadataAttempt::new(&mut *io.device, [current_directory.pair[0]; 2]);
+        let outcome = {
+            let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+            (|| {
+                let mut commit =
+                    Commit::append(&traced, pcache, &current_directory, config.metadata_max)?;
+                if let Some(name) = create_name {
+                    commit.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(LFS_TYPE_CREATE, id, 0).0,
+                        Source::Memory(&[]),
+                    )?;
+                    commit.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(
+                            LFS_TYPE_REG,
+                            id,
+                            u16::try_from(name.len()).map_err(|_| Error::NameTooLong)?,
+                        )
+                        .0,
+                        Source::Memory(name),
+                    )?;
+                }
 
-    if let Some(size) = inline_size {
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(
-                LFS_TYPE_INLINESTRUCT,
-                id,
-                u16::try_from(size).map_err(|_| Error::FileTooLarge)?,
-            )
-            .0,
-            Source::Memory(&scratch[..size]),
-        )?;
-    } else {
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_CTZSTRUCT, id, 8).0,
-            Source::Memory(&ctz_payload),
-        )?;
+                if let Some(size) = inline_size {
+                    commit.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(
+                            LFS_TYPE_INLINESTRUCT,
+                            id,
+                            u16::try_from(size).map_err(|_| Error::FileTooLarge)?,
+                        )
+                        .0,
+                        Source::Memory(&scratch[..size]),
+                    )?;
+                } else {
+                    commit.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(LFS_TYPE_CTZSTRUCT, id, 8).0,
+                        Source::Memory(&ctz_payload),
+                    )?;
+                }
+                for attr in attrs {
+                    commit.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(
+                            LFS_TYPE_USERATTR + u16::from(attr.kind),
+                            id,
+                            attr.buffer.len() as u16,
+                        )
+                        .0,
+                        Source::Memory(attr.buffer),
+                    )?;
+                }
+                commit.finish(&mut traced, pcache, rcache, config.disk_version)
+            })()
+        };
+        match outcome {
+            Ok(_) => break,
+            Err(Error::Corrupt) if !retried && attempt.can_retry_active() => {
+                pcache.zero();
+                rcache.drop_contents();
+                current_directory = compact_directory(
+                    io,
+                    pcache,
+                    rcache,
+                    &current_directory,
+                    global,
+                    config,
+                    seed,
+                )?;
+                retried = true;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    for attr in attrs {
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(
-                LFS_TYPE_USERATTR + u16::from(attr.kind),
-                id,
-                attr.buffer.len() as u16,
-            )
-            .0,
-            Source::Memory(attr.buffer),
-        )?;
-    }
-    commit.finish(io, pcache, rcache, config.disk_version)?;
 
     let updated = refresh_directory(io, rcache, &current_directory, config.disk_version, seed)?;
     let file = File::open(io, rcache, &updated, global, id)?;
