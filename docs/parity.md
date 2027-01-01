@@ -112,7 +112,11 @@ unsupported topologies still fail closed. Registry snapshots are limited to
 64 chains. `TrackedManaged::{set_attribute,remove_attribute}` and
 `mutation::attribute_automatically` route path attributes through registered
 split, root expansion and supported relocation. C and Rust recovery exercise
-root and file attributes across split interruptions.
+root and file attributes across split interruptions. `TrackedManaged::rename_path`
+and `mutation::rename_automatically` prepare and re-resolve both source and
+destination segments through split, root expansion and supported relocation;
+C and Rust recover tested same- and cross-pair moves at every observed cut.
+Directory replacement and predecessor commits retain their existing guards.
 
 ## Managed lifecycle boundary
 

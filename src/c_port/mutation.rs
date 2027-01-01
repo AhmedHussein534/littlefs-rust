@@ -203,6 +203,186 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
     }
 }
 
+fn prepare_rename_segment<const N: usize, D: BlockDevice>(
+    ns: &mut Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    directory: &Directory,
+    id: u16,
+    required: usize,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<bool> {
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    if directory.erased
+        && directory.count < 0x3ff
+        && file::metadata_capacity(limit, directory.offset, config.disk_version) >= required
+    {
+        return Ok(false);
+    }
+    let global = ns.global.unwrap();
+    if same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, cache, directory, config, registry, scratch,
+        )?
+    {
+        let result = super::allocator::expand_root_registered::<N, D>(
+            io, pcache, cache, directory, global, config, seed, lookahead, registry, scratch,
+        )?;
+        ns.root = result.value.1.pair;
+        return Ok(true);
+    }
+    if config.metadata_relocation_due(directory)? {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, cache, directory, global, config, seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            ns.root = relocated.pair;
+        }
+        return Ok(true);
+    }
+    if let Some(at) =
+        file::split_point_for_insert(io, pcache, cache, directory, id, required, config)?
+    {
+        super::allocator::split_segment_registered::<N, D>(
+            io, pcache, cache, directory, global, at, config, seed, lookahead, registry, scratch,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Rename through registered split, expansion and wear-relocation transactions.
+/// Unsupported predecessor commits and ambiguous topologies fail closed.
+pub fn rename_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    old: &[u8],
+    new: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    let source = tracked_lookup(ns, io, cache, old, config, *seed)?;
+    let kind = source.entry_type.ok_or(Error::NotFound)?;
+    let (_, name) = parent(ns, io, cache, new, seed)?;
+    validate_name(name, config)?;
+    let destination = tracked_lookup(ns, io, cache, new, config, *seed)?;
+    if same_pair(source.directory.pair, destination.directory.pair)
+        && source.id == destination.id
+        && destination.entry_type.is_some()
+    {
+        return Ok(source.directory);
+    }
+    if let Some(dest_kind) = destination.entry_type {
+        if dest_kind != kind {
+            return Err(if dest_kind == LFS_TYPE_DIR {
+                Error::IsDir
+            } else {
+                Error::NotDir
+            });
+        }
+    }
+    let mut active_ns = *ns;
+    registry.after_metadata_commit(|registry| {
+        for _ in 0..io.device.config().block_count {
+            let source = tracked_lookup(&active_ns, io, cache, old, config, *seed)?;
+            let kind = source.entry_type.ok_or(Error::NotFound)?;
+            let destination = tracked_lookup(&active_ns, io, cache, new, config, *seed)?;
+            let (_, name) = parent(&active_ns, io, cache, new, seed)?;
+            let attrs = attributes(io, cache, &source.directory, source.id)?;
+            let attrs_size = attrs
+                .iter()
+                .try_fold(0usize, |total, attr| {
+                    total.checked_add(4)?.checked_add(attr.size)
+                })
+                .ok_or(Error::NoSpace)?;
+            let same = same_pair(source.directory.pair, destination.directory.pair);
+            let required = 8usize
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(attrs_size))
+                .and_then(|n| {
+                    n.checked_add(if destination.entry_type.is_some() {
+                        4
+                    } else {
+                        0
+                    })
+                })
+                .and_then(|n| n.checked_add(if same { 4 } else { 16 }))
+                .and_then(|n| {
+                    n.checked_add(
+                        if kind == LFS_TYPE_DIR && destination.entry_type.is_some() {
+                            28
+                        } else {
+                            0
+                        },
+                    )
+                })
+                .ok_or(Error::NoSpace)?;
+            let source_required = if same { required } else { 20 };
+            if prepare_rename_segment::<N, D>(
+                &mut active_ns,
+                io,
+                pcache,
+                cache,
+                &source.directory,
+                source.id,
+                source_required,
+                config,
+                *seed,
+                lookahead,
+                registry,
+                scratch,
+            )? {
+                continue;
+            }
+            if !same
+                && prepare_rename_segment::<N, D>(
+                    &mut active_ns,
+                    io,
+                    pcache,
+                    cache,
+                    &destination.directory,
+                    destination.id,
+                    required,
+                    config,
+                    *seed,
+                    lookahead,
+                    registry,
+                    scratch,
+                )?
+            {
+                continue;
+            }
+            let change = MetadataChange::Rename {
+                source: Identity {
+                    pair: source.directory.pair,
+                    id: source.id,
+                },
+                destination: Identity {
+                    pair: destination.directory.pair,
+                    id: destination.id,
+                },
+                replace: destination.entry_type.is_some(),
+            };
+            return super::allocator::rename_path_registered::<N, D>(
+                &active_ns, io, pcache, cache, old, new, config, seed, lookahead, registry,
+                scratch, change,
+            );
+        }
+        Err(Error::Unsupported)
+    })
+}
+
 fn attribute_location<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
