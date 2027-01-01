@@ -286,13 +286,15 @@ may be retried after remount. It does not relocate bad blocks or repair
 orphans.
 
 `recovery::recover_orphans` fixes unambiguous half-orphans before full-orphans,
-including nonempty and split full-orphan heads. A half-orphan must have the same
-successor tail and raw global-state share in both overlapping pairs. It scans
-and validates the chain before and after the proposed repair, then atomically
-updates the predecessor. Full-orphan commits transfer the removed share. The
-orphan count is cleared separately. Ambiguous references, other half-orphans,
-simultaneous moves, relocation and new splitting remain guarded. The repeated
-scans may be expensive. Serialize access, and discard caches and rebuild
+including nonempty and split full-orphan heads. It scans and validates the
+chain before and after a half-orphan repair, then atomically updates the
+predecessor. Successor tails and individual shares may differ if the whole
+chain's raw global state remains unchanged. Identical parent references are
+accepted during recovery; relocation discovery still requires uniqueness.
+Full-orphan commits transfer the removed share. The orphan count is cleared
+separately. Ambiguous references, half-orphans that change aggregated global
+state, simultaneous moves, relocation and new splitting remain guarded. The
+repeated scans may be expensive. Serialize access, and discard caches and rebuild
 allocation state after errors. Interrupted repairs can be retried.
 
 `require_no_pending_state`
@@ -400,8 +402,8 @@ threshold conventions are handled by `Options`. Block cycles and the GC
 threshold are validated; wear leveling and GC compaction are not implemented.
 C's compile-time default name/file/attribute limits are used.
 
-Configuration resolution alone is not mount validation: block count discovery,
-full per-file handle semantics, relocation, and locking across mounted operations
+Configuration resolution alone is not mount validation: full per-file handle
+semantics, relocation, and locking across mounted operations
 need filesystem-level implementation.
 For read-only use, `ReadOnly` wraps a shared device reference and rejects
 program and erase requests through that view. It does not exclude write code at
@@ -419,7 +421,9 @@ is not C's lock/unlock callback ABI.
 `c_port::lifecycle::{format, mount, Options, Limits}` uses caller-provided read
 and program buffers sized to `Options::geometry.cache_size`. The device's
 `Config` must specify the actual nonzero block count and a block size of at
-least 128 bytes; unlike C, autodetection of block count is not supported.
+least 128 bytes. `mount_with_block_count` separately accepts zero to detect the
+filesystem count within that capacity. For disk versions, zero selects v2.1;
+explicit v2.0 and v2.1 are also supported, subject to the guarded write subset.
 `format` destructively rewrites blocks 0 and 1, syncs its commits, and does not
 erase other blocks. It does not relocate bad blocks; a failed format may leave
 a partial filesystem. `mount` reports the decoded `Superblock`, effective

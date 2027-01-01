@@ -154,6 +154,11 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     if (argc < 2) return 2;
+#ifdef LFS_MULTIVERSION
+    const char *disk_version = getenv("LFS_TEST_DISK_VERSION");
+    if (disk_version) config.disk_version = (uint32_t)strtoul(disk_version, NULL, 0);
+#endif
+
     if (!strcmp(argv[1], "block")) {
         if (argc != 3 || strlen(argv[2]) != 1 || !strchr("nrpesc", argv[2][0])) return 16;
         return block_test(argv[2][0]);
@@ -164,6 +169,7 @@ int main(int argc, char **argv) {
         if (lfs_format(&lfs, &config) < 0) return 3;
     } else {
         if ((argc != 3 && !(argc == 4 && !strcmp(argv[1], "rename"))
+                    && !(argc == 4 && !strcmp(argv[1], "open-flags"))
                     && !(argc == 6 && !strcmp(argv[1], "fault-write")))
                 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
         if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count")) config.block_count = 0;
@@ -295,6 +301,14 @@ int main(int argc, char **argv) {
             lfs_ssize_t n = lfs_file_read(&lfs, &file, data, sizeof(data));
             if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 11;
             if (lfs_file_close(&lfs, &file) < 0) return 12;
+        } else if (!strcmp(argv[1], "open-flags")) {
+            int flags = (int)strtol(argv[3], NULL, 0);
+            int err = lfs_file_open(&lfs, &file, argv[2], flags);
+            if (!err) err = lfs_file_close(&lfs, &file);
+            uint32_t value = (uint32_t)err;
+            unsigned char encoded[4] = {(unsigned char)value, (unsigned char)(value >> 8),
+                (unsigned char)(value >> 16), (unsigned char)(value >> 24)};
+            if (fwrite(encoded, 1, sizeof(encoded), stdout) != sizeof(encoded)) return 17;
         } else if (!strcmp(argv[1], "mkdir")) {
             if (lfs_mkdir(&lfs, argv[2]) < 0) return 16;
         } else if (!strcmp(argv[1], "remove")) {

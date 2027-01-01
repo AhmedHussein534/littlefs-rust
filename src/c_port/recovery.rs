@@ -109,12 +109,36 @@ enum OrphanRepair {
     Full(Directory, Directory),
 }
 
+fn chain_state<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    version: u32,
+    replacement: Option<PairReplacement>,
+) -> Result<GlobalState> {
+    let mut state = GlobalState::default();
+    let mut pair = [0, 1];
+    for _ in 0..io.device.config().block_count {
+        if pair == [LFS_NULL; 2] {
+            return Ok(state);
+        }
+        let dir = fetch_chain(io, cache, pair, version, replacement)?;
+        metadata::xor_global_state(io, cache, &dir, &mut state)?;
+        pair = dir.tail;
+    }
+    if pair == [LFS_NULL; 2] {
+        Ok(state)
+    } else {
+        Err(Error::Corrupt)
+    }
+}
+
 // Inspect the whole chain before each write, prioritizing half-orphans as C does.
 fn find_orphan<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     cache: &mut Cache<'_>,
     version: u32,
     replacement: Option<PairReplacement>,
+    allow_identical_parents: bool,
 ) -> Result<Option<OrphanRepair>> {
     let mut pair = [0, 1];
     let mut predecessor: Option<Directory> = None;
@@ -147,7 +171,6 @@ fn find_orphan<D: BlockDevice>(
             return Err(Error::Corrupt);
         }
 
-        let mut parent_count = 0;
         let mut parent_pair = None;
         let mut scan = [0, 1];
         for _ in 0..blocks {
@@ -211,7 +234,11 @@ fn find_orphan<D: BlockDevice>(
                 ];
                 reference_head(io, cache, reference, version, replacement)?;
                 if overlaps(reference, dir.pair) {
-                    parent_count += 1;
+                    if let Some(previous) = parent_pair {
+                        if !allow_identical_parents || !same_pair(previous, reference) {
+                            return Err(Error::Unsupported);
+                        }
+                    }
                     parent_pair = Some(reference);
                 }
             }
@@ -222,9 +249,6 @@ fn find_orphan<D: BlockDevice>(
         }
         if let Some(pred) = predecessor {
             if !pred.split {
-                if parent_count > 1 {
-                    return Err(Error::Unsupported);
-                }
                 if let Some(reference) = parent_pair {
                     if !same_pair(reference, dir.pair) && half.is_none() {
                         half = Some(OrphanRepair::Half(
@@ -238,7 +262,7 @@ fn find_orphan<D: BlockDevice>(
                 } else if orphan.is_none() {
                     orphan = Some(OrphanRepair::Full(pred, dir));
                 }
-            } else if parent_count != 0 {
+            } else if parent_pair.is_some() {
                 return Err(Error::Unsupported);
             }
         }
@@ -257,7 +281,7 @@ pub(super) fn validate_relocation_topology<D: BlockDevice>(
     if version != 0x0002_0001 {
         return Err(Error::Unsupported);
     }
-    match find_orphan(io, cache, version, None)? {
+    match find_orphan(io, cache, version, None, false)? {
         None => Ok(()),
         Some(_) => Err(Error::Unsupported),
     }
@@ -267,7 +291,7 @@ pub(super) fn validate_relocation_topology<D: BlockDevice>(
 ///
 /// The caller must exclude all writers and handles. The complete v2.1 tail
 /// chain and every directory reference are revalidated before each commit.
-/// Half-orphans require unchanged successor tails and raw global-state shares.
+/// Half-orphan replacement must preserve the complete chain's raw global state.
 /// Simultaneous moves, metadata relocation and new metadata splitting are
 /// rejected. A failure may have committed; discard caches, remount and rebuild
 /// allocation state before retrying.
@@ -277,6 +301,7 @@ pub fn recover_orphans<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     loop {
         let mounted = lifecycle::mount(device, options, read, prog)?;
         if mounted.needs_superblock_upgrade || mounted.superblock.version != 0x0002_0001 {
@@ -296,7 +321,7 @@ pub fn recover_orphans<D: BlockDevice>(
         let mut io = BlockIo::new(device, options.geometry)?;
         let mut rcache = Cache::new(read);
         let mut pcache = Cache::new(prog);
-        let orphan = find_orphan(&mut io, &mut rcache, options.disk_version, None)?;
+        let orphan = find_orphan(&mut io, &mut rcache, options.disk_version, None, true)?;
         let config = FileConfig {
             disk_version: options.disk_version,
             file_max: limits.file_max,
@@ -306,35 +331,22 @@ pub fn recover_orphans<D: BlockDevice>(
             block_cycles: -1,
         };
         if let Some(OrphanRepair::Half(pred, replacement)) = orphan {
-            let old = metadata::fetch(
-                &mut io,
-                &mut rcache,
-                replacement.old,
-                options.disk_version,
-                &mut 0,
-            )?;
-            let new = metadata::fetch(
-                &mut io,
-                &mut rcache,
-                replacement.new,
-                options.disk_version,
-                &mut 0,
-            )?;
-            if old.split != new.split || !same_pair(old.tail, new.tail) {
-                return Err(Error::Unsupported);
-            }
-            metadata::validate_recovery_compaction(&mut io, &mut rcache, &new)?;
             // Validate the entire chain that would become visible before publishing it.
             find_orphan(
                 &mut io,
                 &mut rcache,
                 options.disk_version,
                 Some(replacement),
+                true,
             )?;
-            let mut share = GlobalState::default();
-            metadata::xor_global_state(&mut io, &mut rcache, &old, &mut share)?;
-            metadata::xor_global_state(&mut io, &mut rcache, &new, &mut share)?;
-            if share != GlobalState::default() {
+            let before = chain_state(&mut io, &mut rcache, options.disk_version, None)?;
+            let after = chain_state(
+                &mut io,
+                &mut rcache,
+                options.disk_version,
+                Some(replacement),
+            )?;
+            if before != after {
                 return Err(Error::Unsupported);
             }
             file::commit_tail_and_state(
@@ -344,7 +356,7 @@ pub fn recover_orphans<D: BlockDevice>(
                 &pred,
                 Some((replacement.new, false)),
                 None,
-                share,
+                GlobalState::default(),
                 config,
                 seed,
             )?;
@@ -398,6 +410,7 @@ pub fn recover_move<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     let mounted = lifecycle::mount(device, options, read, prog)?;
     let global = mounted.global_state;
     if mounted.needs_superblock_upgrade || mounted.superblock.version < 0x0002_0001 {
@@ -517,6 +530,7 @@ pub fn upgrade_superblock<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     let mounted = lifecycle::mount(device, options, read, prog)?;
     if !mounted.needs_superblock_upgrade {
         return Ok(());

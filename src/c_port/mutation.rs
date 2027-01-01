@@ -125,6 +125,544 @@ pub fn create<D: BlockDevice>(
     )
 }
 
+/// Create an empty path entry with registered allocation, automatic splitting,
+/// and reference-discovered wear relocation when compaction is due.
+///
+/// The mount, lookahead and registry must be serialized, all live files and
+/// unpublished allocations registered, and traversal scratch complete. Any
+/// error after a topology commit poisons the registry and requires remount.
+pub fn create_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<(Directory, File)> {
+    check(ns, config)?;
+    let global = ns.global.unwrap();
+    let (head, name) = parent(ns, io, rcache, path, seed)?;
+    file::validate_name(name, config.name_max)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        &head,
+        Some(global),
+        name,
+        config.disk_version,
+        seed,
+    )?;
+    if found.entry_type.is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    let directory = found.directory;
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    let needed = 12usize.checked_add(name.len()).ok_or(Error::NoSpace)?;
+    let needs_compaction = !directory.erased
+        || directory.count >= 0x3ff
+        || needed > file::metadata_capacity(limit, directory.offset, config.disk_version);
+    let expand = needs_compaction
+        && same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, rcache, &directory, config, registry, scratch,
+        )?;
+    let relocate = needs_compaction && config.metadata_relocation_due(&directory)?;
+    let mut active_ns = *ns;
+    if expand {
+        let expanded = super::allocator::expand_root_registered::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        active_ns.root = expanded.value.1.pair;
+    } else if relocate {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            active_ns.root = relocated.pair;
+        }
+    }
+    let mut finish = |registry: &mut Registry<'_, '_>| {
+        let (head, name) = if relocate || expand {
+            parent(&active_ns, io, rcache, path, seed)?
+        } else {
+            (head, name)
+        };
+        super::allocator::create_file_with_split::<N, D>(
+            io, pcache, rcache, &head, global, name, config, *seed, lookahead, registry, scratch,
+        )
+        .map(|result| result.value)
+    };
+    if relocate || expand {
+        registry.after_metadata_commit(finish)
+    } else {
+        finish(registry)
+    }
+}
+
+fn prepare_rename_segment<const N: usize, D: BlockDevice>(
+    ns: &mut Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    directory: &Directory,
+    id: u16,
+    required: usize,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<bool> {
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    if directory.erased
+        && directory.count < 0x3ff
+        && file::metadata_capacity(limit, directory.offset, config.disk_version) >= required
+    {
+        return Ok(false);
+    }
+    let global = ns.global.unwrap();
+    if same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, cache, directory, config, registry, scratch,
+        )?
+    {
+        let result = super::allocator::expand_root_registered::<N, D>(
+            io, pcache, cache, directory, global, config, seed, lookahead, registry, scratch,
+        )?;
+        ns.root = result.value.1.pair;
+        return Ok(true);
+    }
+    if config.metadata_relocation_due(directory)? {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, cache, directory, global, config, seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            ns.root = relocated.pair;
+        }
+        return Ok(true);
+    }
+    if let Some(at) =
+        file::split_point_for_insert(io, pcache, cache, directory, id, required, config)?
+    {
+        super::allocator::split_segment_registered::<N, D>(
+            io, pcache, cache, directory, global, at, config, seed, lookahead, registry, scratch,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Rename through registered split, expansion and wear-relocation transactions.
+/// Unsupported predecessor commits and ambiguous topologies fail closed.
+pub fn rename_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    old: &[u8],
+    new: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    let source = tracked_lookup(ns, io, cache, old, config, *seed)?;
+    let kind = source.entry_type.ok_or(Error::NotFound)?;
+    let (_, name) = parent(ns, io, cache, new, seed)?;
+    validate_name(name, config)?;
+    let destination = tracked_lookup(ns, io, cache, new, config, *seed)?;
+    if same_pair(source.directory.pair, destination.directory.pair)
+        && source.id == destination.id
+        && destination.entry_type.is_some()
+    {
+        return Ok(source.directory);
+    }
+    if let Some(dest_kind) = destination.entry_type {
+        if dest_kind != kind {
+            return Err(if dest_kind == LFS_TYPE_DIR {
+                Error::IsDir
+            } else {
+                Error::NotDir
+            });
+        }
+    }
+    let mut active_ns = *ns;
+    registry.after_metadata_commit(|registry| {
+        for _ in 0..io.device.config().block_count {
+            let source = tracked_lookup(&active_ns, io, cache, old, config, *seed)?;
+            let kind = source.entry_type.ok_or(Error::NotFound)?;
+            let destination = tracked_lookup(&active_ns, io, cache, new, config, *seed)?;
+            let (_, name) = parent(&active_ns, io, cache, new, seed)?;
+            let attrs = attributes(io, cache, &source.directory, source.id)?;
+            let attrs_size = attrs
+                .iter()
+                .try_fold(0usize, |total, attr| {
+                    total.checked_add(4)?.checked_add(attr.size)
+                })
+                .ok_or(Error::NoSpace)?;
+            let same = same_pair(source.directory.pair, destination.directory.pair);
+            let required = 8usize
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(attrs_size))
+                .and_then(|n| {
+                    n.checked_add(if destination.entry_type.is_some() {
+                        4
+                    } else {
+                        0
+                    })
+                })
+                .and_then(|n| n.checked_add(if same { 4 } else { 16 }))
+                .and_then(|n| {
+                    n.checked_add(
+                        if kind == LFS_TYPE_DIR && destination.entry_type.is_some() {
+                            28
+                        } else {
+                            0
+                        },
+                    )
+                })
+                .ok_or(Error::NoSpace)?;
+            let source_required = if same { required } else { 20 };
+            if prepare_rename_segment::<N, D>(
+                &mut active_ns,
+                io,
+                pcache,
+                cache,
+                &source.directory,
+                source.id,
+                source_required,
+                config,
+                *seed,
+                lookahead,
+                registry,
+                scratch,
+            )? {
+                continue;
+            }
+            if !same
+                && prepare_rename_segment::<N, D>(
+                    &mut active_ns,
+                    io,
+                    pcache,
+                    cache,
+                    &destination.directory,
+                    destination.id,
+                    required,
+                    config,
+                    *seed,
+                    lookahead,
+                    registry,
+                    scratch,
+                )?
+            {
+                continue;
+            }
+            let change = MetadataChange::Rename {
+                source: Identity {
+                    pair: source.directory.pair,
+                    id: source.id,
+                },
+                destination: Identity {
+                    pair: destination.directory.pair,
+                    id: destination.id,
+                },
+                replace: destination.entry_type.is_some(),
+            };
+            return super::allocator::rename_path_registered::<N, D>(
+                &active_ns, io, pcache, cache, old, new, config, seed, lookahead, registry,
+                scratch, change,
+            );
+        }
+        Err(Error::Unsupported)
+    })
+}
+
+fn attribute_location<D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    path: &[u8],
+    seed: &mut u32,
+) -> Result<(Directory, u16)> {
+    let entry = ns.resolve(io, cache, path, seed)?;
+    match entry.parent {
+        Some(parent) => Ok((parent, entry.id)),
+        None => Ok((ns.fetch(io, cache, ns.root, seed)?, 0)),
+    }
+}
+
+/// Set or remove an attribute with registered split and relocation fixups.
+/// `None` removes the attribute. Errors after a topology commit poison the registry.
+pub fn attribute_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    kind: u8,
+    data: Option<&[u8]>,
+    attr_max: usize,
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    if attr_max > super::attributes::ATTR_MAX {
+        return Err(Error::InvalidConfig);
+    }
+    if data.is_some_and(|value| value.len() > attr_max) {
+        return Err(Error::NoSpace);
+    }
+    let (directory, _) = attribute_location(ns, io, rcache, path, seed)?;
+    let required = 4usize
+        .checked_add(data.map_or(0, |value| value.len()))
+        .ok_or(Error::NoSpace)?;
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    let compact = !directory.erased
+        || file::metadata_capacity(limit, directory.offset, config.disk_version) < required;
+    let expand = compact
+        && same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, rcache, &directory, config, registry, scratch,
+        )?;
+    let relocate = compact && config.metadata_relocation_due(&directory)?;
+    let mut active_ns = *ns;
+    let global = ns.global.unwrap();
+    if expand {
+        let expanded = super::allocator::expand_root_registered::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        active_ns.root = expanded.value.1.pair;
+    } else if relocate {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            active_ns.root = relocated.pair;
+        }
+    }
+    let mut finish = |registry: &mut Registry<'_, '_>| {
+        let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
+        let split = if dir.erased
+            && file::metadata_capacity(limit, dir.offset, config.disk_version) >= required
+        {
+            None
+        } else {
+            file::split_point_for_insert(io, pcache, rcache, &dir, id, required, config)?
+        };
+        if let Some(at) = split {
+            super::allocator::split_segment_registered::<N, D>(
+                io, pcache, rcache, &dir, global, at, config, *seed, lookahead, registry, scratch,
+            )?;
+        }
+        let mut write = |registry: &mut Registry<'_, '_>| {
+            let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
+            registry.metadata_transaction(&[], |_| match data {
+                Some(value) => super::attributes::set(
+                    io,
+                    pcache,
+                    rcache,
+                    &dir,
+                    Some(global),
+                    id,
+                    kind,
+                    value,
+                    attr_max,
+                    config,
+                    *seed,
+                ),
+                None => super::attributes::remove(
+                    io,
+                    pcache,
+                    rcache,
+                    &dir,
+                    Some(global),
+                    id,
+                    kind,
+                    config,
+                    *seed,
+                ),
+            })
+        };
+        if split.is_some() {
+            registry.after_metadata_commit(write)
+        } else {
+            write(registry)
+        }
+    };
+    if expand || relocate {
+        registry.after_metadata_commit(finish)
+    } else {
+        finish(registry)
+    }
+}
+
+/// Create a directory with registered split and wear-relocation fixups.
+/// Unsupported predecessor commits fail closed and require recovery after an
+/// uncertain metadata transaction.
+pub fn mkdir_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    let (head, name) = parent(ns, io, rcache, path, seed)?;
+    validate_name(name, config)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        &head,
+        ns.global,
+        name,
+        config.disk_version,
+        seed,
+    )?;
+    if found.entry_type.is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    let directory = found.directory;
+    let required = 36usize.checked_add(name.len()).ok_or(Error::NoSpace)?;
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    let needs_compaction = !directory.erased
+        || directory.count >= 0x3ff
+        || file::metadata_capacity(limit, directory.offset, config.disk_version) < required;
+    let expand = needs_compaction
+        && same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, rcache, &directory, config, registry, scratch,
+        )?;
+    let relocate = needs_compaction && config.metadata_relocation_due(&directory)?;
+    let mut active_ns = *ns;
+    let global = ns.global.unwrap();
+    if expand {
+        let expanded = super::allocator::expand_root_registered::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        active_ns.root = expanded.value.1.pair;
+    } else if relocate {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            active_ns.root = relocated.pair;
+        }
+    }
+    let mut finish = |registry: &mut Registry<'_, '_>| {
+        let current = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+        if current.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let dir = current.directory;
+        let split = if dir.erased
+            && dir.count < 0x3ff
+            && file::metadata_capacity(limit, dir.offset, config.disk_version) >= required
+        {
+            None
+        } else {
+            file::split_point_for_insert(io, pcache, rcache, &dir, current.id, required, config)?
+        };
+        if let Some(at) = split {
+            super::allocator::split_segment_registered::<N, D>(
+                io, pcache, rcache, &dir, global, at, config, *seed, lookahead, registry, scratch,
+            )?;
+        }
+        let mut create = |registry: &mut Registry<'_, '_>| {
+            let current = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+            if current.entry_type.is_some() {
+                return Err(Error::AlreadyExists);
+            }
+            let change = MetadataChange::Insert {
+                pair: current.directory.pair,
+                id: current.id,
+            };
+            super::allocator::mkdir_path_registered::<N, D>(
+                &active_ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch,
+                change,
+            )
+        };
+        if split.is_some() {
+            registry.after_metadata_commit(create)
+        } else {
+            create(registry)
+        }
+    };
+    if expand || relocate {
+        registry.after_metadata_commit(finish)
+    } else {
+        finish(registry)
+    }
+}
+
+/// Remove a path with registered identity fixups and discovered wear relocation.
+/// Unsupported predecessor commits remain fail-closed. All writers and open
+/// files must be represented by the supplied registry and lookahead snapshot.
+pub fn remove_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    let found = tracked_lookup(ns, io, rcache, path, config, *seed)?;
+    if found.entry_type.is_none() {
+        return Err(Error::NotFound);
+    }
+    let mut active_ns = *ns;
+    registry.after_metadata_commit(|registry| {
+        for _ in 0..io.device.config().block_count {
+            let found = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+            let kind = found.entry_type.ok_or(Error::NotFound)?;
+            let required = if kind == LFS_TYPE_DIR { 32 } else { 4 };
+            if prepare_rename_segment::<N, D>(
+                &mut active_ns,
+                io,
+                pcache,
+                rcache,
+                &found.directory,
+                found.id,
+                required,
+                config,
+                *seed,
+                lookahead,
+                registry,
+                scratch,
+            )? {
+                continue;
+            }
+            let change = MetadataChange::Remove {
+                pair: found.directory.pair,
+                id: found.id,
+            };
+            return super::allocator::remove_path_registered::<N, D>(
+                &active_ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch,
+                change,
+            );
+        }
+        Err(Error::Unsupported)
+    })
+}
+
 /// Remove a file or an empty directory, using an orphan marker when its
 /// predecessor differs from its parent. Empty non-head split segments are
 /// unlinked after deletion; a split head remains linked when it becomes empty.
@@ -920,10 +1458,9 @@ fn tracked_lookup<D: BlockDevice>(
 }
 
 /// Create and automatically apply the insertion fixup. Registered file
-/// handles may remain open only when fully buffered and re-resolved through
-/// their updated identities before metadata access. No directory cursors,
-/// unregistered handles or other writers may exist. Allocator and
-/// serialization rules remain in force.
+/// handles must satisfy [`Registry::metadata_transaction`]'s snapshot and
+/// identity requirements. No directory cursors, unregistered handles or
+/// other writers may exist. Allocator and serialization rules remain in force.
 pub fn create_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,
@@ -981,10 +1518,10 @@ pub fn mkdir_tracked<D: BlockDevice>(
 }
 
 /// Remove and automatically apply the deletion fixup. Registered file
-/// handles may remain open only when fully buffered and re-resolved through
-/// their updated identities before metadata access. No directory cursors,
-/// unregistered handles or other writers may exist. Detached files retain
-/// reservations; other mutation safety requirements remain in force.
+/// handles must satisfy [`Registry::metadata_transaction`]'s snapshot and
+/// identity requirements. No directory cursors, unregistered handles or
+/// other writers may exist. Detached files retain reservations; other mutation
+/// safety requirements remain in force.
 pub fn remove_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,
@@ -1012,11 +1549,10 @@ pub fn remove_tracked<D: BlockDevice>(
 
 /// Rename and automatically apply source, replacement and splice fixups,
 /// including cross-pair moves. A failed operation poisons the registry because
-/// either metadata commit may have become durable. Registered file handles
-/// may remain open only when fully buffered and re-resolved through their
-/// updated identities before metadata access. No directory cursors,
-/// unregistered handles or other writers may exist; other mutation safety
-/// requirements remain in force.
+/// either metadata commit may have become durable. Registered file handles must
+/// satisfy [`Registry::metadata_transaction`]'s snapshot and identity
+/// requirements. No directory cursors, unregistered handles or other writers
+/// may exist; other mutation safety requirements remain in force.
 pub fn rename_tracked<D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     ns: &Namespace,

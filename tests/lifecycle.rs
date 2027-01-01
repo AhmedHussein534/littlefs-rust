@@ -999,6 +999,43 @@ fn formats_remounts_and_recovers_one_damaged_half() {
 }
 
 #[test]
+fn zero_version_defaults_for_format_mount_and_recovery() {
+    let mut defaults = options();
+    defaults.disk_version = 0;
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, defaults, &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(
+        lifecycle::mount(&mut device, defaults, &mut [0; 64], &mut [0; 64])
+            .unwrap()
+            .superblock
+            .version,
+        DISK_VERSION
+    );
+    let mut old = options();
+    old.disk_version = 0x0002_0000;
+    lifecycle::format(&mut device, old, &mut [0; 64], &mut [0; 64]).unwrap();
+    assert!(
+        !lifecycle::mount(&mut device, old, &mut [0; 64], &mut [0; 64])
+            .unwrap()
+            .needs_superblock_upgrade
+    );
+    assert!(
+        lifecycle::mount(&mut device, defaults, &mut [0; 64], &mut [0; 64])
+            .unwrap()
+            .needs_superblock_upgrade
+    );
+    admin::mkconsistent(&mut device, defaults, &mut [0; 64], &mut [0; 64]).unwrap();
+    let mounted = lifecycle::mount(&mut device, defaults, &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.superblock.version, DISK_VERSION);
+    assert!(!mounted.needs_superblock_upgrade);
+    mounted.unmount();
+    assert!(matches!(
+        lifecycle::mount(&mut device, old, &mut [0; 64], &mut [0; 64]),
+        Err(Error::InvalidConfig)
+    ));
+}
+
+#[test]
 fn validates_versions_geometry_limits_and_reformat() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     assert_eq!(mount_result(&mut device, options()), Err(Error::Corrupt));
