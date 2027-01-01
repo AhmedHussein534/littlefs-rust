@@ -1139,6 +1139,57 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })
     }
 
+    /// Set a path's user attribute using registered metadata fixups.
+    pub fn set_attribute(&mut self, path: &[u8], kind: u8, value: &[u8]) -> Result<()> {
+        self.mutate_attribute(path, kind, Some(value))
+    }
+
+    /// Remove a path's user attribute using registered metadata fixups.
+    pub fn remove_attribute(&mut self, path: &[u8], kind: u8) -> Result<()> {
+        self.mutate_attribute(path, kind, None)
+    }
+
+    fn mutate_attribute(&mut self, path: &[u8], kind: u8, value: Option<&[u8]>) -> Result<()> {
+        use super::allocator::{RegisteredTraversalScratch, TraversalPair};
+        fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
+            let mut result = alloc::vec::Vec::new();
+            result.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+            result.resize(len, value);
+            Ok(result)
+        }
+        let count = self.registry.block_count() as usize;
+        let mut reserved = scratch(count, 0)?;
+        let mut bitmap = scratch(count.div_ceil(8), 0)?;
+        let mut pairs = scratch(count, TraversalPair::default())?;
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let namespace = self.managed.namespace()?;
+        let config = self.managed.config.file;
+        let attr_max = self.managed.config.attr_max as usize;
+        let mut seed = self.managed.mounted.seed;
+        self.with_write(|io, rcache, pcache, lookahead, registry| {
+            super::mutation::attribute_automatically::<64, _>(
+                &namespace,
+                io,
+                pcache,
+                rcache,
+                path,
+                kind,
+                value,
+                attr_max,
+                config,
+                &mut seed,
+                lookahead,
+                registry,
+                &mut scratch,
+            )?;
+            Ok(())
+        })
+    }
+
     /// Create a directory with registered split and relocation fixups.
     pub fn mkdir_path(&mut self, path: &[u8]) -> Result<()> {
         use super::allocator::{RegisteredTraversalScratch, TraversalPair};

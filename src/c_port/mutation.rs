@@ -203,6 +203,128 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
     }
 }
 
+fn attribute_location<D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    path: &[u8],
+    seed: &mut u32,
+) -> Result<(Directory, u16)> {
+    let entry = ns.resolve(io, cache, path, seed)?;
+    match entry.parent {
+        Some(parent) => Ok((parent, entry.id)),
+        None => Ok((ns.fetch(io, cache, ns.root, seed)?, 0)),
+    }
+}
+
+/// Set or remove an attribute with registered split and relocation fixups.
+/// `None` removes the attribute. Errors after a topology commit poison the registry.
+pub fn attribute_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    kind: u8,
+    data: Option<&[u8]>,
+    attr_max: usize,
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    if attr_max > super::attributes::ATTR_MAX {
+        return Err(Error::InvalidConfig);
+    }
+    if data.is_some_and(|value| value.len() > attr_max) {
+        return Err(Error::NoSpace);
+    }
+    let (directory, _) = attribute_location(ns, io, rcache, path, seed)?;
+    let required = 4usize
+        .checked_add(data.map_or(0, |value| value.len()))
+        .ok_or(Error::NoSpace)?;
+    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+    let compact = !directory.erased
+        || file::metadata_capacity(limit, directory.offset, config.disk_version) < required;
+    let expand = compact
+        && same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, rcache, &directory, config, registry, scratch,
+        )?;
+    let relocate = compact && config.metadata_relocation_due(&directory)?;
+    let mut active_ns = *ns;
+    let global = ns.global.unwrap();
+    if expand {
+        let expanded = super::allocator::expand_root_registered::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        active_ns.root = expanded.value.1.pair;
+    } else if relocate {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            active_ns.root = relocated.pair;
+        }
+    }
+    let mut finish = |registry: &mut Registry<'_, '_>| {
+        let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
+        let split = if dir.erased
+            && file::metadata_capacity(limit, dir.offset, config.disk_version) >= required
+        {
+            None
+        } else {
+            file::split_point_for_insert(io, pcache, rcache, &dir, id, required, config)?
+        };
+        if let Some(at) = split {
+            super::allocator::split_segment_registered::<N, D>(
+                io, pcache, rcache, &dir, global, at, config, *seed, lookahead, registry, scratch,
+            )?;
+        }
+        let mut write = |registry: &mut Registry<'_, '_>| {
+            let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
+            registry.metadata_transaction(&[], |_| match data {
+                Some(value) => super::attributes::set(
+                    io,
+                    pcache,
+                    rcache,
+                    &dir,
+                    Some(global),
+                    id,
+                    kind,
+                    value,
+                    attr_max,
+                    config,
+                    *seed,
+                ),
+                None => super::attributes::remove(
+                    io,
+                    pcache,
+                    rcache,
+                    &dir,
+                    Some(global),
+                    id,
+                    kind,
+                    config,
+                    *seed,
+                ),
+            })
+        };
+        if split.is_some() {
+            registry.after_metadata_commit(write)
+        } else {
+            write(registry)
+        }
+    };
+    if expand || relocate {
+        registry.after_metadata_commit(finish)
+    } else {
+        finish(registry)
+    }
+}
+
 /// Create a directory with registered split and wear-relocation fixups.
 /// Unsupported predecessor commits fail closed and require recovery after an
 /// uncertain metadata transaction.
