@@ -1288,8 +1288,9 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// target may be replaced after topology discovery. Full referring parents and
 /// predecessors are prepared first, including non-root hard-tail-only pairs.
 /// Preparation is iteratively bounded by filesystem size and can split non-root
-/// referring segments. Mounted-root preparation, ambiguous source or sync errors,
-/// and fixed-root replacement remain unsupported.
+/// referring segments. This entry point rejects mounted-root preparation; use
+/// [`compact_directory_discovering_with_root`] to obtain its updated identity.
+/// Ambiguous source or sync errors and fixed-root replacement remain unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1305,7 +1306,94 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     Directory,
     Option<TrackedMutation<UpdatedRelocationTopology>>,
 )> {
-    let selected = select_relocation_preparation(io, pcache, rcache, directory, global, config)?;
+    compact_directory_discovering_impl::<N, D>(
+        io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch, false,
+    )
+}
+
+/// Like `compact_directory_discovering`, but permits expanded-root preparation
+/// and returns the resulting mounted root. Callers must replace any cached root
+/// before resolving another path.
+pub fn compact_directory_discovering_with_root<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<(
+    Directory,
+    Option<TrackedMutation<UpdatedRelocationTopology>>,
+    Directory,
+)> {
+    let (directory, change) = compact_directory_discovering_impl::<N, D>(
+        io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch, true,
+    )?;
+    let root =
+        registry.after_metadata_commit(|_| find_mounted_root(io, rcache, config.disk_version))?;
+    Ok((directory, change, root))
+}
+
+fn find_mounted_root<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    version: u32,
+) -> Result<Directory> {
+    let mut pair = [0, 1];
+    let mut root = None;
+    for _ in 0..io.device.config().block_count {
+        if pair == [LFS_NULL; 2] {
+            return root.ok_or(Error::Corrupt);
+        }
+        let dir = metadata::fetch(io, cache, pair, version, &mut 0)?;
+        match metadata::find_tag(
+            io,
+            cache,
+            &dir,
+            None,
+            Query {
+                mask: 0x7fff_fc00,
+                tag: Tag::new(LFS_TYPE_SUPERBLOCK, 0, 0).0,
+                offset: 0,
+            },
+        ) {
+            Ok(tag) if tag.size == 8 => {
+                let mut magic = [0; 8];
+                io.read(None, cache, 8, tag.block, tag.offset, &mut magic)?;
+                if &magic == b"littlefs" {
+                    root = Some(dir);
+                }
+            }
+            Ok(_) | Err(Error::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        pair = dir.tail;
+    }
+    Err(Error::Corrupt)
+}
+
+fn compact_directory_discovering_impl<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    allow_root: bool,
+) -> Result<(
+    Directory,
+    Option<TrackedMutation<UpdatedRelocationTopology>>,
+)> {
+    let selected =
+        select_relocation_preparation(io, pcache, rcache, directory, global, config, allow_root)?;
     if matches!(selected, RelocationPreparation::Compact(selected) if selected == *directory) {
         return compact_directory_discovering_single::<N, D>(
             io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch,
@@ -1318,7 +1406,7 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
         let count = io.device.config().block_count;
         let max_preparations = count.saturating_mul(count).max(1);
         for _ in 0..max_preparations {
-            let selected = select_relocation_preparation(io, pcache, rcache, directory, global, config)?;
+            let selected = select_relocation_preparation(io, pcache, rcache, directory, global, config, allow_root)?;
             if matches!(selected, RelocationPreparation::Compact(selected) if selected == *directory) {
                 return compact_directory_discovering_single::<N, D>(
                     io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch,
@@ -1372,6 +1460,7 @@ fn select_relocation_preparation<D: BlockDevice>(
     directory: &Directory,
     global: metadata::GlobalState,
     config: FileConfig,
+    allow_root: bool,
 ) -> Result<RelocationPreparation> {
     let mut current = *directory;
     for _ in 0..io.device.config().block_count {
@@ -1416,10 +1505,12 @@ fn select_relocation_preparation<D: BlockDevice>(
                     global,
                     config.disk_version,
                 )?;
-                if matches!(
-                    reference_topology,
-                    DiscoveredRelocationTopology::HardTail { .. }
-                ) {
+                if !allow_root
+                    && matches!(
+                        reference_topology,
+                        DiscoveredRelocationTopology::HardTail { .. }
+                    )
+                {
                     match metadata::find_tag(
                         io,
                         rcache,

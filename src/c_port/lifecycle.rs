@@ -1532,7 +1532,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     &mut traversal,
                 )?;
             } else if prepare {
-                super::allocator::compact_directory_discovering::<N, _>(
+                super::allocator::compact_directory_discovering_with_root::<N, _>(
                     io,
                     pcache,
                     rcache,
@@ -2265,7 +2265,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                             &mut traversal,
                         )?;
                     } else if !fixed_root {
-                        super::allocator::compact_directory_discovering::<64, _>(
+                        super::allocator::compact_directory_discovering_with_root::<64, _>(
                             io,
                             pcache,
                             rcache,
