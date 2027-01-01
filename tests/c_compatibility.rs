@@ -5196,6 +5196,68 @@ fn check_boundary_reads<D: BlockDevice>(device: &mut D, expected: &[u8]) {
     }
 }
 
+#[test]
+fn c_reads_concurrently_serialized_filesystem_writes() {
+    use littlefs_rust::c_port::synchronized::Synchronized;
+    let image = c_write(&c_format(), b"initial");
+    let shared = Synchronized::new(MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap());
+    std::thread::scope(|scope| {
+        for i in 0..4u8 {
+            let shared = &shared;
+            scope.spawn(move || {
+                for _ in 0..3 {
+                    shared
+                        .with(|device| rust_write(device, &[b'A' + i; 8], false))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let result = shared
+        .with(|device| Ok(device.as_bytes().to_vec()))
+        .unwrap();
+    let data = c_read(&result);
+    assert!((0..4u8).any(|i| data == [b'A' + i; 8]));
+}
+
+#[test]
+fn synchronized_interrupted_write_requires_recovery_before_reuse() {
+    use littlefs_rust::c_port::synchronized::{AccessError, Synchronized};
+    let old = b"initial";
+    let new = b"updated";
+    let image = c_write(&c_format(), old);
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    rust_write(&mut complete, new, false).unwrap();
+    assert!(complete.operations > 0);
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let shared = Synchronized::new(make(Some(cut), torn));
+            assert_eq!(
+                shared.with(|device| rust_write(device, new, false)),
+                Err(AccessError::Operation(Error::Io))
+            );
+            assert_eq!(shared.with(|_| Ok(())), Err(AccessError::NeedsRecovery));
+            shared
+                .recover(|device| {
+                    device.cut = None;
+                    admin::mkconsistent(device, recovery_options(), &mut [0; 128], &mut [0; 128])
+                })
+                .unwrap();
+            let result = shared
+                .with(|device| Ok(device.device.as_bytes().to_vec()))
+                .unwrap();
+            let data = c_read(&result);
+            assert!(data == old || data == new, "cut {cut}, torn {torn}");
+        }
+    }
+}
+
 fn rust_write<D: BlockDevice>(
     device: &mut D,
     data: &[u8],

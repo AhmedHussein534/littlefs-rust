@@ -34,6 +34,8 @@ pub mod namespace;
 pub mod open_files;
 pub mod read_only;
 pub mod recovery;
+#[cfg(feature = "std")]
+pub mod synchronized;
 
 /// Sentinel for an inline-file program cache, matching littlefs.
 pub const BLOCK_INLINE: u32 = u32::MAX - 1;
