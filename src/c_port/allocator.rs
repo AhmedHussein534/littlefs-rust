@@ -850,6 +850,56 @@ fn relocate_directory<D: BlockDevice>(
     }
 }
 
+// Only retry before any reference pair has been touched. A corruption reported
+// by another block or by sync has ambiguous provenance and is never retried.
+struct RelocationAttempt<'a, D> {
+    device: &'a mut D,
+    replacement: u32,
+    attempted_replacement: bool,
+    touched_other: bool,
+    other_fault: core::cell::Cell<bool>,
+}
+
+impl<D: BlockDevice> BlockDevice for RelocationAttempt<'_, D> {
+    fn config(&self) -> crate::types::Config {
+        self.device.config()
+    }
+
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+        let result = self.device.read(block, off, out);
+        if block != self.replacement && result.is_err() {
+            self.other_fault.set(true);
+        }
+        result
+    }
+
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
+        if block == self.replacement {
+            self.attempted_replacement = true;
+        } else {
+            self.touched_other = true;
+        }
+        self.device.prog(block, off, data)
+    }
+
+    fn erase(&mut self, block: u32) -> Result<()> {
+        if block == self.replacement {
+            self.attempted_replacement = true;
+        } else {
+            self.touched_other = true;
+        }
+        self.device.erase(block)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        let result = self.device.sync();
+        if result.is_err() {
+            self.other_fault.set(true);
+        }
+        result
+    }
+}
+
 /// Relocate a due directory pair and apply its registry identity fixup.
 ///
 /// Allocation uses the registry snapshot plus the persistent lookahead
@@ -928,7 +978,7 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// relocation is due. Identity fixups are applied to the supplied registry.
 /// A failed discovery performs no writes; a failed commit poisons the registry
 /// and lookahead and requires remount/recovery. Root expansion and bad-block
-/// retry remain unsupported.
+/// retry of already referenced metadata remain unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -955,19 +1005,75 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     if fresh != *directory {
         return Err(Error::Unsupported);
     }
-    compact_directory_with_relocation::<N, D>(
-        io,
-        pcache,
-        rcache,
-        &fresh,
-        topology.borrowed(),
-        global,
-        config,
-        seed,
-        lookahead,
-        registry,
-        scratch,
-    )
+    let result = registry.metadata_reported_transaction(|registry| {
+        loop {
+            let replacement = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                &fresh,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let mut attempt = RelocationAttempt {
+                device: &mut *io.device,
+                replacement,
+                attempted_replacement: false,
+                touched_other: false,
+                other_fault: core::cell::Cell::new(false),
+            };
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                relocate_directory(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    &fresh,
+                    topology.borrowed(),
+                    global,
+                    replacement,
+                    config,
+                    seed,
+                )
+            };
+            match outcome {
+                Err(Error::Corrupt)
+                    if attempt.attempted_replacement
+                        && !attempt.touched_other
+                        && !attempt.other_fault.get() =>
+                {
+                    pcache.zero();
+                    rcache.drop_contents();
+                }
+                Err(error) => return Err(error),
+                Ok(relocated) => {
+                    let change = MetadataChange::Relocate {
+                        from: fresh.pair,
+                        to: [replacement, fresh.pair[0]],
+                    };
+                    return Ok((relocated, [change]));
+                }
+            }
+        }
+    });
+    match result {
+        Ok((relocated, [change])) => {
+            commit_lookahead(lookahead);
+            Ok((
+                relocated.directory,
+                Some(TrackedMutation {
+                    value: relocated.topology,
+                    change,
+                }),
+            ))
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
 }
 
 /// Compact a directory, relocating it first when its configured revision
