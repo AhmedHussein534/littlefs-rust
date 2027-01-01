@@ -7734,6 +7734,188 @@ fn tracked_cross_pair_rename_poisons_registry_at_each_commit_cut() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MetadataFailure {
+    Erase,
+    SilentErase,
+    Program,
+    SilentProgram,
+    Reference,
+}
+
+struct BadMetadataDevice<D> {
+    inner: D,
+    mode: MetadataFailure,
+    bad: Option<u32>,
+    failed: bool,
+    erases: Vec<u32>,
+}
+
+impl<D: BlockDevice> BlockDevice for BadMetadataDevice<D> {
+    fn config(&self) -> Config {
+        CONFIG
+    }
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+        self.inner.read(block, off, out)
+    }
+    fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+        self.erases.push(block);
+        let bad = *self.bad.get_or_insert(block);
+        if block == bad && !self.failed {
+            match self.mode {
+                MetadataFailure::Erase => {
+                    self.failed = true;
+                    return Err(Error::Corrupt);
+                }
+                MetadataFailure::SilentErase => {
+                    self.failed = true;
+                    self.inner.erase(block)?;
+                    self.inner.prog(block, 0, &[0])?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.inner.erase(block)
+    }
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+        if !self.failed && self.bad.is_some_and(|bad| bad == block) {
+            match self.mode {
+                MetadataFailure::Program => {
+                    self.failed = true;
+                    return Err(Error::Corrupt);
+                }
+                MetadataFailure::SilentProgram => {
+                    self.failed = true;
+                    let mut damaged = data.to_vec();
+                    let byte = damaged.iter_mut().find(|byte| **byte != 0).unwrap();
+                    *byte &= byte.wrapping_sub(1);
+                    return self.inner.prog(block, off, &damaged);
+                }
+                _ => {}
+            }
+        }
+        if !self.failed
+            && matches!(self.mode, MetadataFailure::Reference)
+            && self.bad.is_some_and(|bad| bad != block)
+        {
+            self.failed = true;
+            return Err(Error::Corrupt);
+        }
+        self.inner.prog(block, off, data)
+    }
+    fn sync(&mut self) -> littlefs_rust::Result<()> {
+        self.inner.sync()
+    }
+}
+
+#[test]
+fn discovered_relocation_retries_only_unpublished_bad_metadata_blocks() {
+    let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    discovering_compaction(&mut prepared, b"dir/record", true).unwrap();
+    for mode in [
+        MetadataFailure::Erase,
+        MetadataFailure::SilentErase,
+        MetadataFailure::Program,
+        MetadataFailure::SilentProgram,
+    ] {
+        let mut device = BadMetadataDevice {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, prepared.as_bytes()).unwrap(),
+            mode,
+            bad: None,
+            failed: false,
+            erases: Vec::new(),
+        };
+        discovering_compaction(&mut device, b"dir/record", false).unwrap();
+        assert!(device.failed);
+        assert!(device.erases.len() >= 2);
+        assert_ne!(device.erases[0], device.erases[1]);
+        assert_eq!(
+            oracle("read", Some("dir/record"), device.inner.as_bytes(), &[]),
+            b"nested"
+        );
+    }
+    let mut device = BadMetadataDevice {
+        inner: MemoryBlockDevice::from_bytes(CONFIG, prepared.as_bytes()).unwrap(),
+        mode: MetadataFailure::Reference,
+        bad: None,
+        failed: false,
+        erases: Vec::new(),
+    };
+    assert_eq!(
+        discovering_compaction(&mut device, b"dir/record", false),
+        Err(Error::Corrupt)
+    );
+    assert!(device.failed);
+    assert_eq!(
+        device.erases.len(),
+        1,
+        "reference failure must not retry relocation"
+    );
+    let repaired = oracle("mkconsistent", Some("-"), device.inner.as_bytes(), &[]);
+    assert_eq!(
+        oracle("read", Some("dir/record"), &repaired, &[]),
+        b"nested"
+    );
+}
+
+#[test]
+fn metadata_retry_recovers_every_interrupted_commit() {
+    let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    discovering_compaction(&mut prepared, b"dir/record", true).unwrap();
+    let image = prepared.as_bytes();
+    let make = |cut, torn| BadMetadataDevice {
+        inner: RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        },
+        mode: MetadataFailure::SilentProgram,
+        bad: None,
+        failed: false,
+        erases: Vec::new(),
+    };
+    let mut complete = make(None, false);
+    discovering_compaction(&mut complete, b"dir/record", false).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.inner.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(discovering_compaction(&mut failed, b"dir/record", false).is_err());
+            let repaired = oracle(
+                "mkconsistent",
+                Some("-"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            assert_eq!(
+                oracle("read", Some("dir/record"), &repaired, &[]),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+            recovery::recover_orphans(
+                &mut failed.inner.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some("dir/record"),
+                    failed.inner.device.as_bytes(),
+                    &[]
+                ),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
 fn discovering_compaction<D: BlockDevice>(
     device: &mut D,
     path: &[u8],
