@@ -6,7 +6,12 @@
 
 //! Bounded CTZ file-chain lookup and traversal.
 
-use super::{BlockIo, Cache, allocator::BlockAllocator, metadata::Directory};
+use super::{
+    BlockIo, Cache,
+    allocator::BlockAllocator,
+    metadata::Directory,
+    open_files::{FileId, Registry},
+};
 use crate::{
     block_device::BlockDevice,
     format::{LFS_NULL, npw2},
@@ -34,6 +39,215 @@ fn index(block_size: usize, off: &mut u32) -> Result<u32> {
         .and_then(|value| value.checked_sub(4 * i.count_ones()))
         .ok_or(Error::Corrupt)?;
     Ok(i)
+}
+
+/// Prepare one reserved block as a copy-on-write extension of a flushed chain.
+///
+/// The block must have been freshly allocated and reserved for `file` using a
+/// filesystem-wide allocator. The source chain must be fully flushed and
+/// remain live. An empty source uses `LFS_NULL` and size zero. The returned
+/// offset is where the caller may append data in the new block; its program
+/// cache may contain unflushed data or pointers. The reservation must remain
+/// held until verified publication, and no metadata is changed here.
+///
+/// This guarded primitive does not authorize mounted writes or retry bad
+/// blocks. Any error after erasing begins poisons the registry; remount and
+/// recover before reusing its allocations.
+pub fn extend_registered<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    registry: &mut Registry<'_, '_>,
+    file: FileId,
+    head: u32,
+    size: u32,
+    block: u32,
+) -> Result<usize> {
+    let geometry = io.device.config();
+    if registry.block_count() as usize != geometry.block_count || geometry.block_size < 128 {
+        return Err(Error::InvalidConfig);
+    }
+    if !registry.is_reserved(file, block)? {
+        return Err(Error::Unsupported);
+    }
+    if (size == 0 && head != LFS_NULL)
+        || (size != 0 && (head as usize >= geometry.block_count || head == block))
+    {
+        return Err(Error::Invalid);
+    }
+    io.check_cache(rcache)?;
+    let result = {
+        let pcache = registry.cache_mut(file)?;
+        io.check_cache(pcache)?;
+        if pcache.block.is_some() {
+            return Err(Error::Unsupported);
+        }
+        prepare_extension(io, pcache, rcache, head, size, block).map_err(|error| match error {
+            WriteFailure::Source(error) | WriteFailure::Target(error) => error,
+        })
+    };
+    if result.is_err() {
+        registry.poison();
+    }
+    result
+}
+
+fn prepare_extension<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    head: u32,
+    size: u32,
+    block: u32,
+) -> core::result::Result<usize, WriteFailure> {
+    let block_size = io.device.config().block_size;
+    let (last_index, end) = if size == 0 {
+        (0, 0)
+    } else {
+        let mut off = size - 1;
+        let index = index(block_size, &mut off).map_err(WriteFailure::Source)?;
+        let end = off
+            .checked_add(1)
+            .ok_or(WriteFailure::Source(Error::Corrupt))? as usize;
+        if end > block_size {
+            return Err(WriteFailure::Source(Error::Corrupt));
+        }
+        (index, end)
+    };
+    pcache.zero();
+    io.erase_validate(rcache, block)
+        .map_err(WriteFailure::Target)?;
+    if size == 0 {
+        return Ok(0);
+    }
+    if end != block_size {
+        for off in 0..end {
+            let mut byte = [0];
+            io.read(None, rcache, end - off, head, off, &mut byte)
+                .map_err(WriteFailure::Source)?;
+            io.prog(pcache, rcache, true, block, off, &byte)
+                .map_err(WriteFailure::Target)?;
+        }
+        return Ok(end);
+    }
+    let next_index = last_index
+        .checked_add(1)
+        .ok_or(WriteFailure::Source(Error::Corrupt))?;
+    let skips = next_index.trailing_zeros() as usize + 1;
+    if skips.checked_mul(4).is_none_or(|n| n > block_size) {
+        return Err(WriteFailure::Source(Error::Corrupt));
+    }
+    let mut next = head;
+    for skip in 0..skips {
+        io.prog(pcache, rcache, true, block, 4 * skip, &next.to_le_bytes())
+            .map_err(WriteFailure::Target)?;
+        if skip + 1 != skips {
+            let mut pointer = [0; 4];
+            io.read(None, rcache, 4, next, 4 * skip, &mut pointer)
+                .map_err(WriteFailure::Source)?;
+            next = u32::from_le_bytes(pointer);
+            if next as usize >= io.device.config().block_count {
+                return Err(WriteFailure::Source(Error::Corrupt));
+            }
+        }
+    }
+    Ok(4 * skips)
+}
+
+/// Copy-on-write append into one freshly allocated CTZ block.
+///
+/// `allocate` must return a fresh unreserved block, excluding all
+/// filesystem and registry live blocks. After destination corruption it is
+/// called with the bad block; returning another block promises the allocator
+/// will not reuse any earlier allocations. This function reserves each result.
+/// All reservations, including bad blocks, remain held until publication. Source blocks must be fully flushed.
+/// The result is the new head, size and number of appended bytes. Data is
+/// flushed and validated, but not device-synced or published. Repeated calls
+/// can append more than one block. Any unrecoverable error poisons the registry.
+/// This primitive does not authorize mounted writes. On a device larger than
+/// the filesystem, use the bounded view returned by `Mounted::unmount_bounded`.
+/// `block_cycles` governs metadata relocation, not CTZ data allocation; this
+/// primitive neither implements nor authorizes metadata wear-leveling.
+pub fn append_registered<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    registry: &mut Registry<'_, '_>,
+    file: FileId,
+    head: u32,
+    size: u32,
+    data: &[u8],
+    mut allocate: impl FnMut(
+        &mut BlockIo<'_, D>,
+        &mut Cache<'_>,
+        &mut Registry<'_, '_>,
+        FileId,
+        Option<u32>,
+    ) -> Result<u32>,
+) -> Result<(u32, u32, usize)> {
+    let geometry = io.device.config();
+    if registry.block_count() as usize != geometry.block_count || geometry.block_size < 128 {
+        return Err(Error::InvalidConfig);
+    }
+    if (size == 0 && head != LFS_NULL) || (size != 0 && head as usize >= geometry.block_count) {
+        return Err(Error::Invalid);
+    }
+    io.check_cache(rcache)?;
+    {
+        let pcache = registry.cache_mut(file)?;
+        io.check_cache(pcache)?;
+        if pcache.block.is_some() {
+            return Err(Error::Unsupported);
+        }
+    }
+    if data.is_empty() {
+        return Ok((head, size, 0));
+    }
+    let result = (|| {
+        let mut bad = None;
+        for _ in 0..geometry.block_count {
+            let block = allocate(io, rcache, registry, file, bad)?;
+            if block == head {
+                return Err(Error::Unsupported);
+            }
+            registry.reserve(file, block)?;
+            let attempt = {
+                let pcache = registry.cache_mut(file)?;
+                (|| {
+                    let off = prepare_extension(io, pcache, rcache, head, size, block)?;
+                    let count = core::cmp::min(data.len(), geometry.block_size - off);
+                    if count == 0 {
+                        return Err(WriteFailure::Source(Error::Corrupt));
+                    }
+                    let new_size = size
+                        .checked_add(
+                            u32::try_from(count)
+                                .map_err(|_| WriteFailure::Source(Error::NoSpace))?,
+                        )
+                        .ok_or(WriteFailure::Source(Error::NoSpace))?;
+                    io.prog(pcache, rcache, true, block, off, &data[..count])
+                        .map_err(WriteFailure::Target)?;
+                    io.flush(pcache, rcache, true)
+                        .map_err(WriteFailure::Target)?;
+                    Ok((block, new_size, count))
+                })()
+            };
+            match attempt {
+                Ok(value) => return Ok(value),
+                Err(WriteFailure::Target(Error::Corrupt)) => {
+                    registry.cache_mut(file)?.zero();
+                    rcache.drop_contents();
+                    bad = Some(block);
+                }
+                Err(WriteFailure::Source(error) | WriteFailure::Target(error)) => {
+                    return Err(error);
+                }
+            }
+        }
+        Err(Error::Corrupt)
+    })();
+    if result.is_err() {
+        registry.poison();
+    }
+    result
 }
 
 /// Resolves a logical position to a physical block and block offset.
@@ -385,15 +599,21 @@ pub fn traverse<D: BlockDevice>(
 mod tests {
     use super::*;
     use crate::{
-        block_device::MemoryBlockDevice, c_port::allocator::BlockAllocator, types::Config,
+        block_device::MemoryBlockDevice,
+        c_port::{
+            allocator::BlockAllocator,
+            open_files::{FileSlot, Identity, ReservationSlot},
+        },
+        types::Config,
     };
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
 
     #[derive(Clone, Copy)]
     enum Fault {
         Erase,
         Program,
         SilentProgram,
+        Read,
         Io,
         Sync,
     }
@@ -411,6 +631,9 @@ mod tests {
         }
 
         fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+            if block == self.bad && matches!(self.fault, Fault::Read) {
+                return Err(Error::Corrupt);
+            }
             self.inner.read(block, off, out)
         }
 
@@ -567,6 +790,417 @@ mod tests {
             Ok((2, 300))
         );
         assert_eq!(allocations, 2);
+    }
+
+    #[test]
+    fn registered_extension_copies_partial_blocks_and_appends_skip_pointers() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        for size in [0, 1, 127, 255, 256, 257, 507, 508, 509, 755, 756, 1008] {
+            let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
+            let mut rb = [0; 128];
+            let mut source_buffer = [0; 128];
+            let mut file_buffer = [0; 128];
+            let mut rcache = Cache::new(&mut rb);
+            let mut source_cache = Cache::new(&mut source_buffer);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let input: Vec<u8> = (0..size).map(|i| (i * 13 + 7) as u8).collect();
+            let mut next = 2;
+            let (head, len) = write_new(&mut io, &mut source_cache, &mut rcache, &input, || {
+                let result = next;
+                next += 1;
+                Ok(result)
+            })
+            .unwrap();
+            let mut slots = [FileSlot::empty()];
+            let mut reservations = [ReservationSlot::empty()];
+            let mut registry = Registry::new(&mut slots, &mut reservations, 32, 1).unwrap();
+            let file = registry
+                .register(
+                    Identity {
+                        pair: [0, 1],
+                        id: 0,
+                    },
+                    Cache::new(&mut file_buffer),
+                )
+                .unwrap();
+            registry.reserve(file, 20).unwrap();
+            let offset =
+                extend_registered(&mut io, &mut rcache, &mut registry, file, head, len, 20)
+                    .unwrap();
+            let added = core::cmp::min(37, cfg.block_size - offset);
+            assert!(added > 0);
+            io.prog(
+                registry.cache_mut(file).unwrap(),
+                &mut rcache,
+                true,
+                20,
+                offset,
+                &vec![0x6a; added],
+            )
+            .unwrap();
+            io.flush(registry.cache_mut(file).unwrap(), &mut rcache, true)
+                .unwrap();
+            let mut expected = input.clone();
+            expected.extend(vec![0x6a; added]);
+            let mut actual = vec![0; expected.len()];
+            let mut pos = 0;
+            while pos < actual.len() {
+                let (block, off) = find(
+                    &mut io,
+                    None,
+                    &mut rcache,
+                    20,
+                    expected.len() as u32,
+                    pos as u32,
+                )
+                .unwrap();
+                let count = core::cmp::min(actual.len() - pos, cfg.block_size - off);
+                io.read(
+                    None,
+                    &mut rcache,
+                    count,
+                    block,
+                    off,
+                    &mut actual[pos..pos + count],
+                )
+                .unwrap();
+                pos += count;
+            }
+            assert_eq!(actual, expected, "source size {size}");
+            assert!(registry.is_reserved(file, 20).unwrap());
+        }
+    }
+
+    #[test]
+    fn registered_extension_checks_reservations_and_poisoning() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        for fault in [Fault::Erase, Fault::Program, Fault::Io] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault,
+                bad: 20,
+                erases: Vec::new(),
+            };
+            let mut rb = [0; 128];
+            let mut source_buffer = [0; 128];
+            let mut file_buffer = [0; 128];
+            let mut rcache = Cache::new(&mut rb);
+            let mut source_cache = Cache::new(&mut source_buffer);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let (head, len) = write_new(
+                &mut io,
+                &mut source_cache,
+                &mut rcache,
+                &[0x53; 200],
+                || Ok(2),
+            )
+            .unwrap();
+            let mut slots = [FileSlot::empty()];
+            let mut reservations = [ReservationSlot::empty()];
+            let mut registry = Registry::new(&mut slots, &mut reservations, 32, 1).unwrap();
+            let file = registry
+                .register(
+                    Identity {
+                        pair: [0, 1],
+                        id: 0,
+                    },
+                    Cache::new(&mut file_buffer),
+                )
+                .unwrap();
+            assert_eq!(
+                extend_registered(&mut io, &mut rcache, &mut registry, file, head, len, 20),
+                Err(Error::Unsupported)
+            );
+            assert!(!registry.is_poisoned());
+            registry.reserve(file, 20).unwrap();
+            assert!(
+                extend_registered(&mut io, &mut rcache, &mut registry, file, head, len, 20)
+                    .is_err()
+            );
+            assert!(registry.is_poisoned());
+            assert_eq!(registry.published(file), Err(Error::Unsupported));
+        }
+    }
+
+    #[test]
+    fn registered_append_retries_corrupt_erase_and_program_without_losing_data() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        let source: Vec<u8> = (0..256).map(|i| (i * 13 + 7) as u8).collect();
+        let addition: Vec<u8> = (0..850).map(|i| (i * 11 + 3) as u8).collect();
+        for fault in [Fault::Erase, Fault::Program, Fault::SilentProgram] {
+            for source_len in [0, 100, 256] {
+                let mut device = FaultDevice {
+                    inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                    fault,
+                    bad: 20,
+                    erases: Vec::new(),
+                };
+                let mut rb = [0; 128];
+                let mut source_buffer = [0; 128];
+                let mut file_buffer = [0; 128];
+                let mut rcache = Cache::new(&mut rb);
+                let mut source_cache = Cache::new(&mut source_buffer);
+                let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+                let (mut head, mut size) = write_new(
+                    &mut io,
+                    &mut source_cache,
+                    &mut rcache,
+                    &source[..source_len],
+                    || Ok(2),
+                )
+                .unwrap();
+                let mut slots = [FileSlot::empty()];
+                let mut reservations = [const { ReservationSlot::empty() }; 12];
+                let mut registry = Registry::new(&mut slots, &mut reservations, 32, 1).unwrap();
+                let file = registry
+                    .register(
+                        Identity {
+                            pair: [0, 1],
+                            id: 0,
+                        },
+                        Cache::new(&mut file_buffer),
+                    )
+                    .unwrap();
+                let mut next = 20;
+                let mut rejected = Vec::new();
+                let mut done = 0;
+                while done < addition.len() {
+                    let (new_head, new_size, count) = append_registered(
+                        &mut io,
+                        &mut rcache,
+                        &mut registry,
+                        file,
+                        head,
+                        size,
+                        &addition[done..],
+                        |_, _, _, _, bad| {
+                            if let Some(bad) = bad {
+                                rejected.push(bad);
+                            }
+                            let block = next;
+                            next += 1;
+                            Ok(block)
+                        },
+                    )
+                    .unwrap();
+                    head = new_head;
+                    size = new_size;
+                    done += count;
+                }
+                assert_eq!(rejected, [20]);
+                assert!(registry.is_reserved(file, 20).unwrap());
+                assert!(!registry.is_poisoned());
+                let mut expected = source[..source_len].to_vec();
+                expected.extend_from_slice(&addition);
+                let mut actual = vec![0; expected.len()];
+                let mut pos = 0;
+                while pos < actual.len() {
+                    let (block, off) =
+                        find(&mut io, None, &mut rcache, head, size, pos as u32).unwrap();
+                    assert_ne!(block, 20);
+                    let count = core::cmp::min(actual.len() - pos, cfg.block_size - off);
+                    io.read(
+                        None,
+                        &mut rcache,
+                        count,
+                        block,
+                        off,
+                        &mut actual[pos..pos + count],
+                    )
+                    .unwrap();
+                    pos += count;
+                }
+                assert_eq!(actual, expected);
+                assert_eq!(io.device.erases.iter().filter(|&&b| b == 20).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn registered_append_respects_filesystem_bound_on_larger_device() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        for block in [15, 16, 31] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault: Fault::Sync,
+                bad: 0,
+                erases: Vec::new(),
+            };
+            {
+                let mut bounded = crate::block_device::Bounded::new(&mut device, 16);
+                let mut rb = [0; 128];
+                let mut file_buffer = [0; 128];
+                let mut rcache = Cache::new(&mut rb);
+                let mut io = BlockIo::new(&mut bounded, geometry()).unwrap();
+                let mut slots = [FileSlot::empty()];
+                let mut reservations = [ReservationSlot::empty()];
+                let mut registry = Registry::new(&mut slots, &mut reservations, 16, 1).unwrap();
+                let file = registry
+                    .register(
+                        Identity {
+                            pair: [0, 1],
+                            id: 0,
+                        },
+                        Cache::new(&mut file_buffer),
+                    )
+                    .unwrap();
+                let result = append_registered(
+                    &mut io,
+                    &mut rcache,
+                    &mut registry,
+                    file,
+                    LFS_NULL,
+                    0,
+                    &[7; 8],
+                    |_, _, _, _, _| Ok(block),
+                );
+                if block < 16 {
+                    assert_eq!(result, Ok((15, 8, 8)));
+                    assert!(!registry.is_poisoned());
+                } else {
+                    assert_eq!(result, Err(Error::Invalid));
+                    assert!(registry.is_poisoned());
+                }
+            }
+            assert_eq!(device.erases, if block < 16 { vec![15] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn registered_append_poisoning_preserves_reservations_on_io_or_allocator_failure() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        for fault in [Fault::Io, Fault::Erase] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault,
+                bad: 20,
+                erases: Vec::new(),
+            };
+            let mut rb = [0; 128];
+            let mut file_buffer = [0; 128];
+            let mut rcache = Cache::new(&mut rb);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let mut slots = [FileSlot::empty()];
+            let mut reservations = [ReservationSlot::empty(), ReservationSlot::empty()];
+            let mut registry = Registry::new(&mut slots, &mut reservations, 32, 1).unwrap();
+            let file = registry
+                .register(
+                    Identity {
+                        pair: [0, 1],
+                        id: 0,
+                    },
+                    Cache::new(&mut file_buffer),
+                )
+                .unwrap();
+            let mut calls = 0;
+            let result = append_registered(
+                &mut io,
+                &mut rcache,
+                &mut registry,
+                file,
+                LFS_NULL,
+                0,
+                &[1; 16],
+                |_, _, _, _, bad| {
+                    calls += 1;
+                    if bad.is_some() {
+                        return Err(Error::NoSpace);
+                    }
+                    Ok(20)
+                },
+            );
+            assert_eq!(
+                result,
+                Err(if matches!(fault, Fault::Io) {
+                    Error::Io
+                } else {
+                    Error::NoSpace
+                })
+            );
+            assert_eq!(calls, if matches!(fault, Fault::Io) { 1 } else { 2 });
+            assert!(registry.is_poisoned());
+            assert_eq!(registry.published(file), Err(Error::Unsupported));
+        }
+    }
+
+    #[test]
+    fn registered_append_does_not_retry_source_corruption_or_reuse_bad_blocks() {
+        let cfg = Config {
+            block_size: 256,
+            block_count: 32,
+        };
+        for fault in [Fault::Read, Fault::Erase] {
+            let mut device = FaultDevice {
+                inner: MemoryBlockDevice::new_erased(cfg).unwrap(),
+                fault,
+                bad: if matches!(fault, Fault::Read) { 2 } else { 20 },
+                erases: Vec::new(),
+            };
+            let mut rb = [0; 128];
+            let mut source_buffer = [0; 128];
+            let mut file_buffer = [0; 128];
+            let mut rcache = Cache::new(&mut rb);
+            let mut source_cache = Cache::new(&mut source_buffer);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let (head, size) = if matches!(fault, Fault::Read) {
+                // The source is intentionally unreadable after allocation.
+                (2, 1)
+            } else {
+                write_new(&mut io, &mut source_cache, &mut rcache, &[1; 16], || Ok(2)).unwrap()
+            };
+            let mut slots = [FileSlot::empty()];
+            let mut reservations = [ReservationSlot::empty(), ReservationSlot::empty()];
+            let mut registry = Registry::new(&mut slots, &mut reservations, 32, 1).unwrap();
+            let file = registry
+                .register(
+                    Identity {
+                        pair: [0, 1],
+                        id: 0,
+                    },
+                    Cache::new(&mut file_buffer),
+                )
+                .unwrap();
+            let mut calls = 0;
+            let result = append_registered(
+                &mut io,
+                &mut rcache,
+                &mut registry,
+                file,
+                head,
+                size,
+                &[1; 16],
+                |_, _, _, _, _| {
+                    calls += 1;
+                    Ok(20)
+                },
+            );
+            assert_eq!(
+                result,
+                Err(if matches!(fault, Fault::Read) {
+                    Error::Corrupt
+                } else {
+                    Error::AlreadyExists
+                })
+            );
+            assert_eq!(calls, if matches!(fault, Fault::Read) { 1 } else { 2 });
+            assert!(registry.is_poisoned());
+            assert_eq!(io.device.erases.iter().filter(|&&b| b == 20).count(), 1);
+        }
     }
 
     #[test]
