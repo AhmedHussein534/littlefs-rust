@@ -82,12 +82,13 @@ or program operations with a reserving allocator. It flushes and validates the
 block but does not sync or publish metadata. It is not connected to file
 handles or mounted writes. Publication and remount acknowledgments are caller
 obligations, not verified by the registry. `metadata_transaction` applies
-caller-supplied ordered insert, remove, split and relocation identity changes
-to every registered file and poisons on callback error or unwind. It preflights
-identity overflow and ambiguous pair overlaps, but does not derive events,
-support cross-pair rename, manage directory handles, relax existing mutation or
-inline-cache restrictions, authorize mounted writes, or replace C's mlist
-semantics.
+ordered insert, remove, split, relocation and rename identity changes to every
+registered file and poisons on callback error or unwind. Tracked namespace
+create/mkdir/remove/rename and explicit split/relocation APIs derive and return
+these changes automatically; other APIs still require caller-supplied plans. It
+preflights identity overflow and ambiguous pair overlaps, but does not manage
+directory handles, relax existing mutation or inline-cache restrictions,
+authorize mounted writes, or replace C's mlist semantics.
 
 ## Running the differential baseline
 

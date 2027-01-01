@@ -13,6 +13,7 @@ use super::{
     commit::{Commit, Source},
     ctz,
     metadata::{self, Directory, GlobalState, Query},
+    open_files::{MetadataChange, Registry, TrackedMutation},
 };
 use crate::{
     block_device::BlockDevice,
@@ -1464,6 +1465,142 @@ pub fn relocate_child_with_predecessor<D: BlockDevice>(
         seed,
     )?;
     Ok((parent, predecessor, relocated))
+}
+
+/// Split a directory and automatically apply its open-file identity change.
+/// The same reservation, serialization, handle and cache restrictions as
+/// [`split_directory`] remain in force.
+pub fn split_directory_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: GlobalState,
+    split_id: u16,
+    new_pair: [u32; 2],
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Split {
+        pair: directory.pair,
+        tail: new_pair,
+        at: split_id,
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        split_directory(
+            io, pcache, rcache, directory, global, split_id, new_pair, config, seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a hard-tail successor and automatically apply its identity change.
+/// The same restrictions as [`relocate_hard_tail`] remain in force.
+pub fn relocate_hard_tail_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    predecessor: &Directory,
+    successor: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: successor.pair,
+        to: [replacement, successor.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_hard_tail(
+            io,
+            pcache,
+            rcache,
+            predecessor,
+            successor,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a child with co-located references and apply its identity change.
+/// The same restrictions as [`relocate_child_in_parent_tail`] remain in force.
+pub fn relocate_child_in_parent_tail_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: child.pair,
+        to: [replacement, child.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_child_in_parent_tail(
+            io,
+            pcache,
+            rcache,
+            parent,
+            child_id,
+            child,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
+}
+
+/// Relocate a child with distinct references and apply its identity change.
+/// The same restrictions as [`relocate_child_with_predecessor`] remain in force.
+pub fn relocate_child_with_predecessor_tracked<D: BlockDevice>(
+    registry: &mut Registry<'_, '_>,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    predecessor: &Directory,
+    child: &Directory,
+    global: GlobalState,
+    replacement: u32,
+    config: FileConfig,
+    seed: u32,
+) -> Result<TrackedMutation<(Directory, Directory, Directory)>> {
+    let change = MetadataChange::Relocate {
+        from: child.pair,
+        to: [replacement, child.pair[0]],
+    };
+    let value = registry.metadata_transaction(&[change], |_| {
+        relocate_child_with_predecessor(
+            io,
+            pcache,
+            rcache,
+            parent,
+            child_id,
+            predecessor,
+            child,
+            global,
+            replacement,
+            config,
+            seed,
+        )
+    })?;
+    Ok(TrackedMutation { value, change })
 }
 
 /// Splits an existing segment at `split_id`, publishing the new tail before
