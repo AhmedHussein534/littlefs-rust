@@ -127,7 +127,7 @@ pub fn create<D: BlockDevice>(
 
 /// Remove a file or an empty directory, using an orphan marker when its
 /// predecessor differs from its parent. Empty non-head split segments are
-/// unlinked after deletion; emptying a split head remains unsupported.
+/// unlinked after deletion; a split head remains linked when it becomes empty.
 pub fn remove<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -150,21 +150,16 @@ pub fn remove<D: BlockDevice>(
         seed,
     )?;
     let dir = found.directory;
-    let split_predecessor = if found.entry_type.is_some()
-        && dir.count <= 1
-        && (head.split || !same_pair(head.pair, dir.pair))
-    {
-        if same_pair(head.pair, dir.pair) {
-            return Err(Error::Unsupported);
-        }
-        let pred = predecessor(io, rcache, dir.pair, config, seed)?;
-        if !pred.split {
-            return Err(Error::Unsupported);
-        }
-        Some(pred)
-    } else {
-        None
-    };
+    let split_predecessor =
+        if found.entry_type.is_some() && dir.count <= 1 && !same_pair(head.pair, dir.pair) {
+            let pred = predecessor(io, rcache, dir.pair, config, seed)?;
+            if !pred.split {
+                return Err(Error::Unsupported);
+            }
+            Some(pred)
+        } else {
+            None
+        };
     match found.entry_type {
         None => Err(Error::NotFound),
         Some(LFS_TYPE_DIR) => {
@@ -681,19 +676,15 @@ pub fn rename<D: BlockDevice>(
             }
         }
     }
-    let split_predecessor =
-        if !same && dir.count <= 1 && (head.split || !same_pair(head.pair, dir.pair)) {
-            if same_pair(head.pair, dir.pair) {
-                return Err(Error::Unsupported);
-            }
-            let pred = predecessor(io, cache, dir.pair, config, seed)?;
-            if !pred.split {
-                return Err(Error::Unsupported);
-            }
-            Some(pred)
-        } else {
-            None
-        };
+    let split_predecessor = if !same && dir.count <= 1 && !same_pair(head.pair, dir.pair) {
+        let pred = predecessor(io, cache, dir.pair, config, seed)?;
+        if !pred.split {
+            return Err(Error::Unsupported);
+        }
+        Some(pred)
+    } else {
+        None
+    };
     validate_name(new_name, config)?;
     if destination.entry_type.is_none() && target.count >= 0x3ff {
         return Err(Error::NoSpace);
