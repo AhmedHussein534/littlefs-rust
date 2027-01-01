@@ -1023,7 +1023,7 @@ impl BufferedManagedFile<'_, '_> {
         };
         let next = base + i64::from(offset);
         if next < 0 || next > i64::from(self.max) {
-            return Err(Error::OutOfBounds);
+            return Err(Error::Invalid);
         }
         self.pos = next as u32;
         Ok(self.pos)
@@ -1234,11 +1234,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         if self.registry.is_poisoned() {
             return Err(Error::Unsupported);
         }
-        if flags.0 & 3 == 0
-            || flags.0 & !0xf03 != 0
-            || (!flags.writable()
-                && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::TRUNC.0 | OpenFlags::APPEND.0) != 0)
-        {
+        if flags.0 & 3 == 0 || flags.0 & !0xf03 != 0 {
             return Err(Error::Unsupported);
         }
         if cache.len() != self.managed.config.geometry().cache_size {
@@ -1251,15 +1247,18 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         {
             return Err(Error::NoSpace);
         }
-        if flags.writable() {
+        if flags.writable() || flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::TRUNC)
+        {
             self.prepare_write()?;
         }
-        if flags.contains(OpenFlags::CREATE) {
+        let mut created = false;
+        if flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::EXCL) {
             match self.managed.stat(path) {
                 Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
                 Ok(_) => {}
-                Err(Error::NotFound) => {
+                Err(Error::NotFound) if flags.contains(OpenFlags::CREATE) => {
                     self.create_empty_automatically(path)?;
+                    created = true;
                 }
                 Err(error) => return Err(error),
             }
@@ -1310,7 +1309,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(BufferedManagedFile {
             id,
             buffer,
-            dirty: flags.contains(OpenFlags::TRUNC) || (flags.writable() && !attrs.is_empty()),
+            dirty: (flags.contains(OpenFlags::TRUNC) && !created)
+                || (flags.writable() && !attrs.is_empty()),
             attrs,
             flags,
             max,
