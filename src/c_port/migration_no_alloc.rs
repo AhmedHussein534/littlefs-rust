@@ -83,6 +83,7 @@ pub struct SegmentSlot {
     begin: usize,
     end: usize,
     pair: [u32; 2],
+    reused: bool,
 }
 impl SegmentSlot {
     pub const fn empty() -> Self {
@@ -91,6 +92,7 @@ impl SegmentSlot {
             begin: 0,
             end: 0,
             pair: [0; 2],
+            reused: false,
         }
     }
 }
@@ -279,6 +281,7 @@ fn plan_segments(
                 begin,
                 end,
                 pair: [LFS_NULL; 2],
+                reused: false,
             };
             count += 1;
             if end == dir.end {
@@ -407,8 +410,9 @@ fn write_segment<D: BlockDevice>(
 
 /// Migrate using only caller-provided caches and scratch. V1 split directories,
 /// shared CTZ chains, acyclic orphan directories, v2 splitting and allocatable
-/// bad-block retries are supported. Cyclic/multiply referenced directories and
-/// metadata/data overlap fail closed. As with the allocation-backed variant,
+/// bad-block retries are supported. Under space pressure, nonempty segments
+/// can reuse an inactive legacy metadata half. Cyclic/multiply referenced
+/// directories and metadata/data overlap fail closed. As with the allocation-backed variant,
 /// fixed superblock failures are not relocatable and the old v1 view may remain
 /// readable briefly after v2 publication. Always probe v2 first after an error.
 pub fn migrate<D: BlockDevice>(
@@ -440,7 +444,7 @@ pub fn migrate<D: BlockDevice>(
     rcache.drop_contents();
     let sb = legacy::mount(&mut io, &mut rcache)?;
     let superdir = legacy::fetch(&mut io, &mut rcache, [0, 1])?;
-    if superdir.split || !same_pair(superdir.tail, sb.root) {
+    if !same_pair(superdir.tail, sb.root) {
         return Err(Error::Unsupported);
     }
     let target = superdir.pair[1];
@@ -527,9 +531,25 @@ pub fn migrate<D: BlockDevice>(
     let count = plan_segments(dirs, entries, scratch.segments, sb.block_size as usize)?;
     let segments = &mut scratch.segments[..count];
     segments[0].pair = [0, 1];
-    for segment in segments.iter_mut().skip(1) {
-        for block in &mut segment.pair {
-            *block = allocate(blocks)?;
+    let reuse =
+        blocks.iter().filter(|value| **value & USED == 0).count() < 2 * (segments.len() - 1);
+    for index in 1..segments.len() {
+        let first = index == 1 || segments[index - 1].directory != segments[index].directory;
+        // A nonempty segment starts with a CREATE tag whose final encoded
+        // byte remains 0xff even after a torn program. V1 therefore cannot
+        // mistake this half for a valid directory at supported block sizes.
+        if reuse
+            && first
+            && segments[index].begin < segments[index].end
+            && sb.block_size < 0x7f00_0000
+        {
+            let old = legacy::fetch(&mut io, &mut rcache, dirs[segments[index].directory].old)?;
+            segments[index].pair = [old.pair[1], old.pair[0]];
+            segments[index].reused = true;
+        } else {
+            for block in &mut segments[index].pair {
+                *block = allocate(blocks)?;
+            }
         }
     }
     for index in 0..segments.len() {
@@ -539,7 +559,12 @@ pub fn migrate<D: BlockDevice>(
     }
     let mut index = 1;
     while index < segments.len() {
-        let bad_half = match io.erase_validate(&mut rcache, segments[index].pair[1]) {
+        let inactive = if segments[index].reused {
+            Ok(())
+        } else {
+            io.erase_validate(&mut rcache, segments[index].pair[1])
+        };
+        let bad_half = match inactive {
             Ok(()) => match write_segment(
                 &mut io,
                 &mut rcache,
@@ -560,7 +585,9 @@ pub fn migrate<D: BlockDevice>(
                     lifecycle::DISK_VERSION,
                     &mut 0,
                 ) {
-                    Ok(_) => None,
+                    Ok(dir) if dir.pair[0] == segments[index].pair[0] && dir.revision == 1 => None,
+                    Ok(_) if segments[index].reused => return Err(Error::Unsupported),
+                    Ok(_) => Some(0),
                     Err(Error::Corrupt) => Some(0),
                     Err(error) => return Err(error),
                 },

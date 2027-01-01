@@ -41,6 +41,7 @@ struct Segment {
     begin: usize,
     end: usize,
     pair: [u32; 2],
+    reused: bool,
 }
 
 fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
@@ -194,6 +195,7 @@ fn plan_segments(dirs: &[Directory], block_size: usize) -> Result<Vec<Segment>> 
                 begin,
                 end,
                 pair: [LFS_NULL; 2],
+                reused: false,
             });
             if end == dir.entries.len() {
                 break;
@@ -327,14 +329,16 @@ fn write_directory<D: BlockDevice>(
 
 /// Migrate a supported v1 filesystem in place using v2.1 metadata and its
 /// existing CTZ data blocks. All checks and space reservations precede writes.
-/// An error can leave unused blocks changed. Probe for v2 before mounting v1
+/// Under space pressure, a nonempty directory's inactive v1 half can be used
+/// for the new metadata while its active half remains intact. An error can
+/// leave unused blocks or inactive legacy halves changed. Probe for v2 before mounting v1
 /// or retrying: publication may already have succeeded on a program or sync
 /// error, while the stale v1 superblock is still readable. Never write that
 /// stale v1 view after v2 publication.
 ///
 /// This restricted implementation rejects cyclic or multiply referenced
-/// directories and metadata/data overlap. It requires two free blocks per
-/// non-root metadata segment. The caller must exclusively
+/// directories and metadata/data overlap. Empty segments and additional
+/// segments without a reusable legacy pair require two free blocks. The caller must exclusively
 /// own the filesystem and discard all old handles and caches on error.
 pub fn migrate<D: BlockDevice>(
     device: &mut D,
@@ -364,7 +368,7 @@ pub fn migrate<D: BlockDevice>(
     rcache.drop_contents();
     let sb = legacy::mount(&mut io, &mut rcache)?;
     let superdir = legacy::fetch(&mut io, &mut rcache, [0, 1])?;
-    if superdir.split || !same_pair(superdir.tail, sb.root) {
+    if !same_pair(superdir.tail, sb.root) {
         return Err(Error::Unsupported);
     }
     let target = superdir.pair[1];
@@ -446,11 +450,26 @@ pub fn migrate<D: BlockDevice>(
     check_layout(&dirs, limits)?;
     let mut segments = plan_segments(&dirs, sb.block_size as usize)?;
     segments[0].pair = [0, 1];
-    for segment in segments.iter_mut().skip(1) {
-        for block in &mut segment.pair {
-            let index = used.iter().position(|used| !used).ok_or(Error::NoSpace)?;
-            used[index] = true;
-            *block = index as u32;
+    let reuse = used.iter().filter(|used| !**used).count() < 2 * (segments.len() - 1);
+    for index in 1..segments.len() {
+        let first = index == 1 || segments[index - 1].directory != segments[index].directory;
+        // A nonempty segment starts with a CREATE tag whose final encoded
+        // byte remains 0xff even after a torn program. V1 therefore cannot
+        // mistake this half for a valid directory at supported block sizes.
+        if reuse
+            && first
+            && segments[index].begin < segments[index].end
+            && sb.block_size < 0x7f00_0000
+        {
+            let old = legacy::fetch(&mut io, &mut rcache, dirs[segments[index].directory].old)?;
+            segments[index].pair = [old.pair[1], old.pair[0]];
+            segments[index].reused = true;
+        } else {
+            for block in &mut segments[index].pair {
+                let slot = used.iter().position(|used| !used).ok_or(Error::NoSpace)?;
+                used[slot] = true;
+                *block = slot as u32;
+            }
         }
     }
     for index in 0..segments.len() {
@@ -460,7 +479,12 @@ pub fn migrate<D: BlockDevice>(
     }
     let mut index = 1;
     while index < segments.len() {
-        let bad_half = match io.erase_validate(&mut rcache, segments[index].pair[1]) {
+        let inactive = if segments[index].reused {
+            Ok(())
+        } else {
+            io.erase_validate(&mut rcache, segments[index].pair[1])
+        };
+        let bad_half = match inactive {
             Ok(()) => {
                 match write_directory(
                     &mut io,
@@ -481,7 +505,11 @@ pub fn migrate<D: BlockDevice>(
                         lifecycle::DISK_VERSION,
                         &mut 0,
                     ) {
-                        Ok(_) => None,
+                        Ok(dir) if dir.pair[0] == segments[index].pair[0] && dir.revision == 1 => {
+                            None
+                        }
+                        Ok(_) if segments[index].reused => return Err(Error::Unsupported),
+                        Ok(_) => Some(0),
                         Err(Error::Corrupt) => Some(0),
                         Err(error) => return Err(error),
                     },

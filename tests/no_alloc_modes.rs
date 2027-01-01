@@ -112,7 +112,7 @@ fn verify_migrated_v1(image: &mut [u8]) {
     let mut dev = SliceBlockDevice::new(
         Config {
             block_size: 512,
-            block_count: 16,
+            block_count: image.len() / 512,
         },
         image,
     )
@@ -197,4 +197,27 @@ fn migration_without_allocation_respects_filesystem_size() {
     migrate_v1_with_workspace(&mut image, None).unwrap();
     assert!(image[16 * 512..].iter().all(|&byte| byte == 0xa5));
     verify_migrated_v1(&mut image[..16 * 512]);
+}
+
+#[test]
+fn migration_without_allocation_reuses_v1_metadata_when_full() {
+    let mut image = *include_bytes!("c_v1_7_2.img");
+    for block in 0..2 {
+        let start = block * 512;
+        image[start + 32..start + 36].copy_from_slice(&12u32.to_le_bytes());
+        let size = u32::from_le_bytes(image[start + 4..start + 8].try_into().unwrap()) as usize
+            & 0x7fff_ffff;
+        let mut crc = u32::MAX;
+        for &byte in &image[start..start + size - 4] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+            }
+        }
+        image[start + size - 4..start + size].copy_from_slice(&crc.to_le_bytes());
+    }
+    let original = image;
+    migrate_v1_with_workspace(&mut image, None).unwrap();
+    verify_migrated_v1(&mut image[..12 * 512]);
+    assert_eq!(&image[12 * 512..], &original[12 * 512..]);
 }
