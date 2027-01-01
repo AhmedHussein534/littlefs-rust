@@ -225,11 +225,12 @@ discard caches and remount before retrying. An error from sync can mean either
 outcome. Disk v2.0 lacks the forward CRC used to verify an erased append tail
 after interruption. No other writers may access the device during recovery.
 
-`recovery::upgrade_superblock` upgrades a clean older filesystem by compacting
-the root into its other half. It preserves supported entries, attributes and
-global-state shares, and rejects pending state and unknown extension tags.
-Interrupted upgrades may be retried after remount. It does not relocate bad
-blocks or repair orphans.
+`recovery::upgrade_superblock` upgrades an older filesystem by compacting the
+root into its other half. It preserves supported entries, attributes and
+global-state shares, including pending move and orphan state; it does not
+repair that state. It rejects unknown extension tags. Interrupted upgrades
+may be retried after remount. It does not relocate bad blocks or repair
+orphans. `admin::mkconsistent` still rejects an upgrade with pending state.
 
 `require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem
