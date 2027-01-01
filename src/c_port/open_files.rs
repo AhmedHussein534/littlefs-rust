@@ -78,7 +78,7 @@ fn validate_metadata_changes(changes: &[MetadataChange], block_count: u32) -> Re
                 valid_pair(pair, block_count)
                     && valid_pair(tail, block_count)
                     && !overlaps(pair, tail)
-                    && at > 0
+                    && (at > 0 || same_pair(pair, [0, 1]))
                     && at < 0x3ff
             }
             MetadataChange::Relocate { from, to } => {
@@ -372,6 +372,12 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .iter()
             .position(|slot| slot.file.as_ref().is_some_and(|file| file.id == id))
             .ok_or(Error::BadFile)
+    }
+
+    /// Validate ownership without making a poisoned registry usable again.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn contains_file(&self, id: FileId) -> bool {
+        self.index(id).is_ok()
     }
 
     fn valid_identity(&self, identity: Identity) -> bool {
