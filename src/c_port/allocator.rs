@@ -40,6 +40,15 @@ pub trait BlockAllocator<D: BlockDevice> {
         directory: &Directory,
     ) -> Result<u32>;
 
+    /// Permit retry after corruption of a freshly allocated data block.
+    ///
+    /// Returning true promises that this and all other allocations in the
+    /// transaction cannot be returned again before publication or failure.
+    /// The default preserves fail-closed behavior for custom allocators.
+    fn retry_bad_block(&mut self, _block: u32) -> bool {
+        false
+    }
+
     /// Called only after the new metadata state has been fetched successfully.
     fn committed(&mut self) {}
 
@@ -343,6 +352,10 @@ where
         if !self.lookahead.failed {
             self.lookahead.drop_window();
         }
+    }
+
+    fn retry_bad_block(&mut self, _block: u32) -> bool {
+        !self.lookahead.failed
     }
 
     fn failed(&mut self) {

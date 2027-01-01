@@ -88,8 +88,8 @@ After a failed file mutation or traversal, the lookahead allocator is poisoned:
 discard caches, abandon in-flight allocations, remount/recover the filesystem,
 and only then call `Lookahead::drop_window` or create a new allocator.
 Custom `BlockAllocator` and `BlockTraversal` implementations must provide the
-same safety guarantees. Full C v2.9 parity for open-file tracking, relocation,
-orphan recovery, and bad-block retries is not implemented.
+same safety guarantees. Full C v2.9 parity for open-file tracking, metadata
+relocation, orphan recovery, and bad-block retries is not implemented.
 
 Sparse writes and truncate extensions fill new bytes with zero, as in littlefs
 C. Low-level `File` mutations publish individually; callers must retain the
@@ -144,12 +144,16 @@ Full writable recovery depends on:
 Superblock repair and coordinated, persistent recovery transactions are also
 required before removing the guards or claiming writable recovery support.
 
-CTZ writes validate programmed bytes, and fresh metadata/data block
-erases can be verified; detected corruption is returned to the caller without
-retrying or relocating the block. Safe retry/relocation is blocked by the
-caller-supplied allocator having no bad-block quarantine/transaction rollback
-contract, missing automatic splitting, and the lack of mounted
-filesystem-wide recovery to republish metadata after a failed mutation.
+CTZ file mutations with `LookaheadAllocator` retry a freshly allocated data
+block after a corrupt erase or program/verification, rebuilding that block from
+the source without publishing the failed chain. Its checkpoint prevents reuse
+within that transaction, but is not a permanent bad-block list; later mutations
+may encounter the same block again. Custom allocators must explicitly opt in via
+`BlockAllocator::retry_bad_block` and guarantee transaction-local uniqueness;
+the default, and standalone `ctz::write_new`/`write_new_from`, still fail
+closed. Source reads, other I/O errors, and sync failures are not retried.
+Metadata relocation remains blocked by missing automatic directory splitting,
+parent/predecessor updates, and mounted filesystem-wide recovery.
 Lookahead allocation only provides rotating allocation windows, not a complete
 wear-leveling policy or a record of erase counts.
 
@@ -335,9 +339,11 @@ be reported without publishing the replacement.
 These are deterministic in-memory simulations at one geometry, not physical
 power-failure tests. They do not model arbitrary bit-level tears, volatile
 controller caches/sync failures, interruptions during C writes, bad-block
-relocation/retry, all allocation states, directories, or filesystem-wide
+metadata relocation/retry, all allocation states, directories, or filesystem-wide
 traversal. The fixtures reserve a known-free block range rather than supplying
-a general live-block allocator.
+a general live-block allocator. Separate lookahead fault cases verify that
+C and Rust read a replacement after a bad data block is skipped and recover
+the old or complete new contents after interruptions during that retry.
 
 ## License
 

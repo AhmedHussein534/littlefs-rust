@@ -7,6 +7,7 @@ use littlefs_rust::{
     BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
         BlockIo, Cache, Geometry,
+        allocator::{FilesystemTraversal, Lookahead, LookaheadAllocator},
         file::{File, FileConfig, split_directory},
         file_handle::{FileHandle, HandleTracker, OpenFlags, SeekFrom},
         metadata::{self, GlobalState},
@@ -707,4 +708,121 @@ fn bad_data_block_is_reported_without_publishing_replacement() {
     );
     assert_eq!(c_read(device.0.as_bytes()), old);
     assert_eq!(rust_read(&mut device.0), old);
+}
+
+#[test]
+fn c_reads_replacement_after_lookahead_retries_bad_data_block() {
+    struct BadBlock(MemoryBlockDevice, bool);
+    impl BlockDevice for BadBlock {
+        fn config(&self) -> Config {
+            CONFIG
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+            self.0.read(block, off, out)
+        }
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+            if block == 2 {
+                self.1 = true;
+                return Err(Error::Corrupt);
+            }
+            self.0.prog(block, off, data)
+        }
+        fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+            self.0.erase(block)
+        }
+    }
+
+    let image = c_write(&c_format(), b"old");
+    let mut device = BadBlock(
+        MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        false,
+    );
+    let data: Vec<_> = (0..1200).map(|i| (i * 13 + 7) as u8).collect();
+    rust_write_lookahead(&mut device, &data).unwrap();
+    assert!(device.1);
+    assert_eq!(c_read(device.0.as_bytes()), data);
+    assert_eq!(rust_read(&mut device.0), data);
+}
+
+fn rust_write_lookahead<D: BlockDevice>(device: &mut D, data: &[u8]) -> littlefs_rust::Result<()> {
+    let mut rb = [0; 128];
+    let mut pb = [0; 128];
+    let mut scratch = [0; 128];
+    let mut bitmap = [0; 8];
+    let mut rcache = Cache::new(&mut rb);
+    let mut pcache = Cache::new(&mut pb);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let directory = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )?;
+    let file = File::open(&mut io, &mut rcache, &directory, None, 1)?;
+    let mut lookahead = Lookahead::new(CONFIG.block_count as u32, 2, &mut bitmap)?;
+    file.replace(
+        &mut io,
+        &mut pcache,
+        &mut rcache,
+        &directory,
+        data,
+        &mut scratch,
+        FILE_CONFIG,
+        0,
+        LookaheadAllocator::new(
+            &mut lookahead,
+            FilesystemTraversal::new(FILE_CONFIG.disk_version),
+        ),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_retry_recovers_old_or_new_in_c_and_rust() {
+    struct BadErase(CutDevice, bool);
+    impl BlockDevice for BadErase {
+        fn config(&self) -> Config {
+            CONFIG
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+            self.0.read(block, off, out)
+        }
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+            self.0.prog(block, off, data)
+        }
+        fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+            if block == 2 {
+                self.1 = true;
+                return Err(Error::Corrupt);
+            }
+            self.0.erase(block)
+        }
+    }
+
+    let old = b"old";
+    let image = c_write(&c_format(), old);
+    let new: Vec<_> = (0..1200).map(|i| (i * 13 + 7) as u8).collect();
+    let mut complete = BadErase(CutDevice::new(&image, None, false), false);
+    rust_write_lookahead(&mut complete, &new).unwrap();
+    assert!(complete.1);
+    assert_eq!(c_read(complete.0.inner.as_bytes()), new);
+    for torn in [false, true] {
+        for cut in 0..complete.0.operations {
+            let mut device = BadErase(CutDevice::new(&image, Some(cut), torn), false);
+            assert_eq!(rust_write_lookahead(&mut device, &new), Err(Error::Io));
+            let recovered = c_read(device.0.inner.as_bytes());
+            assert!(
+                recovered == old || recovered == new,
+                "cut {cut}, torn {torn}"
+            );
+            let mut remounted =
+                MemoryBlockDevice::from_bytes(CONFIG, device.0.inner.as_bytes()).unwrap();
+            assert_eq!(
+                rust_read(&mut remounted),
+                recovered,
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
 }

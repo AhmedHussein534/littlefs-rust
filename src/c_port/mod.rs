@@ -364,8 +364,8 @@ impl<'a, D: BlockDevice> BlockIo<'a, D> {
     /// Erases a block and verifies that every byte reads back as erased.
     ///
     /// This detects devices that report success after a partial or corrupt
-    /// erase. It does not make the block safe to retry or relocate; callers
-    /// must abandon the current mutation after an error.
+    /// erase. Retrying safely additionally requires transaction-local allocation
+    /// tracking; callers without it must abandon the mutation after an error.
     pub fn erase_validate(&mut self, rcache: &mut Cache<'_>, block: u32) -> Result<()> {
         self.check_cache(rcache)?;
         self.check_range(block, 0, self.device.config().block_size)?;

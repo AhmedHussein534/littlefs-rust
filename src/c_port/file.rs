@@ -1017,14 +1017,15 @@ fn publish_inner<D: BlockDevice>(
         }
         inline_size = Some(size);
     } else {
-        let (head, written) = ctz::write_new_from(
+        let (head, written) = ctz::write_new_from_retry(
             io,
             pcache,
             rcache,
             size,
             scratch,
             |io, rcache, offset, out| read_data(io, rcache, offset, out),
-            |io, rcache| allocate.allocate(io, rcache, directory),
+            allocate,
+            directory,
         )?;
         if written as usize != size || head == LFS_NULL {
             return Err(Error::Corrupt);
@@ -3149,6 +3150,183 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recreated.size(), 1000);
+    }
+
+    struct BadData {
+        inner: MemoryBlockDevice,
+        bad_until: u32,
+        erased: alloc::vec::Vec<u32>,
+    }
+    impl BlockDevice for BadData {
+        fn config(&self) -> DeviceConfig {
+            self.inner.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+            self.inner.read(block, off, out)
+        }
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
+            self.inner.prog(block, off, data)
+        }
+        fn erase(&mut self, block: u32) -> Result<()> {
+            self.erased.push(block);
+            if (2..self.bad_until).contains(&block) {
+                Err(Error::Corrupt)
+            } else {
+                self.inner.erase(block)
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_compaction_target_does_not_relocate_metadata() {
+        struct BadMetadata {
+            inner: MemoryBlockDevice,
+            bad: Option<u32>,
+        }
+        impl BlockDevice for BadMetadata {
+            fn config(&self) -> DeviceConfig {
+                self.inner.config()
+            }
+            fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+                self.inner.read(block, off, out)
+            }
+            fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
+                self.inner.prog(block, off, data)
+            }
+            fn erase(&mut self, block: u32) -> Result<()> {
+                if self.bad == Some(block) {
+                    return Err(Error::Corrupt);
+                }
+                self.inner.erase(block)
+            }
+        }
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 8,
+        };
+        let mut device = BadMetadata {
+            inner: MemoryBlockDevice::from_bytes(cfg, &empty_root_image(cfg)).unwrap(),
+            bad: None,
+        };
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let directory = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let (mut directory, file) = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"record",
+            b"old",
+            &mut scratch,
+            file_config(),
+            0,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+        io.device.bad = Some(directory.pair[1]);
+        directory.erased = false;
+        assert_eq!(
+            file.replace(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                b"new",
+                &mut scratch,
+                file_config(),
+                0,
+                || panic!("metadata must not relocate")
+            ),
+            Err(Error::Corrupt)
+        );
+        pcache.zero();
+        rcache.drop_contents();
+        let directory = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let file = File::open(&mut io, &mut rcache, &directory, None, 0).unwrap();
+        let mut actual = [0; 3];
+        file.read_at(&mut io, &mut rcache, &directory, 0, &mut actual)
+            .unwrap();
+        assert_eq!(&actual, b"old");
+    }
+
+    #[test]
+    fn lookahead_retries_bad_data_blocks_without_publishing_partial_file() {
+        for (bad_until, should_succeed) in [(4, true), (8, false)] {
+            let cfg = DeviceConfig {
+                block_size: 512,
+                block_count: 8,
+            };
+            let mut device = BadData {
+                inner: MemoryBlockDevice::from_bytes(cfg, &empty_root_image(cfg)).unwrap(),
+                bad_until,
+                erased: alloc::vec::Vec::new(),
+            };
+            let mut rb = [0; 128];
+            let mut pb = [0; 128];
+            let mut scratch = [0; 128];
+            let mut rcache = Cache::new(&mut rb);
+            let mut pcache = Cache::new(&mut pb);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            let directory =
+                metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+            let (directory, file) = File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                b"record",
+                b"old",
+                &mut scratch,
+                file_config(),
+                0,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+            let mut bitmap = [0; 1];
+            let mut lookahead = Lookahead::new(cfg.block_count as u32, 0, &mut bitmap).unwrap();
+            let data: alloc::vec::Vec<_> = (0..1000).map(|i| (i * 13 + 7) as u8).collect();
+            let result = file.replace(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                &data,
+                &mut scratch,
+                file_config(),
+                0,
+                LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(0x0002_0001)),
+            );
+            if should_succeed {
+                let (directory, file) = result.unwrap();
+                let mut actual = alloc::vec![0; data.len()];
+                assert_eq!(
+                    file.read_at(&mut io, &mut rcache, &directory, 0, &mut actual)
+                        .unwrap(),
+                    data.len()
+                );
+                assert_eq!(actual, data);
+            } else {
+                assert_eq!(result, Err(Error::NoSpace));
+                assert_eq!(lookahead.allocate(|_| Ok(())), Err(Error::Corrupt));
+                pcache.zero();
+                rcache.drop_contents();
+                let directory =
+                    metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+                let file = File::open(&mut io, &mut rcache, &directory, None, 0).unwrap();
+                let mut actual = [0; 3];
+                file.read_at(&mut io, &mut rcache, &directory, 0, &mut actual)
+                    .unwrap();
+                assert_eq!(&actual, b"old");
+            }
+            for block in 2..bad_until {
+                assert_eq!(io.device.erased.iter().filter(|&&b| b == block).count(), 1);
+            }
+        }
     }
 
     #[test]
