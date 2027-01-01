@@ -22,7 +22,7 @@ No row claims exhaustive behavioral equivalence.
 | File open/read/close/sync/seek/tell/size: `lfs_file_*` | **Partial:** `File`, serialized `file_handle::FileHandle`, and `attributes::WritableOpen` | Handles use flags and a cursor and explicitly sync/close, but open only a single name in a supplied unsplit directory. The separate writable-attribute handle supports atomic attribute and file replacement. One shared tracker serializes file handles; external mutations must also be excluded. Buffering requires storage for the whole file. No path opens or concurrent C mlist tracking. |
 | Create, write, append, truncate, remove: `lfs_file_*`, `lfs_remove` | **Partial:** `File::{create,create_in_chain,create_in_chain_with_split,replace,write_at,append,truncate,remove}`, `FileHandle`, and `mutation::{create,remove}` | Caller supplies caches, scratch, limits and allocator. Handles buffer until sync/close, except creation of the empty entry on open. The opt-in chain creator can split segments containing at least two existing entries. Empty directories can be unlinked only when parent and tail updates are atomic; concurrent-handle semantics are absent. |
 | Write beyond EOF and truncate extension: `lfs_file_write_`, `lfs_file_truncate_` | **Partial:** `File::write_at`, `truncate`, `FileHandle` | Extensions fill with zero; the differential baseline cross-reads the resulting images. Handle writes are bounded by caller storage and published as whole-file rewrites. |
-| Format, mount/unmount, superblock validation: `lfs_format`, `lfs_mount`, `lfs_unmount` | **Partial:** `lifecycle::{format,mount,mount_managed}` | C reads Rust-formatted images and Rust mounts a C fixture. Managed mount retains buffers and seeded lookahead, reconciles disk limits, and releases without syncing. It is read-only and does not perform recovery or superblock upgrades. |
+| Format, mount/unmount, superblock validation: `lfs_format`, `lfs_mount`, `lfs_unmount` | **Partial:** `lifecycle::{format,mount,mount_managed}` | C reads Rust-formatted images and Rust mounts a C fixture. Managed mount retains buffers and seeded lookahead, reconciles disk limits, and releases without syncing. It supports path stat, a serialized read-only file handle and diagnostic live-block scanning, but not recovery, superblock upgrades or mounted writes. |
 | Paths, stat, rename, mkdir, directory iteration: `lfs_stat`, `lfs_rename`, `lfs_mkdir`, `lfs_dir_*` | **Partial:** `namespace` and `mutation` operations | Existing split chains support file creation, selected removals and renames without dropping segments; same-pair replacement and cross-pair regular-file moves are supported. Empty directory removal is limited to atomic predecessor updates. `mkdir` can retry corrupt fresh child-pair erases with a reserving allocator, but not later commit failures. Directory replacement, cross-pair directory moves, automatic path splitting and general orphan recovery remain guarded. |
 | User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** ID-addressed get/set/remove, read-open loading, and writable opens for existing files | Focused tests cover read/write and write-only buffers, sync/close, CTZ copying, capacity errors, stale directories, and interrupted commits including compaction. Full C handle lifecycle, creation flags, and concurrent namespace mutation remain missing. |
 | Global state, consistency, GC, growth and size: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, `lfs_fs_size` | **Partial:** state aggregation, bounded move recovery and clean superblock upgrade, and `admin::{mkconsistent,gc,grow,size}` | C differential tests exercise move recovery, clean upgrades, GC same-pair compaction, and growth after root compaction, including interrupted writes. Orphan repair, upgrades with pending state, GC compaction with local MOVESTATE shares, splitting and relocation remain unsupported. |
@@ -39,8 +39,15 @@ from the mount scan, and releases resources without syncing. Unlike C it
 requires a known nonzero device block count and caller-provided buffers, resets
 the read cache across callbacks, and reports the upgrade requirement separately
 from the disk global state. Cache and allocator state are deliberately private.
-The low-level file mutation APIs are not connected to this handle: complete
-move/orphan recovery in all cases, upgrades with pending state, relocation and bad-block handling,
+For allocation-enabled builds, `stat`, `open_file`, `live_block_count`, and
+`prepare_lookahead` require clean global state and operate through a
+write-rejecting device view. A file handle exclusively borrows the mount and
+retains its cursor; lookahead scan failures require remount before another scan.
+The count and prepopulated window are diagnostics, not reservations or proof
+that a write is safe. External device modification is forbidden throughout a
+mount. The low-level file mutation APIs are not connected to this handle: complete
+move/orphan recovery in all cases, upgrades with pending state, relocation and
+bad-block handling,
 open-file/in-flight block tracking, complete traversal guarantees, and
 uncertain-write recovery are prerequisites for mounted mutation.
 
