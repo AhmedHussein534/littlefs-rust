@@ -23,6 +23,7 @@ pub mod commit;
 pub mod config;
 pub mod ctz;
 pub mod file;
+pub mod file_handle;
 pub mod lifecycle;
 pub mod metadata;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]

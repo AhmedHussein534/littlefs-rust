@@ -8,6 +8,7 @@ use littlefs_rust::{
     c_port::{
         BlockIo, Cache, Geometry,
         file::{File, FileConfig, split_directory},
+        file_handle::{FileHandle, HandleTracker, OpenFlags, SeekFrom},
         metadata::{self, GlobalState},
     },
 };
@@ -94,6 +95,108 @@ fn rust_read<D: BlockDevice>(device: &mut D) -> Vec<u8> {
         output.len()
     );
     output
+}
+
+#[test]
+fn c_and_rust_stateful_file_sequence_agrees() {
+    let image = c_format();
+    let c_image = oracle("handles", Some("record"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut rb = [0; 128];
+    let mut pb = [0; 128];
+    let mut scratch = [0; 128];
+    let mut data = [0; 256];
+    let mut rcache = Cache::new(&mut rb);
+    let mut pcache = Cache::new(&mut pb);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let mut dir = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    let mut tracker = HandleTracker::new();
+    let mut next = 32;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    let mut handle = FileHandle::open(
+        &mut tracker,
+        &mut io,
+        &mut pcache,
+        &mut rcache,
+        &mut dir,
+        metadata::GlobalState::default(),
+        b"record",
+        OpenFlags::RDWR | OpenFlags::CREATE,
+        &mut data,
+        &mut scratch,
+        FILE_CONFIG,
+        seed,
+        &mut alloc,
+    )
+    .unwrap();
+    assert_eq!(handle.write(b"abc"), Ok(3));
+    assert_eq!(handle.seek(5, SeekFrom::Start), Ok(5));
+    assert_eq!(handle.write(b"z"), Ok(1));
+    assert_eq!(handle.size(), 6);
+    handle
+        .sync(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut scratch,
+            seed,
+            &mut alloc,
+        )
+        .unwrap();
+    handle.truncate(3).unwrap();
+    assert_eq!(handle.tell(), 6);
+    handle
+        .close(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut scratch,
+            seed,
+            &mut alloc,
+        )
+        .unwrap();
+    let mut handle = FileHandle::open(
+        &mut tracker,
+        &mut io,
+        &mut pcache,
+        &mut rcache,
+        &mut dir,
+        metadata::GlobalState::default(),
+        b"record",
+        OpenFlags::RDWR | OpenFlags::APPEND,
+        &mut data,
+        &mut scratch,
+        FILE_CONFIG,
+        seed,
+        &mut alloc,
+    )
+    .unwrap();
+    assert_eq!(handle.write(b"d"), Ok(1));
+    handle
+        .close(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut scratch,
+            seed,
+            &mut alloc,
+        )
+        .unwrap();
+    drop(io);
+    assert_eq!(c_read(device.as_bytes()), c_read(&c_image));
+    assert_eq!(c_read(&c_image), b"abcd");
 }
 
 fn rust_write<D: BlockDevice>(
