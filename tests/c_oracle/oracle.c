@@ -1,11 +1,17 @@
 /* Test-only command-line adapter for upstream littlefs v2.9.3. */
-#include "littlefs/lfs.h"
+/* Include the reference implementation so its static lfs_bd_* helpers can
+ * also be exercised directly. Do not separately compile lfs.c. */
+#include "littlefs/lfs.c"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#endif
+
+#if LFS_VERSION != 0x00020009 || LFS_DISK_VERSION != 0x00020001
+#error "This oracle requires littlefs C v2.9, disk v2.1"
 #endif
 
 #define BLOCK_SIZE 512
@@ -24,10 +30,30 @@ static int power_cut(void) {
     return 0;
 }
 
+static char fault_kind;
+static long fault_at = -1;
+static unsigned long fault_count;
+static int fault_tripped;
+static int fault_torn;
+
+static int fail(char kind) {
+    if (fault_tripped) return 1;
+    if (fault_kind == kind || (fault_kind == 'w' && (kind == 'p' || kind == 'e' || kind == 's'))) {
+        if (fault_at >= 0 && fault_count == (unsigned long)fault_at) {
+            fault_tripped = 1;
+            fault_count++;
+            return 1;
+        }
+        fault_count++;
+    }
+    return 0;
+}
+
 static int bd_read(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
         void *buffer, lfs_size_t size) {
     (void)c;
-    if (b >= BLOCK_COUNT || o + size > BLOCK_SIZE) return LFS_ERR_IO;
+    if (b >= BLOCK_COUNT || o > BLOCK_SIZE || size > BLOCK_SIZE-o || o%16 || size%16) return LFS_ERR_IO;
+    if (fail('r')) { fault_tripped = 2; return LFS_ERR_IO; }
     memcpy(buffer, image + b * BLOCK_SIZE + o, size);
     return 0;
 }
@@ -35,21 +61,41 @@ static int bd_prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
         const void *buffer, lfs_size_t size) {
     const unsigned char *src = buffer;
     (void)c;
-    if (b >= BLOCK_COUNT || o + size > BLOCK_SIZE) return LFS_ERR_IO;
+    if (b >= BLOCK_COUNT || o > BLOCK_SIZE || size > BLOCK_SIZE-o || o%16 || size%16) return LFS_ERR_IO;
     if (power_cut()) return LFS_ERR_IO;
+    if (fail('p')) {
+        if (fault_torn && fault_tripped == 1) {
+            for (lfs_size_t i = 0; i < size/2; i++) image[b * BLOCK_SIZE + o + i] &= src[i];
+        }
+        fault_tripped = 2;
+        return LFS_ERR_IO;
+    }
     for (lfs_size_t i = 0; i < size; i++) image[b * BLOCK_SIZE + o + i] &= src[i];
+    if (fault_kind == 'c' && size) {
+        image[b * BLOCK_SIZE + o] &= 0xfe;
+        fault_count++;
+    }
     return 0;
 }
 static int bd_erase(const struct lfs_config *c, lfs_block_t b) {
     (void)c;
     if (b >= BLOCK_COUNT) return LFS_ERR_IO;
     if (power_cut()) return LFS_ERR_IO;
+    if (fail('e')) {
+        if (fault_torn && fault_tripped == 1) {
+            memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE/2);
+        }
+        fault_tripped = 2;
+        return LFS_ERR_IO;
+    }
     memset(image + b * BLOCK_SIZE, 0xff, BLOCK_SIZE);
     return 0;
 }
 static int bd_sync(const struct lfs_config *c) {
     (void)c;
-    return power_cut() ? LFS_ERR_IO : 0;
+    if (power_cut()) return LFS_ERR_IO;
+    if (fail('s')) { fault_tripped = 2; return LFS_ERR_IO; }
+    return 0;
 }
 
 static const struct lfs_config cfg = {
@@ -59,23 +105,60 @@ static const struct lfs_config cfg = {
     .cache_size = 128, .lookahead_size = 16,
 };
 
+static int block_test(char kind) {
+    lfs_t lfs = {0};
+    unsigned char rbuf[128], pbuf[128], overlay[32] = {0}, data[21];
+    lfs_cache_t rcache = {0}, pcache = {0};
+    uint32_t crc = 0xffffffff;
+    int cmp = -1;
+    int err;
+    memset(image, 0xff, sizeof(image));
+    lfs.cfg = &cfg;
+    lfs.block_count = BLOCK_COUNT;
+    rcache.buffer = rbuf;
+    pcache.buffer = pbuf;
+    lfs_cache_zero(&lfs, &rcache);
+    lfs_cache_zero(&lfs, &pcache);
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (unsigned char)(i*11+3);
+    fault_kind = kind == 'n' ? 0 : kind;
+    fault_at = 0;
+    err = lfs_bd_erase(&lfs, 3);
+    if (!err) err = lfs_bd_prog(&lfs, &pcache, &rcache, true, 3, 3, data, sizeof(data));
+    if (!err) err = lfs_bd_read(&lfs, &pcache, &rcache, 32, 3, 0, overlay, sizeof(overlay));
+    if (!err) err = lfs_bd_sync(&lfs, &pcache, &rcache, true);
+    if (!err) {
+        cmp = lfs_bd_cmp(&lfs, NULL, &rcache, 21, 3, 3, data, sizeof(data));
+        if (cmp < 0) err = cmp;
+    }
+    if (!err) err = lfs_bd_crc(&lfs, NULL, &rcache, 32, 3, 0, 32, &crc);
+    if (printf("%d %lu %u %d\n", err, fault_count, crc, cmp) < 0) return 18;
+    if (fwrite(overlay, 1, sizeof(overlay), stdout) != sizeof(overlay)) return 15;
+    if (fwrite(image + 3*BLOCK_SIZE, 1, BLOCK_SIZE, stdout) != BLOCK_SIZE) return 15;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     lfs_t lfs;
     lfs_file_t file;
     struct lfs_config config = cfg;
-    unsigned char data[8192];
+    unsigned char data[65536];
     int result = 0;
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     if (argc < 2) return 2;
+    if (!strcmp(argv[1], "block")) {
+        if (argc != 3 || strlen(argv[2]) != 1 || !strchr("nrpesc", argv[2][0])) return 16;
+        return block_test(argv[2][0]);
+    }
     if (!strcmp(argv[1], "format") || !strcmp(argv[1], "format-small")) {
         memset(image, 0xff, sizeof(image));
         if (!strcmp(argv[1], "format-small")) config.block_count = 32;
         if (lfs_format(&lfs, &config) < 0) return 3;
     } else {
-        if ((argc != 3 && !(argc == 4 && !strcmp(argv[1], "rename")))
+        if ((argc != 3 && !(argc == 4 && !strcmp(argv[1], "rename"))
+                    && !(argc == 6 && !strcmp(argv[1], "fault-write")))
                 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
         if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count")) config.block_count = 0;
         if (!strcmp(argv[1], "write-small")) config.block_count = 32;
@@ -99,6 +182,27 @@ int main(int argc, char **argv) {
             (void)lfs_remove(&lfs, "/dst");
         } else if (!strcmp(argv[1], "consistent")) {
             if (lfs_fs_mkconsistent(&lfs) < 0) return 20;
+        } else if (!strcmp(argv[1], "fault-write")) {
+            if (argc != 6 || strlen(argv[3]) != 1 || !strchr("rpesw", argv[3][0])) return 16;
+            size_t n = fread(data, 1, sizeof(data), stdin);
+            if (!feof(stdin)) return 6;
+            fault_kind = argv[3][0];
+            fault_at = strtol(argv[4], NULL, 10);
+            fault_torn = atoi(argv[5]);
+            int err = lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC);
+            if (err == 0) {
+                lfs_ssize_t written = lfs_file_write(&lfs, &file, data, (lfs_size_t)n);
+                if (written < 0) err = (int)written;
+                else if ((size_t)written != n) return 17;
+                int close_err = lfs_file_close(&lfs, &file);
+                if (err == 0) err = close_err;
+            }
+            fault_kind = 0;
+            fault_tripped = 0;
+            if (lfs_unmount(&lfs) < 0) return 14;
+            if (printf("%d %lu\n", err, fault_count) < 0) return 18;
+            if (fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
+            return 0;
         } else if (!strcmp(argv[1], "write") || !strcmp(argv[1], "write-small") ||
                 !strcmp(argv[1], "write-nested")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
