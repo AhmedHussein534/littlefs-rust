@@ -231,9 +231,9 @@ discarding caches and refetching from the device. A sync failure can leave
 either the old or the new commit durable, so callers must not assume rollback.
 
 `c_port::recovery::recover_move` remounts and aggregates the entire tail chain,
-then completes a pending cross-directory move only on disk v2.1, when there are no other
-pending state bits or superblock upgrade, the source pair is an exact,
-unambiguous chain member. It atomically commits the source deletion and the
+then completes a pending move only on disk v2.1, when the source pair is an
+exact, unambiguous chain member and no superblock upgrade is pending. An orphan
+count may coexist and is preserved. It atomically commits the source deletion and the
 XOR-adjusted MOVESTATE share, compacting into the other half when the tail is
 dirty or full. Compaction rejects unknown extension tags; it does not relocate,
 repair orphans, or establish general consistency. If a commit is interrupted,
@@ -246,7 +246,16 @@ root into its other half. It preserves supported entries, attributes and
 global-state shares, including pending move and orphan state; it does not
 repair that state. It rejects unknown extension tags. Interrupted upgrades
 may be retried after remount. It does not relocate bad blocks or repair
-orphans. `admin::mkconsistent` still rejects an upgrade with pending state.
+orphans.
+
+`recovery::recover_orphans` handles only empty, unsplit, unreferenced
+full-orphan heads. It repeatedly scans and validates the tail chain and every
+directory reference, unlinks one orphan per same-pair commit while transferring
+its raw MOVESTATE share, then clears the orphan count in a separate commit.
+Half-orphans, overlapping pairs, ambiguous references, nonempty/split orphans,
+simultaneous moves, relocation and splitting remain guarded. The repeated scans
+are bounded but may be expensive. Serialize access and discard caches and
+rebuild allocation state after errors. Interrupted repairs can be retried.
 
 `require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem
@@ -261,8 +270,9 @@ Full writable recovery depends on:
 - **Namespace branch:** parent/predecessor discovery, move completion, orphan
   repair, and live-block traversal that includes pending orphans.
 
-Superblock repair and coordinated, persistent recovery transactions are also
-required before removing the guards or claiming writable recovery support.
+General superblock repair and coordinated, persistent recovery transactions
+are also required before removing the guards or claiming writable recovery
+support.
 
 CTZ file mutations with `LookaheadAllocator` retry a freshly allocated data
 block after a corrupt erase or program/verification, rebuilding that block from
@@ -286,9 +296,10 @@ uncommitted allocations, using caller-provided caches. Serialize access.
   `lfs_fs_size`, including repeated references but excluding orphan directory
   references not on that list. It applies pending moves but does not count
   externally held dirty or writing chains.
-- `mkconsistent` performs the bounded move recovery and clean superblock
-  upgrade above; it rejects orphan state and does not prove consistency.
-- `gc` first repairs supported moves, then compacts qualifying metadata pairs
+- `mkconsistent` performs supported upgrades, then moves, then bounded orphan
+  repair. An error may leave earlier steps committed; remount and retry. Success
+  does not prove general consistency.
+- `gc` first repairs supported state, then compacts qualifying metadata pairs
   in place using C's threshold rules, and populates the caller-owned lookahead
   using the supplied complete traversal, including reserved blocks.
 - `grow` accepts a device whose physical block count has already increased,
