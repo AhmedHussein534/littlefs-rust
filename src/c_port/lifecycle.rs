@@ -724,6 +724,21 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(self.registry.identities()?.count())
     }
 
+    /// Run a read-only operation while retaining the registry's poison guard.
+    pub fn with_read<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut BlockIo<'_, super::read_only::ReadOnly<'_, D>>,
+            &mut Cache<'_>,
+        ) -> Result<R>,
+    ) -> Result<R> {
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        self.managed.global_state().require_no_pending_state()?;
+        self.managed.with_read(operation)
+    }
+
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub fn stat(&mut self, path: &[u8]) -> Result<super::namespace::Info> {
         if self.registry.is_poisoned() {
@@ -1618,6 +1633,7 @@ pub struct AppendManagedFile<'data, 'attrs> {
     dirty: bool,
     erred: bool,
     retry_data: bool,
+    retry_publish: bool,
     closed: bool,
 }
 
@@ -1639,6 +1655,28 @@ impl AppendManagedFile<'_, '_> {
             .get_mut(index)
             .map(|attr| &mut *attr.buffer)
     }
+
+    /// Replace a configured writable attribute and mark it for the next sync.
+    pub fn set_attribute_buffer(&mut self, index: usize, value: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Error::BadFile);
+        }
+        if self.erred || !self.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        let attr = self
+            .attrs
+            .as_deref_mut()
+            .and_then(|attrs| attrs.get_mut(index))
+            .ok_or(Error::Invalid)?;
+        if attr.buffer.len() != value.len() {
+            return Err(Error::Invalid);
+        }
+        attr.buffer.copy_from_slice(value);
+        self.dirty = true;
+        Ok(())
+    }
+
     pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
         use super::file_handle::SeekFrom;
         if self.closed {
@@ -1792,6 +1830,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             dirty,
             erred: false,
             retry_data: false,
+            retry_publish: false,
             closed: false,
         })
     }
@@ -1905,8 +1944,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })
     }
 
-    fn recover_append_data_write(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
-        if !file.retry_data || !self.registry.contains_file(file.id) {
+    fn recover_append_failure(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
+        if !(file.retry_data || file.retry_publish) || !self.registry.contains_file(file.id) {
             return Err(Error::Unsupported);
         }
         let previous_root = self.managed.mounted.root;
@@ -1930,7 +1969,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             self.managed.read.buffer_mut(),
             self.managed._program.buffer_mut(),
         )?;
-        if mounted.root != previous_root
+        if (file.retry_data && mounted.root != previous_root)
             || mounted.superblock != previous_superblock
             || mounted.global_state != previous_global
             || mounted.needs_superblock_upgrade
@@ -1938,13 +1977,30 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         {
             return Err(Error::Unsupported);
         }
-        self.managed.mounted.seed = mounted.seed;
+        let root = mounted.root;
+        let limits = mounted.limits;
+        let global = mounted.global_state;
+        let seed = mounted.seed;
         mounted.unmount();
-        self.registry.resume_data_write(file.id)?;
+        let version = self.managed.config.file.disk_version;
+        let registry = &self.registry;
+        self.managed.with_read(|io, rcache| {
+            for identity in registry.recovery_identities() {
+                let directory = metadata::fetch(io, rcache, identity.pair, version, &mut 0)?;
+                super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
+            }
+            Ok(())
+        })?;
+        self.registry.resume_unchanged_identities(file.id)?;
+        self.managed.mounted.root = root;
+        self.managed.mounted.limits = limits;
+        self.managed.mounted.global_state = global;
+        self.managed.mounted.seed = seed;
         self.managed._lookahead.drop_window();
         self.managed.read.zero();
         self.managed._program.zero();
         file.retry_data = false;
+        file.retry_publish = false;
         Ok(())
     }
 
@@ -1960,7 +2016,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::BadFile);
         }
         if file.erred && self.registry.is_poisoned() {
-            self.recover_append_data_write(file)?;
+            self.recover_append_failure(file)?;
         }
         self.registry.identity(file.id)?;
         if !file.flags.writable() {
@@ -1972,6 +2028,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         } else {
             file.position
         };
+        if file.flags.contains(super::file_handle::OpenFlags::APPEND) {
+            file.position = start;
+        }
         let len = u32::try_from(data.len()).map_err(|_| Error::FileTooLarge)?;
         let end = start
             .checked_add(len)
@@ -2043,8 +2102,14 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             Ok(())
         })();
         if let Err(error) = result {
-            file.retry_data = file.chain == prefix;
-            if file.retry_data {
+            // Completed append blocks are flushed and remain reserved.
+            let partial_append = file
+                .chain
+                .filter(|chain| start == old_size && chain.size > old_size);
+            file.retry_data = file.chain == prefix || partial_append.is_some();
+            if let Some(chain) = partial_append {
+                file.position = chain.size;
+            } else if file.retry_data {
                 file.chain = original;
                 file.inline = inline;
                 file.dirty = was_dirty;
@@ -2141,7 +2206,16 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let config = self.managed.config.file;
             let global = self.managed.mounted.global_state;
             let seed = self.managed.mounted.seed;
+            let mut publishing = false;
+            let mut data_sync_failed = false;
             let result = self.with_write(|io, rcache, pcache, lookahead, registry| {
+                // with_write starts with an empty global program cache.
+                if chain.is_some() {
+                    if let Err(error) = io.sync(pcache, rcache, true) {
+                        data_sync_failed = true;
+                        return Err(error);
+                    }
+                }
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                 let compact = super::file::File::snapshot_requires_compaction(
@@ -2211,6 +2285,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                     let current =
                         super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
+                    // Only this transaction is known to preserve every file ID.
+                    // A preceding relocation failure must remain poisoned.
+                    publishing = true;
                     current.publish_snapshot(
                         io,
                         pcache,
@@ -2225,6 +2302,10 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 })
             });
             if let Err(error) = result {
+                if data_sync_failed {
+                    return Err(error);
+                }
+                file.retry_publish = publishing;
                 file.erred = true;
                 self.registry.poison();
                 return Err(error);
