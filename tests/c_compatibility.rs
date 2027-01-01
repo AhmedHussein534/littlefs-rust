@@ -1761,6 +1761,144 @@ fn mounted_rename_splits_and_recovers_each_cut() {
     }
 }
 
+fn mounted_directory_move<D: BlockDevice>(
+    device: &mut D,
+    new: &[u8],
+    check_descendant: bool,
+) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        116,
+    )?;
+    if check_descendant {
+        for path in [
+            b"missing/../src/tree/child/loop".as_slice(),
+            b"src/tree/./../child/loop",
+        ] {
+            assert!(matches!(
+                mount.rename_path(b"src/tree", path),
+                Err(Error::Unsupported)
+            ));
+        }
+    }
+    mount.rename_path(b"src/tree", new)?;
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn normalized_directory_moves_match_c_and_recover_each_cut() {
+    let mut image = oracle("mkdir", Some("src"), &c_format(), &[]);
+    image = oracle("mkdir", Some("dst"), &image, &[]);
+    image = oracle("mkdir", Some("src/tree"), &image, &[]);
+    image = oracle("mkdir", Some("src/tree/child"), &image, &[]);
+    image = oracle("write", Some("src/tree/child/file"), &image, b"value");
+    for i in 0..9 {
+        image = oracle(
+            "write",
+            Some(&format!("dst/entry-{i:02}")),
+            &image,
+            b"other",
+        );
+    }
+    for new in [
+        "dst/missing/../tree",
+        "src/tree/../../dst/tree",
+        "dst/./../tree",
+    ] {
+        let c_image = oracle_args("rename", &["src/tree", new], &image, &[]);
+        assert_eq!(
+            oracle("read", Some("dst/tree/child/file"), &c_image, &[]),
+            b"value"
+        );
+        let make = |cut, torn| RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        };
+        let mut complete = make(None, false);
+        mounted_directory_move(&mut complete, new.as_bytes(), true).unwrap();
+        assert_eq!(
+            oracle("exists", Some("src/tree"), complete.device.as_bytes(), &[]),
+            [0]
+        );
+        assert_eq!(
+            oracle(
+                "read",
+                Some("dst/tree/child/file"),
+                complete.device.as_bytes(),
+                &[]
+            ),
+            b"value"
+        );
+        {
+            let ns = Namespace {
+                root: [0, 1],
+                disk_version: FILE_CONFIG.disk_version,
+                global: Some(GlobalState::default()),
+            };
+            let mut read = [0; 128];
+            let mut cache = Cache::new(&mut read);
+            let mut io = BlockIo::new(&mut complete.device, GEOMETRY).unwrap();
+            let entry = ns
+                .resolve(&mut io, &mut cache, b"dst/entry-00", &mut 0)
+                .unwrap();
+            assert!(entry.parent.unwrap().split);
+        }
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = make(Some(cut), torn);
+                assert!(mounted_directory_move(&mut failed, new.as_bytes(), true).is_err());
+                let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                for recovered in [&repaired, &{
+                    admin::mkconsistent(
+                        &mut failed.device,
+                        recovery_options(),
+                        &mut [0; 128],
+                        &mut [0; 128],
+                    )
+                    .unwrap();
+                    failed.device.as_bytes().to_vec()
+                }] {
+                    let source = oracle("exists", Some("src/tree"), recovered, &[]) != [0];
+                    let destination = oracle("exists", Some("dst/tree"), recovered, &[]) != [0];
+                    assert_ne!(source, destination, "new {new}, cut {cut}, torn {torn}");
+                    let file = if source {
+                        "src/tree/child/file"
+                    } else {
+                        "dst/tree/child/file"
+                    };
+                    assert_eq!(oracle("read", Some(file), recovered, &[]), b"value");
+                }
+            }
+        }
+    }
+}
+
 fn mounted_remove_expanding_root<D: BlockDevice>(device: &mut D) -> littlefs_rust::Result<()> {
     let options = littlefs_rust::c_port::config::Options {
         geometry: GEOMETRY,

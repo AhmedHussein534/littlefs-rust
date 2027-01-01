@@ -11,7 +11,7 @@ use super::{
     commit::{Commit, Source},
     file::{self, File, FileConfig},
     metadata::{self, Directory, GlobalState, LocatedTag, Query},
-    namespace::Namespace,
+    namespace::{self, Namespace},
     open_files::{Identity, MetadataChange, Registry, TrackedMutation},
 };
 use crate::{
@@ -291,6 +291,9 @@ pub fn rename_automatically<const N: usize, D: BlockDevice>(
                 Error::NotDir
             });
         }
+    }
+    if kind == LFS_TYPE_DIR && !same_pair(source.directory.pair, destination.directory.pair) {
+        validate_directory_move(ns, io, cache, old, new, seed)?;
     }
     let mut active_ns = *ns;
     registry.after_metadata_commit(|registry| {
@@ -1092,11 +1095,48 @@ fn attributes<D: BlockDevice>(
     Ok(result)
 }
 
+fn validate_directory_move<D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    old: &[u8],
+    new: &[u8],
+    seed: &mut u32,
+) -> Result<()> {
+    let entry = ns.resolve(io, cache, old, seed)?;
+    let moved = ns.entry_pair(io, cache, &entry)?;
+    if moved.iter().any(|block| ns.root.contains(block)) {
+        return Err(Error::Unsupported);
+    }
+    let end = new
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map_or(0, |index| index + 1);
+    let parent = &new[..end];
+    let mut pos = 0;
+    while let Some((_, end)) = namespace::next_path_component(parent, &mut pos) {
+        let ancestor =
+            ns.resolve(io, cache, &parent[..end], seed)
+                .map_err(|error| match error {
+                    Error::NotFound | Error::NotDir => Error::Unsupported,
+                    other => other,
+                })?;
+        let pair = ns
+            .entry_pair(io, cache, &ancestor)
+            .map_err(|error| match error {
+                Error::NotDir => Error::Unsupported,
+                other => other,
+            })?;
+        if moved.iter().any(|block| pair.contains(block)) {
+            return Err(Error::Unsupported);
+        }
+    }
+    Ok(())
+}
+
 /// Rename entries using littlefs move state for cross-pair moves.
 /// Directory replacement uses orphan-marked predecessor updates when needed.
-/// A cross-pair directory move rejects paths whose intermediate prefixes cannot
-/// be resolved or intersect the moved directory; this conservatively prevents
-/// moving into a descendant.
+/// Cross-pair directory moves reject destinations within the moved subtree.
 pub fn rename<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -1191,28 +1231,7 @@ pub fn rename<D: BlockDevice>(
         }
     }
     if !same && kind == LFS_TYPE_DIR {
-        let entry = ns.resolve(io, cache, old, seed)?;
-        let moved = ns.entry_pair(io, cache, &entry)?;
-        if moved.iter().any(|block| ns.root.contains(block)) {
-            return Err(Error::Unsupported);
-        }
-        for (index, _) in new.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
-            let ancestor =
-                ns.resolve(io, cache, &new[..index], seed)
-                    .map_err(|error| match error {
-                        Error::NotFound | Error::NotDir => Error::Unsupported,
-                        other => other,
-                    })?;
-            let pair = ns
-                .entry_pair(io, cache, &ancestor)
-                .map_err(|error| match error {
-                    Error::NotDir => Error::Unsupported,
-                    other => other,
-                })?;
-            if moved.iter().any(|block| pair.contains(block)) {
-                return Err(Error::Unsupported);
-            }
-        }
+        validate_directory_move(ns, io, cache, old, new, seed)?;
     }
     let split_predecessor = if !same && dir.count <= 1 && !same_pair(head.pair, dir.pair) {
         let pred = predecessor(io, cache, dir.pair, config, seed)?;
