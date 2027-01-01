@@ -406,6 +406,24 @@ fn mutate<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
 ) -> Result<Directory> {
+    mutate_signalling(
+        io, pcache, rcache, directory, global, id, kind, data, config, seed, &mut false,
+    )
+}
+
+pub(super) fn mutate_signalling<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    id: u16,
+    kind: u8,
+    data: Option<&[u8]>,
+    config: FileConfig,
+    seed: u32,
+    needs_relocation: &mut bool,
+) -> Result<Directory> {
     validate_entry(io, rcache, directory, global, id)?;
     let required = 4 + data.map_or(0, |bytes| bytes.len());
     let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
@@ -419,7 +437,7 @@ fn mutate<D: BlockDevice>(
         return Err(Error::NoSpace);
     }
     let size = data.map_or(0x3ff, |bytes| bytes.len() as u16);
-    file::commit_metadata_attrs(
+    file::commit_metadata_attrs_signalling(
         io,
         pcache,
         rcache,
@@ -431,6 +449,7 @@ fn mutate<D: BlockDevice>(
             Tag::new(LFS_TYPE_USERATTR + u16::from(kind), id, size).0,
             Source::Memory(data.unwrap_or(&[])),
         )],
+        needs_relocation,
     )
 }
 

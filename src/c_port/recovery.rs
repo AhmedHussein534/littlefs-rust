@@ -278,7 +278,7 @@ pub(super) fn validate_relocation_topology<D: BlockDevice>(
     cache: &mut Cache<'_>,
     version: u32,
 ) -> Result<()> {
-    if version != 0x0002_0001 {
+    if !(0x0002_0000..=0x0002_0001).contains(&version) {
         return Err(Error::Unsupported);
     }
     match find_orphan(io, cache, version, None, false)? {
@@ -289,7 +289,7 @@ pub(super) fn validate_relocation_topology<D: BlockDevice>(
 
 /// Repair unambiguous half- and full-orphans using same-pair transactions.
 ///
-/// The caller must exclude all writers and handles. The complete v2.1 tail
+/// The caller must exclude all writers and handles. The complete v2.0 or v2.1 tail
 /// chain and every directory reference are revalidated before each commit.
 /// Half-orphan replacement must preserve the complete chain's raw global state.
 /// Simultaneous moves, metadata relocation and new metadata splitting are
@@ -304,7 +304,9 @@ pub fn recover_orphans<D: BlockDevice>(
     let options = options.normalized();
     loop {
         let mounted = lifecycle::mount(device, options, read, prog)?;
-        if mounted.needs_superblock_upgrade || mounted.superblock.version != 0x0002_0001 {
+        if mounted.needs_superblock_upgrade
+            || !(0x0002_0000..=0x0002_0001).contains(&mounted.superblock.version)
+        {
             return Err(Error::Unsupported);
         }
         let state = mounted.global_state;
@@ -397,9 +399,8 @@ pub fn recover_orphans<D: BlockDevice>(
 /// Complete a pending move, compacting its source pair when needed.
 ///
 /// The filesystem is remounted and its entire tail chain aggregated before any
-/// writes. Only disk v2.1 is supported: v2.0 has no forward CRC to establish
-/// that an interrupted append left an erased tail. Superblock upgrades and
-/// relocation are not supported by this operation. An orphan count may coexist
+/// writes. V2.0 tails are checked for erased bytes before appending.
+/// Superblock upgrades and relocation are not supported by this operation. An orphan count may coexist
 /// and is preserved for subsequent orphan recovery. Success does not establish
 /// general filesystem consistency
 /// or authorize mounted writes. On any error, discard caches and remount; a
@@ -413,7 +414,9 @@ pub fn recover_move<D: BlockDevice>(
     let options = options.normalized();
     let mounted = lifecycle::mount(device, options, read, prog)?;
     let global = mounted.global_state;
-    if mounted.needs_superblock_upgrade || mounted.superblock.version < 0x0002_0001 {
+    if mounted.needs_superblock_upgrade
+        || !(0x0002_0000..=0x0002_0001).contains(&mounted.superblock.version)
+    {
         return Err(Error::Unsupported);
     }
     if global == GlobalState::default() {

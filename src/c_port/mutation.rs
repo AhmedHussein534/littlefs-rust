@@ -25,7 +25,9 @@ use crate::{
 use alloc::vec::Vec;
 
 pub(super) fn check(ns: &Namespace, config: FileConfig) -> Result<()> {
-    if ns.disk_version != 0x0002_0001 || config.disk_version != ns.disk_version {
+    if !(0x0002_0000..=0x0002_0001).contains(&ns.disk_version)
+        || config.disk_version != ns.disk_version
+    {
         return Err(Error::Unsupported);
     }
     ns.global
@@ -93,7 +95,7 @@ fn validate_name(name: &[u8], config: FileConfig) -> Result<()> {
 /// Create a new regular file, failing if the name already exists.
 ///
 /// The caller must serialize all access, supply a complete normalized mount
-/// state, a current v2.1 superblock, and an allocator excluding every live
+/// state, a current v2.0 or v2.1 superblock, and an allocator excluding every live
 /// and in-flight block. A failure requires discarding caches and remounting.
 /// Open descriptors and cursors must be discarded after mutations.
 pub fn create<D: BlockDevice>(
@@ -178,12 +180,10 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
         )?;
         active_ns.root = expanded.value.1.pair;
     } else if relocate {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            active_ns.root = relocated.pair;
-        }
+        active_ns.root = root.pair;
     }
     let mut finish = |registry: &mut Registry<'_, '_>| {
         let (head, name) = if relocate || expand {
@@ -237,12 +237,10 @@ fn prepare_rename_segment<const N: usize, D: BlockDevice>(
         return Ok(true);
     }
     if config.metadata_relocation_due(directory)? {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, cache, directory, global, config, seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            ns.root = relocated.pair;
-        }
+        ns.root = root.pair;
         return Ok(true);
     }
     if let Some(at) =
@@ -445,12 +443,10 @@ pub fn attribute_automatically<const N: usize, D: BlockDevice>(
         )?;
         active_ns.root = expanded.value.1.pair;
     } else if relocate {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            active_ns.root = relocated.pair;
-        }
+        active_ns.root = root.pair;
     }
     let mut finish = |registry: &mut Registry<'_, '_>| {
         let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
@@ -468,8 +464,9 @@ pub fn attribute_automatically<const N: usize, D: BlockDevice>(
         }
         let mut write = |registry: &mut Registry<'_, '_>| {
             let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
-            registry.metadata_transaction(&[], |_| match data {
-                Some(value) => super::attributes::set(
+            let (attempt, _) = registry.metadata_reported_transaction(|_| {
+                let mut needs_relocation = false;
+                let result = super::attributes::mutate_signalling(
                     io,
                     pcache,
                     rcache,
@@ -477,22 +474,33 @@ pub fn attribute_automatically<const N: usize, D: BlockDevice>(
                     Some(global),
                     id,
                     kind,
-                    value,
-                    attr_max,
+                    data,
                     config,
                     *seed,
-                ),
-                None => super::attributes::remove(
-                    io,
-                    pcache,
-                    rcache,
-                    &dir,
-                    Some(global),
-                    id,
-                    kind,
-                    config,
-                    *seed,
-                ),
+                    &mut needs_relocation,
+                );
+                if needs_relocation {
+                    Ok((None, [] as [MetadataChange; 0]))
+                } else {
+                    Ok((Some(result?), [] as [MetadataChange; 0]))
+                }
+            })?;
+            if let Some(directory) = attempt {
+                return Ok(directory);
+            }
+            registry.after_metadata_commit(|registry| {
+                let (fresh, _) = attribute_location(&active_ns, io, rcache, path, seed)?;
+                let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
+                    io, pcache, rcache, &fresh, global, config, *seed, lookahead, registry, scratch,
+                )?;
+                active_ns.root = root.pair;
+                let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
+                registry.metadata_transaction(&[], |_| match data {
+                    Some(value) => super::attributes::set(io, pcache, rcache, &dir, Some(global), id,
+                        kind, value, attr_max, config, *seed),
+                    None => super::attributes::remove(io, pcache, rcache, &dir, Some(global), id,
+                        kind, config, *seed),
+                })
             })
         };
         if split.is_some() {
@@ -558,12 +566,10 @@ pub fn mkdir_automatically<const N: usize, D: BlockDevice>(
         )?;
         active_ns.root = expanded.value.1.pair;
     } else if relocate {
-        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+        let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
             io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
         )?;
-        if same_pair(directory.pair, ns.root) {
-            active_ns.root = relocated.pair;
-        }
+        active_ns.root = root.pair;
     }
     let mut finish = |registry: &mut Registry<'_, '_>| {
         let current = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;

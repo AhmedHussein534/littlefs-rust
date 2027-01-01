@@ -609,7 +609,22 @@ pub fn fetch<D: BlockDevice>(
         if let Some(mut directory) = committed {
             if may_be_erased && directory.offset % io.geometry.prog_size == 0 {
                 if disk_version < 0x0002_0001 {
+                    // V2.0 has no forward CRC. A torn append may have dirtied
+                    // any part of the tail even when its first tag looks erased.
+                    let mut pos = directory.offset;
+                    let mut bytes = [0; 64];
                     directory.erased = true;
+                    while pos < cfg.block_size {
+                        let len = core::cmp::min(bytes.len(), cfg.block_size - pos);
+                        match io.read(None, rcache, cfg.block_size, block, pos, &mut bytes[..len]) {
+                            Ok(()) if bytes[..len].iter().all(|&b| b == 0xff) => pos += len,
+                            Ok(()) | Err(Error::Corrupt) => {
+                                directory.erased = false;
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                 } else if let Some((size, expected)) = forward_crc {
                     directory.erased = match directory.offset.checked_add(size) {
                         Some(end) => match io.crc(

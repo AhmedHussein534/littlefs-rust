@@ -1177,8 +1177,8 @@ impl File {
 /// The caller must guarantee a consistent filesystem, supported metadata,
 /// no other references to the successor, and no active handles or cursors.
 /// A failed commit requires cache discard and remount before reclaiming blocks.
-/// On disk v2.1 the successor's raw global-state share is transferred
-/// atomically with the tail update. Disk v2.0 still rejects local shares.
+/// The successor's raw global-state share is transferred atomically with the
+/// tail update on disk v2.0 and v2.1.
 /// Relocation and orphan repair are not implemented.
 pub fn drop_empty_segment<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
@@ -1223,45 +1223,6 @@ pub fn drop_empty_segment<D: BlockDevice>(
     {
         return Err(Error::Corrupt);
     }
-    if config.disk_version == 0x0002_0000 {
-        for dir in [predecessor, &successor] {
-            match find_attribute(io, rcache, dir, None, LFS_TYPE_MOVESTATE, 0x3ff) {
-                Ok(_) => return Err(Error::Unsupported),
-                Err(Error::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let mut current = *predecessor;
-        let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-        if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < 12 {
-            current = compact_directory(io, pcache, rcache, &current, Some(global), config, seed)?;
-        }
-        if metadata_capacity(limit, current.offset, config.disk_version) < 12 {
-            return Err(Error::NoSpace);
-        }
-        let mut bytes = [0; 8];
-        bytes[..4].copy_from_slice(&successor.tail[0].to_le_bytes());
-        bytes[4..].copy_from_slice(&successor.tail[1].to_le_bytes());
-        let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(
-                if successor.split {
-                    LFS_TYPE_HARDTAIL
-                } else {
-                    LFS_TYPE_SOFTTAIL
-                },
-                0x3ff,
-                8,
-            )
-            .0,
-            Source::Memory(&bytes),
-        )?;
-        commit.finish(io, pcache, rcache, config.disk_version)?;
-        return refresh_directory(io, rcache, &current, config.disk_version, seed);
-    }
     metadata::validate_recovery_compaction(io, rcache, &successor)?;
     let mut share = GlobalState::default();
     metadata::xor_global_state(io, rcache, &successor, &mut share)?;
@@ -1286,7 +1247,7 @@ pub fn drop_empty_segment<D: BlockDevice>(
 /// directory, not the superblock. `share_delta` is the exact XOR applied to this
 /// pair's *unnormalized* share; this function does not derive orphan counts or
 /// repair references. The caller must reserve any newly referenced blocks.
-/// Only supported v2.1 metadata is accepted. A failed operation may have
+/// Only supported v2.0 and v2.1 metadata is accepted. A failed operation may have
 /// committed: discard caches and remount before retrying or reclaiming blocks.
 ///
 /// This same-pair primitive retries an active append failure by compaction;
@@ -1308,7 +1269,7 @@ pub fn commit_tail_and_state<D: BlockDevice>(
     io.check_cache(pcache)?;
     io.check_cache(rcache)?;
     if pcache.block.is_some()
-        || config.disk_version != 0x0002_0001
+        || !(0x0002_0000..=0x0002_0001).contains(&config.disk_version)
         || block_size < 128
         || limit < 128
         || limit > block_size
@@ -2774,6 +2735,22 @@ pub(super) fn commit_metadata_attrs<D: BlockDevice>(
     seed: u32,
     attrs: &[(u32, Source<'_>)],
 ) -> Result<Directory> {
+    commit_metadata_attrs_signalling(
+        io, pcache, rcache, directory, global, config, seed, attrs, &mut false,
+    )
+}
+
+pub(super) fn commit_metadata_attrs_signalling<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    config: FileConfig,
+    seed: u32,
+    attrs: &[(u32, Source<'_>)],
+    needs_relocation: &mut bool,
+) -> Result<Directory> {
     let mut current = *directory;
     let mut retried = false;
     loop {
@@ -2801,6 +2778,10 @@ pub(super) fn commit_metadata_attrs<D: BlockDevice>(
             Err(Error::Corrupt) if !retried && attempt.can_retry_active() => {
                 pcache.zero();
                 rcache.drop_contents();
+                if config.metadata_relocation_due(&current)? {
+                    *needs_relocation = true;
+                    return Err(Error::Unsupported);
+                }
                 current = compact_directory(io, pcache, rcache, &current, global, config, seed)?;
                 retried = true;
             }
