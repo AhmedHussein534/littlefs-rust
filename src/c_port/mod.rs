@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // See LICENSE-littlefs for the full license.
 
-//! Experimental, allocation-free port of littlefs's block I/O layer.
+//! Experimental, caller-buffered port of littlefs primitives.
 //!
 //! This is not a filesystem and is not used by the existing mounted backend.
 //! Callers provide separate read and program cache buffers.
@@ -23,6 +23,7 @@ pub mod ctz;
 pub mod file;
 pub mod lifecycle;
 pub mod metadata;
+pub mod namespace;
 
 /// Sentinel for an inline-file program cache, matching littlefs.
 pub const BLOCK_INLINE: u32 = u32::MAX - 1;

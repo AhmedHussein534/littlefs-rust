@@ -2,9 +2,9 @@
 
 This is a standalone Rust crate containing the low-level littlefs C-port
 prototype previously kept inside the Muezzin filesystem prototype. It provides
-caller-buffered metadata, CTZ, allocation, and file-operation primitives, plus
-formatting and read-only lifecycle mounting; it does not yet provide a mounted
-path-based filesystem.
+caller-buffered metadata, CTZ, allocation, file-operation and read-only
+namespace primitives, plus formatting and read-only lifecycle mounting; it
+does not yet provide a mounted path-based filesystem.
 
 The crate has no Cargo dependencies. Its core supports `no_std + alloc`; the
 default `std` feature also provides a file-backed block device.
@@ -20,6 +20,8 @@ default `std` feature also provides a file-backed block device.
 - Same-pair metadata compaction for supported file mutations.
 - littlefs v2.0/v2.1 disk formatting, superblock validation and read-only
   mount/unmount with metadata-tail scanning and global-state reporting.
+- Read-only path resolution, stat, and directory iteration/seek over a
+  caller-supplied mounted root and recovered global move state.
 
 File creation inserts sorted IDs and rejects duplicate file or directory names
 in an unsplit directory. Insertions and removals shift later IDs; reopen other
@@ -29,8 +31,8 @@ identified as such from its own tail alone. Name lookup does not support active
 global moves affecting the pair.
 
 Directory creation, splitting or mutating across pairs, relocation/bad-block
-recovery, path namespace support, and
-firmware integration are not yet part of this crate. Mount does not perform
+recovery, path-based mutations, and firmware integration are not yet part of
+this crate. Mount does not perform
 orphan/move recovery or upgrade older superblocks. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
@@ -70,6 +72,10 @@ C. Mutations publish and sync individually; callers must retain the returned
 file descriptor and directory for subsequent operations. The descriptor is not
 a stateful C file handle: open modes, file position/seek, buffered writes,
 per-handle sync/close, and coordination of concurrent handles are not provided.
+
+  The namespace cursor requires stable metadata: callers must not mutate the
+  filesystem while it is in use. Directory seek follows the littlefs v2.9 offset
+  convention, which assumes ordinary directory state rather than a pending move.
 
 ## Use
 

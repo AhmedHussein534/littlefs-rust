@@ -7,6 +7,7 @@ pub enum Error {
     NotFound,
     AlreadyExists,
     IsDir,
+    NotDir,
     InvalidPath,
     NameTooLong,
     FileTooLarge,
