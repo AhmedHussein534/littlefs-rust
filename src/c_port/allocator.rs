@@ -778,6 +778,31 @@ pub(super) fn create_file_with_split<const N: usize, D: BlockDevice>(
     }
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn remove_path_registered<const N: usize, D: BlockDevice>(
+    ns: &super::namespace::Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    change: MetadataChange,
+) -> Result<Directory> {
+    registry.metadata_transaction(&[change], |registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        super::mutation::remove(ns, io, pcache, rcache, path, config, seed, allocator)
+    })
+}
+
 fn relocate_directory<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,

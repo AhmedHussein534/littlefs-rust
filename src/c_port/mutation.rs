@@ -189,6 +189,67 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
     }
 }
 
+/// Remove a path with registered identity fixups and discovered wear relocation.
+/// Unsupported predecessor commits remain fail-closed. All writers and open
+/// files must be represented by the supplied registry and lookahead snapshot.
+pub fn remove_automatically<const N: usize, D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut super::allocator::Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<Directory> {
+    check(ns, config)?;
+    let found = tracked_lookup(ns, io, rcache, path, config, *seed)?;
+    if found.entry_type.is_none() {
+        return Err(Error::NotFound);
+    }
+    let directory = found.directory;
+    let relocate = config.metadata_relocation_due(&directory)?;
+    if relocate {
+        // A relocated expanded root also changes Namespace::root; leave it to
+        // the mounted-root transaction until that interface is available.
+        if same_pair(directory.pair, ns.root) {
+            return Err(Error::Unsupported);
+        }
+        super::allocator::compact_directory_discovering::<N, D>(
+            io,
+            pcache,
+            rcache,
+            &directory,
+            ns.global.unwrap(),
+            config,
+            *seed,
+            lookahead,
+            registry,
+            scratch,
+        )?;
+    }
+    let mut finish = |registry: &mut Registry<'_, '_>| {
+        let found = tracked_lookup(ns, io, rcache, path, config, *seed)?;
+        if found.entry_type.is_none() {
+            return Err(Error::NotFound);
+        }
+        let change = MetadataChange::Remove {
+            pair: found.directory.pair,
+            id: found.id,
+        };
+        super::allocator::remove_path_registered::<N, D>(
+            ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch, change,
+        )
+    };
+    if relocate {
+        registry.after_metadata_commit(finish)
+    } else {
+        finish(registry)
+    }
+}
+
 /// Remove a file or an empty directory, using an orphan marker when its
 /// predecessor differs from its parent. Empty non-head split segments are
 /// unlinked after deletion; a split head remains linked when it becomes empty.
