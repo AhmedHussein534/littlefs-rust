@@ -5213,3 +5213,90 @@ fn allocation_exhaustion_does_not_publish_a_partial_file() {
     assert_eq!(c_read(&interrupted), old);
     assert_recovered(&interrupted, old, &too_large, "C device exhausted");
 }
+
+#[test]
+fn recovery_respects_detected_filesystem_boundary_on_larger_devices() {
+    struct Tracked {
+        device: MemoryBlockDevice,
+        writes: Vec<u32>,
+    }
+    impl BlockDevice for Tracked {
+        fn config(&self) -> Config {
+            self.device.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+            self.device.read(block, off, out)
+        }
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+            self.writes.push(block);
+            self.device.prog(block, off, data)
+        }
+        fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+            self.writes.push(block);
+            self.device.erase(block)
+        }
+        fn sync(&mut self) -> littlefs_rust::Result<()> {
+            self.device.sync()
+        }
+    }
+    let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let move_fixture = (0..30)
+        .find_map(|cut| {
+            let image = oracle("move-cut", Some(&cut.to_string()), &setup, &[]);
+            let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+            mounted_state(&mut device).has_move().then_some(image)
+        })
+        .expect("C rename did not produce an interrupted move");
+    for (image, orphan) in [(move_fixture, false), (unlinked_orphan_fixture(), true)] {
+        let mut extended = image;
+        extended.extend_from_slice(&[0xa5; 16 * 512]);
+        let mut tracked = Tracked {
+            device: MemoryBlockDevice::from_bytes(
+                Config {
+                    block_count: 80,
+                    ..CONFIG
+                },
+                &extended,
+            )
+            .unwrap(),
+            writes: Vec::new(),
+        };
+        let mut read = [0; 128];
+        let mut prog = [0; 128];
+        assert_eq!(
+            admin::mkconsistent(&mut tracked, recovery_options(), &mut read, &mut prog),
+            Err(Error::InvalidConfig)
+        );
+        assert!(tracked.writes.is_empty());
+        {
+            let mounted = lifecycle::mount_with_block_count(
+                &mut tracked,
+                recovery_options(),
+                0,
+                &mut read,
+                &mut prog,
+            )
+            .unwrap();
+            let mut bounded = mounted.unmount_bounded();
+            if orphan {
+                recovery::recover_orphans(&mut bounded, recovery_options(), &mut read, &mut prog)
+                    .unwrap();
+            } else {
+                recovery::recover_move(&mut bounded, recovery_options(), &mut read, &mut prog)
+                    .unwrap();
+            }
+            assert_eq!(
+                lifecycle::mount(&mut bounded, recovery_options(), &mut read, &mut prog)
+                    .unwrap()
+                    .global_state,
+                GlobalState::default()
+            );
+        }
+        assert!(!tracked.writes.is_empty());
+        assert!(tracked.writes.iter().all(|&block| block < 64));
+        assert_eq!(
+            &tracked.device.as_bytes()[64 * 512..],
+            &extended[64 * 512..]
+        );
+    }
+}

@@ -33,6 +33,55 @@ pub trait BlockDevice {
 
 pub use crate::c_port::read_only::ReadOnly;
 
+/// Exclusive device view limited to a validated filesystem block count.
+/// Drop this view and remount after growth before using the new blocks.
+pub struct Bounded<'a, D: BlockDevice> {
+    device: &'a mut D,
+    block_count: usize,
+}
+
+impl<'a, D: BlockDevice> Bounded<'a, D> {
+    pub(crate) fn new(device: &'a mut D, block_count: u32) -> Self {
+        Self {
+            device,
+            block_count: block_count as usize,
+        }
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for Bounded<'_, D> {
+    fn config(&self) -> Config {
+        let mut config = self.device.config();
+        config.block_count = self.block_count;
+        config
+    }
+
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+        if block as usize >= self.block_count {
+            return Err(Error::OutOfBounds);
+        }
+        self.device.read(block, off, out)
+    }
+
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
+        if block as usize >= self.block_count {
+            return Err(Error::OutOfBounds);
+        }
+        self.device.prog(block, off, data)
+    }
+
+    fn erase(&mut self, block: u32) -> Result<()> {
+        if block as usize >= self.block_count {
+            return Err(Error::OutOfBounds);
+        }
+        self.device.erase(block)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.device.sync()
+    }
+}
+
 /// NOR-flash device backed by an existing, caller-owned image.
 ///
 /// Construction preserves the image, so callers may mount existing data or
