@@ -100,6 +100,87 @@ fn mounted_adapter_reads_c_image_without_changing_partition() {
 }
 
 #[test]
+fn firmware_space_and_mtime_reads_use_committed_image_without_writes() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64]).unwrap();
+    let root = lifecycle::mount(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64])
+        .unwrap()
+        .root;
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut io = BlockIo::new(&mut device, OPTIONS.geometry).unwrap();
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut program);
+    let mut commit = Commit::append(&io, &pc, &root, None).unwrap();
+    commit
+        .attr(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            ((0x300u32 + u32::from(b't')) << 20) | 8,
+            Source::Memory(&(-42i64).to_le_bytes()),
+        )
+        .unwrap();
+    commit
+        .finish(&mut io, &mut pc, &mut rc, DISK_VERSION)
+        .unwrap();
+    drop(io);
+    let before = device.as_bytes().to_vec();
+    let expected =
+        littlefs_rust::c_port::admin::size(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64])
+            .unwrap();
+    let mut fs = ReadFilesystem::mount(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(fs.mtime(b"/", &mut [0; 64]), Ok(-42));
+    assert_eq!(fs.mtime(b"/missing", &mut [0; 64]), Err(Error::NotFound));
+    assert_eq!(fs.mtime(b"/", &mut [0; 1]), Err(Error::InvalidConfig));
+    assert_eq!(
+        fs.space_blocks(&mut [0; 64], &mut [0; 64]),
+        Ok((expected, 16))
+    );
+    assert_eq!(
+        fs.space_blocks(&mut [0; 1], &mut [0; 64]),
+        Err(Error::InvalidConfig)
+    );
+    drop(fs);
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
+fn firmware_mtime_rejects_missing_or_malformed_attributes() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64]).unwrap();
+    let root = lifecycle::mount(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64])
+        .unwrap()
+        .root;
+    {
+        let mut fs =
+            ReadFilesystem::mount(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64]).unwrap();
+        assert_eq!(fs.mtime(b"/", &mut [0; 64]), Err(Error::NoAttribute));
+    }
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut io = BlockIo::new(&mut device, OPTIONS.geometry).unwrap();
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut program);
+    let mut commit = Commit::append(&io, &pc, &root, None).unwrap();
+    commit
+        .attr(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            ((0x300u32 + u32::from(b't')) << 20) | 3,
+            Source::Memory(b"bad"),
+        )
+        .unwrap();
+    commit
+        .finish(&mut io, &mut pc, &mut rc, DISK_VERSION)
+        .unwrap();
+    drop(io);
+    let mut fs = ReadFilesystem::mount(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(fs.mtime(b"/", &mut [0; 64]), Err(Error::Corrupt));
+}
+
+#[test]
 fn mount_rejects_pending_state_without_mutation() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     lifecycle::format(&mut device, OPTIONS, &mut [0; 64], &mut [0; 64]).unwrap();
