@@ -492,7 +492,6 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
     }
 
     // Guard a second operation after an earlier commit has changed topology.
-    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub(super) fn after_metadata_commit<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T>,

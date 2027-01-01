@@ -1283,11 +1283,10 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// relocation is due. Identity fixups are applied to the supplied registry.
 /// A failed discovery performs no writes; a failed commit poisons the registry
 /// and lookahead and requires remount/recovery. A corrupt inactive compaction
-/// target may be replaced after topology discovery. A full referring parent
-/// is compacted first when it can stay in its existing pair; recursive parent
-/// relocation and errors on active/source, reference or sync operations still
-/// fail closed. Fixed-root retry requires root expansion and remains unsupported
-/// here.
+/// target may be replaced after topology discovery. A full referring parent is
+/// compacted first, or relocated when its own parent is known. Preparation is
+/// depth-bounded; hard-tail-only referring parents, splits and ambiguous
+/// source or sync errors fail closed. Fixed-root replacement remains unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1303,6 +1302,90 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     Directory,
     Option<TrackedMutation<UpdatedRelocationTopology>>,
 )> {
+    compact_directory_discovering_inner::<N, D>(
+        io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch, 0,
+    )
+}
+
+fn compact_directory_discovering_inner<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    depth: usize,
+) -> Result<(
+    Directory,
+    Option<TrackedMutation<UpdatedRelocationTopology>>,
+)> {
+    if depth >= core::cmp::min(16, io.device.config().block_count) {
+        return Err(Error::Unsupported);
+    }
+    if config.metadata_relocation_due(directory)? {
+        let (fresh, topology) =
+            discover_relocation_topology(io, rcache, directory.pair, global, config.disk_version)?;
+        if fresh != *directory {
+            return Err(Error::Unsupported);
+        }
+        let parent = match topology {
+            DiscoveredRelocationTopology::ChildInParentTail { parent, .. } => Some((parent, 24)),
+            DiscoveredRelocationTopology::ChildWithPredecessor { parent, .. } => Some((parent, 28)),
+            DiscoveredRelocationTopology::HardTail { .. } => None,
+        };
+        if let Some((parent, needed)) = parent {
+            let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+            let full = !parent.erased
+                || file::metadata_capacity(limit, parent.offset, config.disk_version) < needed;
+            if full && config.metadata_relocation_due(&parent)? {
+                let (_, parent_topology) = discover_relocation_topology(
+                    io,
+                    rcache,
+                    parent.pair,
+                    global,
+                    config.disk_version,
+                )?;
+                if matches!(
+                    parent_topology,
+                    DiscoveredRelocationTopology::HardTail { .. }
+                ) {
+                    return Err(Error::Unsupported);
+                }
+                compact_directory_discovering_inner::<N, D>(
+                    io,
+                    pcache,
+                    rcache,
+                    &parent,
+                    global,
+                    config,
+                    seed,
+                    lookahead,
+                    registry,
+                    scratch,
+                    depth + 1,
+                )?;
+                return registry.after_metadata_commit(|registry| {
+                    compact_directory_discovering_inner::<N, D>(
+                        io,
+                        pcache,
+                        rcache,
+                        directory,
+                        global,
+                        config,
+                        seed,
+                        lookahead,
+                        registry,
+                        scratch,
+                        depth + 1,
+                    )
+                });
+            }
+        }
+    }
     struct Changes(Option<MetadataChange>);
     impl AsRef<[MetadataChange]> for Changes {
         fn as_ref(&self) -> &[MetadataChange] {

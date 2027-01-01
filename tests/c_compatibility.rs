@@ -12511,6 +12511,262 @@ fn relocation_retries_active_parent_reference_and_recovers_cuts() {
     }
 }
 
+fn wear_due_parent_relocation_image() -> Vec<u8> {
+    let mut image = oracle("mkdir", Some("outer"), &c_format(), &[]);
+    image = oracle("write", Some("outer/record"), &image, b"outer");
+    image = oracle("mkdir", Some("outer/inner"), &image, &[]);
+    image = oracle("write", Some("outer/inner/record"), &image, b"nested");
+    let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    discovering_compaction(&mut prepared, b"outer/inner/record", true).unwrap();
+    image = prepared.as_bytes().to_vec();
+    let config = FileConfig {
+        block_cycles: 1,
+        ..FILE_CONFIG
+    };
+    for _ in 0..400 {
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let mut bytes = [0; 128];
+        let mut cache = Cache::new(&mut bytes);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let ns = Namespace {
+            root: [0, 1],
+            disk_version: FILE_CONFIG.disk_version,
+            global: Some(GlobalState::default()),
+        };
+        let identity = identity_for_path(&ns, &mut io, &mut cache, b"outer/record");
+        let parent = metadata::fetch(
+            &mut io,
+            &mut cache,
+            identity.pair,
+            config.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        if config.metadata_relocation_due(&parent).unwrap()
+            && (!parent.erased || parent.offset + 20 + 28 > CONFIG.block_size)
+        {
+            return image;
+        }
+        image = oracle("write", Some("outer/record"), &image, b"outer");
+    }
+    panic!("failed to prepare wear-due parent");
+}
+
+fn relocate_with_parent_and_child_handles<D: BlockDevice>(
+    device: &mut D,
+) -> littlefs_rust::Result<()> {
+    use littlefs_rust::c_port::allocator::compact_directory_discovering;
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let parent = identity_for_path(&ns, &mut io, &mut rc, b"outer/record");
+    let child = identity_for_path(&ns, &mut io, &mut rc, b"outer/inner/record");
+    let directory = metadata::fetch(
+        &mut io,
+        &mut rc,
+        child.pair,
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )?;
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 2];
+    let mut pbuf = [0; 128];
+    let mut cbuf = [0; 128];
+    let mut registry = Registry::new(&mut slots, &mut reservations, 64, 1)?;
+    let p = registry.register(parent, Cache::new(&mut pbuf))?;
+    let c = registry.register(child, Cache::new(&mut cbuf))?;
+    let mut window = [0; 8];
+    let mut lookahead = Lookahead::new(64, 0, &mut window)?;
+    let mut reserved = [0; 4];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 64];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    let wear = FileConfig {
+        block_cycles: 1,
+        ..FILE_CONFIG
+    };
+    compact_directory_discovering::<4, _>(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &directory,
+        GlobalState::default(),
+        wear,
+        0,
+        &mut lookahead,
+        &mut registry,
+        &mut scratch,
+    )?;
+    let updated_parent = registry.identity(p)?.unwrap();
+    let updated_child = registry.identity(c)?.unwrap();
+    assert!(
+        updated_parent.pair != parent.pair
+            && updated_parent.pair != [parent.pair[1], parent.pair[0]]
+    );
+    assert!(
+        updated_child.pair != child.pair && updated_child.pair != [child.pair[1], child.pair[0]]
+    );
+    assert_identity_equal(
+        updated_parent,
+        identity_for_path(&ns, &mut io, &mut rc, b"outer/record"),
+    );
+    assert_identity_equal(
+        updated_child,
+        identity_for_path(&ns, &mut io, &mut rc, b"outer/inner/record"),
+    );
+    Ok(())
+}
+
+#[test]
+fn relocation_prepares_wear_due_parent_and_recovers_cuts() {
+    let image = wear_due_parent_relocation_image();
+    let mut handles = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    relocate_with_parent_and_child_handles(&mut handles).unwrap();
+    assert_eq!(
+        oracle("read", Some("outer/record"), handles.as_bytes(), &[]),
+        b"outer"
+    );
+    assert_eq!(
+        oracle("read", Some("outer/inner/record"), handles.as_bytes(), &[]),
+        b"nested"
+    );
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    discovering_compaction(&mut complete, b"outer/inner/record", false).unwrap();
+    assert_eq!(
+        oracle(
+            "read",
+            Some("outer/inner/record"),
+            complete.device.as_bytes(),
+            &[]
+        ),
+        b"nested"
+    );
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(discovering_compaction(&mut failed, b"outer/inner/record", false).is_err());
+            let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+            assert_eq!(
+                oracle("read", Some("outer/inner/record"), &repaired, &[]),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+            admin::mkconsistent(
+                &mut failed.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some("outer/inner/record"),
+                    failed.device.as_bytes(),
+                    &[]
+                ),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wear_due_parent_preparation_retries_bad_fresh_blocks_and_recovers_cuts() {
+    let image = wear_due_parent_relocation_image();
+    for mode in [MetadataFailure::Erase, MetadataFailure::SilentProgram] {
+        let mut device = BadMetadataDevice {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            mode,
+            bad: None,
+            failed: false,
+            erases: Vec::new(),
+        };
+        discovering_compaction(&mut device, b"outer/inner/record", false).unwrap();
+        assert!(device.failed);
+        assert_eq!(
+            oracle("read", Some("outer/record"), device.inner.as_bytes(), &[]),
+            b"outer"
+        );
+        assert_eq!(
+            oracle(
+                "read",
+                Some("outer/inner/record"),
+                device.inner.as_bytes(),
+                &[]
+            ),
+            b"nested"
+        );
+    }
+    let make = |cut, torn| BadMetadataDevice {
+        inner: RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        },
+        mode: MetadataFailure::SilentProgram,
+        bad: None,
+        failed: false,
+        erases: Vec::new(),
+    };
+    let mut complete = make(None, false);
+    discovering_compaction(&mut complete, b"outer/inner/record", false).unwrap();
+    assert!(complete.failed);
+    for torn in [false, true] {
+        for cut in 0..complete.inner.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(discovering_compaction(&mut failed, b"outer/inner/record", false).is_err());
+            let repaired = oracle(
+                "mkconsistent",
+                Some("-"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            assert_eq!(
+                oracle("read", Some("outer/inner/record"), &repaired, &[]),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+            admin::mkconsistent(
+                &mut failed.inner.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some("outer/inner/record"),
+                    failed.inner.device.as_bytes(),
+                    &[]
+                ),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
 #[test]
 fn discovered_wear_relocation_survives_each_write_cut() {
     let colocated = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");

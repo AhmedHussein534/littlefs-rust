@@ -80,11 +80,13 @@ retry are not yet implemented.
 
 Discovered child relocation prepares a full referring parent by same-pair
 compaction before publishing the replacement, for both co-located and distinct
-predecessors. Active parent-reference and predecessor-tail append corruption
-also retries by same-pair compaction, including orphan-state transfer. C and
-Rust recover tested interrupted retries. It still refuses referring pairs
-requiring a split or wear relocation; a corrupt fixed-parent compaction target
-returns the same `NoSpace` result as the C oracle.
+predecessors. If a full parent needs wear relocation, it is prepared first when
+its own parent is discoverable, with bounded recursion and registry fixups.
+Active parent-reference and predecessor-tail append corruption also retries by
+same-pair compaction, including orphan-state transfer. C and Rust recover tested
+interrupted retries. Parents requiring a split, hard-tail-only referring parents,
+excessive preparation depth, and predecessor wear relocation remain guarded;
+a corrupt fixed-parent compaction target returns C's `NoSpace` result.
 
 C v2.9 `lfs_dir_relocatingcommit` falls back from an active append returning
 `LFS_ERR_CORRUPT` to `lfs_dir_splittingcompact`; `lfs_dir_compact` retries a
