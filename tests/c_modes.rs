@@ -13,7 +13,32 @@ use std::{
 };
 
 #[test]
+#[ignore = "requires LFS_C_READONLY_ORACLE built with combined C modes"]
+fn c_readonly_no_malloc_reads_with_caller_buffers() {
+    let exe = std::env::var_os("LFS_C_READONLY_ORACLE").expect("set LFS_C_READONLY_ORACLE");
+    let mut child = Command::new(exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("c_v2_9_3.img"))
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"oracle");
+}
+
 #[ignore = "requires LFS_C_MODES_ORACLE compiled from tests/c_modes_oracle.c"]
+#[test]
 fn mount_count_matches_c() {
     let exe = std::env::var_os("LFS_C_MODES_ORACLE").expect("set LFS_C_MODES_ORACLE");
     let mut image = vec![0xff; 512 * 32];

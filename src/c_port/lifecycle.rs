@@ -62,12 +62,22 @@ impl Limits {
     }
 }
 
-/// Configuration shared by format and mount. Version 2.0 and 2.1 are supported.
+/// Configuration shared by format and mount. Zero selects the current version;
+/// explicit disk versions 2.0 and 2.1 are supported.
 #[derive(Clone, Copy)]
 pub struct Options {
     pub geometry: Geometry,
     pub disk_version: u32,
     pub limits: Limits,
+}
+
+impl Options {
+    pub(crate) fn normalized(mut self) -> Self {
+        if self.disk_version == 0 {
+            self.disk_version = DISK_VERSION;
+        }
+        self
+    }
 }
 
 /// Decoded on-disk superblock.
@@ -141,6 +151,7 @@ pub fn format<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     let limits = validate(device, options, read, prog)?;
     let cfg = device.config();
     let superblock = Superblock {
@@ -261,6 +272,7 @@ fn mount_count_inner<'a, D: BlockDevice>(
     prog: &mut [u8],
     expected_count: Option<u32>,
 ) -> Result<Mounted<'a, D>> {
+    let options = options.normalized();
     let mut limits = validate(device, options, read, prog)?;
     let cfg = device.config();
     if expected_count
@@ -1335,15 +1347,17 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 /// A registered CTZ snapshot with append-only writes and no whole-file buffer.
 ///
 /// Operations use the mount explicitly. New blocks remain reserved until sync,
-/// and the source chain remains pinned while the handle is open. The caller
-/// must close every handle and use only tracked metadata mutations. Nonempty
-/// inline files, in-place writes, truncate and configured attributes
+/// and the source chain remains pinned while the handle is open. Inline data
+/// is independently buffered until the first write converts it to CTZ. The caller
+/// must close every handle and use only tracked metadata mutations. In-place
+/// writes, truncate and configured attributes
 /// are not supported by this restricted handle.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
 pub struct AppendManagedFile {
     id: super::open_files::FileId,
     chain: Option<super::open_files::Chain>,
+    inline: alloc::vec::Vec<u8>,
     position: u32,
     max: u32,
     flags: super::file_handle::OpenFlags,
@@ -1354,7 +1368,8 @@ pub struct AppendManagedFile {
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl AppendManagedFile {
     pub fn size(&self) -> u32 {
-        self.chain.map_or(0, |chain| chain.size)
+        self.chain
+            .map_or(self.inline.len() as u32, |chain| chain.size)
     }
     pub fn tell(&self) -> u32 {
         self.position
@@ -1380,7 +1395,7 @@ impl AppendManagedFile {
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
-    /// Open or create a CTZ or empty inline file as an append-only snapshot.
+    /// Open or create a CTZ or inline file as an append-only snapshot.
     /// Creation automatically splits or relocates supported metadata.
     pub fn open_append_file(
         &mut self,
@@ -1416,10 +1431,18 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             }
         }
         let max = self.managed.config.file.file_max;
-        let file = self.managed.open_file(path)?;
+        let mut file = self.managed.open_file(path)?;
         let chain = file.file.ctz_chain();
-        if chain.is_none() && file.size() != 0 {
-            return Err(Error::Unsupported);
+        let mut inline = alloc::vec::Vec::new();
+        if chain.is_none() {
+            let size = file.size() as usize;
+            inline
+                .try_reserve_exact(size)
+                .map_err(|_| Error::NoMemory)?;
+            inline.resize(size, 0);
+            if file.read(&mut inline)? != size {
+                return Err(Error::Corrupt);
+            }
         }
         let identity = super::open_files::Identity {
             pair: file.directory.pair,
@@ -1435,6 +1458,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(AppendManagedFile {
             id,
             chain,
+            inline,
             position: 0,
             max,
             flags,
@@ -1457,7 +1481,11 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::Unsupported);
         }
         let Some(chain) = file.chain else {
-            return Ok(0);
+            let start = core::cmp::min(file.position as usize, file.inline.len());
+            let count = core::cmp::min(out.len(), file.inline.len() - start);
+            out[..count].copy_from_slice(&file.inline[start..start + count]);
+            file.position += count as u32;
+            return Ok(count);
         };
         let wanted = core::cmp::min(out.len(), chain.size.saturating_sub(file.position) as usize);
         let mut copied = 0;
@@ -1506,32 +1534,39 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         {
             return Err(Error::FileTooLarge);
         }
-        let mut written = 0;
-        while written < data.len() {
-            let root = self.managed.root();
-            let version = self.managed.config.file.disk_version;
-            let chain = file.chain;
-            let (head, size, count) = self.with_write(|io, rcache, _, lookahead, registry| {
-                super::ctz::append_registered_with_lookahead::<N, _>(
-                    io,
-                    rcache,
-                    registry,
-                    file.id,
-                    chain.map_or(LFS_NULL, |c| c.head),
-                    chain.map_or(0, |c| c.size),
-                    &data[written..],
-                    &root,
-                    version,
-                    lookahead,
-                    scratch,
-                )
-            })?;
-            file.chain = Some(super::open_files::Chain { head, size });
-            file.position = size;
-            file.dirty = true;
-            written += count;
+        if data.is_empty() {
+            return Ok(0);
         }
-        Ok(written)
+        let inline = core::mem::take(&mut file.inline);
+        for data in [inline.as_slice(), data] {
+            let mut written = 0;
+            while written < data.len() {
+                let root = self.managed.root();
+                let version = self.managed.config.file.disk_version;
+                let chain = file.chain;
+                let (head, size, count) =
+                    self.with_write(|io, rcache, _, lookahead, registry| {
+                        super::ctz::append_registered_with_lookahead::<N, _>(
+                            io,
+                            rcache,
+                            registry,
+                            file.id,
+                            chain.map_or(LFS_NULL, |c| c.head),
+                            chain.map_or(0, |c| c.size),
+                            &data[written..],
+                            &root,
+                            version,
+                            lookahead,
+                            scratch,
+                        )
+                    })?;
+                file.chain = Some(super::open_files::Chain { head, size });
+                file.position = size;
+                file.dirty = true;
+                written += count;
+            }
+        }
+        Ok(data.len())
     }
 
     /// Sync data before publishing metadata, then keep the new chain pinned.

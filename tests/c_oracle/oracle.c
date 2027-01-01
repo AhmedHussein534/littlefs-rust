@@ -154,6 +154,11 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     if (argc < 2) return 2;
+#ifdef LFS_MULTIVERSION
+    const char *disk_version = getenv("LFS_TEST_DISK_VERSION");
+    if (disk_version) config.disk_version = (uint32_t)strtoul(disk_version, NULL, 0);
+#endif
+
     if (!strcmp(argv[1], "block")) {
         if (argc != 3 || strlen(argv[2]) != 1 || !strchr("nrpesc", argv[2][0])) return 16;
         return block_test(argv[2][0]);

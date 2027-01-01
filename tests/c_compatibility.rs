@@ -999,9 +999,8 @@ fn append_transaction(device: &mut RecoveryCut, addition: &[u8]) -> littlefs_rus
     Ok(())
 }
 
-#[test]
-fn mounted_incremental_append_is_c_readable_at_all_interruption_points() {
-    let old = vec![0x34; 400];
+fn check_mounted_incremental_append_interruption(old_len: usize) {
+    let old = vec![0x34; old_len];
     let addition: Vec<u8> = (0..1000).map(|i| (i * 13 + 7) as u8).collect();
     let image = c_write(&c_format(), &old);
     let mut complete = RecoveryCut {
@@ -1035,6 +1034,12 @@ fn mounted_incremental_append_is_c_readable_at_all_interruption_points() {
             );
         }
     }
+}
+
+#[test]
+fn mounted_incremental_append_is_c_readable_at_all_interruption_points() {
+    check_mounted_incremental_append_interruption(30);
+    check_mounted_incremental_append_interruption(400);
 }
 
 fn create_append_transaction(device: &mut RecoveryCut, data: &[u8]) -> littlefs_rust::Result<()> {
@@ -1932,6 +1937,48 @@ fn move_recovery_compacts_dirty_tail_and_preserves_shifted_entries() {
             assert_eq!(
                 oracle("getattr", Some("/src/z"), failed.device.as_bytes(), &[]),
                 b"metadata"
+            );
+        }
+    }
+}
+
+#[test]
+fn default_version_upgrade_survives_interruption_and_c_remount() {
+    let mut old = recovery_options();
+    old.disk_version = 0x0002_0000;
+    let mut defaults = recovery_options();
+    defaults.disk_version = 0;
+    let mut base = MemoryBlockDevice::new_erased(CONFIG).unwrap();
+    lifecycle::format(&mut base, old, &mut [0; 128], &mut [0; 128]).unwrap();
+    let image = base.as_bytes().to_vec();
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    admin::mkconsistent(&mut complete, defaults, &mut [0; 128], &mut [0; 128]).unwrap();
+    assert!(complete.operations > 0);
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = make(Some(cut), torn);
+            assert_eq!(
+                admin::mkconsistent(&mut failed, defaults, &mut [0; 128], &mut [0; 128]),
+                Err(Error::Io)
+            );
+            assert_eq!(
+                oracle("size", Some("-"), failed.device.as_bytes(), &[]),
+                2u32.to_le_bytes()
+            );
+            admin::mkconsistent(&mut failed.device, defaults, &mut [0; 128], &mut [0; 128])
+                .unwrap();
+            assert_eq!(
+                lifecycle::mount(&mut failed.device, defaults, &mut [0; 128], &mut [0; 128])
+                    .unwrap()
+                    .superblock
+                    .version,
+                lifecycle::DISK_VERSION
             );
         }
     }
