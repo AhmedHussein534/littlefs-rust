@@ -4231,10 +4231,14 @@ fn partial_append_retries_with_pinned_chains_like_c() {
 
 #[test]
 fn partial_gap_fill_retries_at_c_position() {
-    for (size, failure) in [(400, 4), (20, 11)] {
+    for (size, failure, position, command) in [
+        (400, 1, 400, "gap-first-erase-retry"),
+        (400, 4, 512, "gap-erase-retry"),
+        (20, 11, 512, "gap-erase-retry"),
+    ] {
         let old = vec![0x31; size];
         let image = c_write(&c_format(), &old);
-        let c_image = oracle("gap-erase-retry", Some("record"), &image, &[]);
+        let c_image = oracle(command, Some("record"), &image, &[]);
         let fail = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut device = RetryFault {
             device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
@@ -4290,7 +4294,7 @@ fn partial_gap_fill_retries_at_c_position() {
             mount.write_append_file::<0>(&mut file, b"target", &mut scratch),
             Err(Error::Io)
         );
-        assert_eq!(file.tell(), 512);
+        assert_eq!(file.tell(), position);
         assert_eq!(mount.sync_append_file(&mut file), Ok(()));
         assert_eq!(
             mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
@@ -4306,7 +4310,7 @@ fn partial_gap_fill_retries_at_c_position() {
         mount.close_append_file(&mut reader).unwrap();
         let device = mount.try_unmount().ok().unwrap();
         let mut expected = old;
-        expected.resize(512, 0);
+        expected.resize(position as usize, 0);
         expected.extend_from_slice(b"tail");
         assert_eq!(c_read(device.device.as_bytes()), expected);
         assert_eq!(c_read(&c_image), expected);

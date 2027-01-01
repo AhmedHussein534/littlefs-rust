@@ -2077,16 +2077,19 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let inline = core::mem::take(&mut file.inline);
         let was_dirty = file.dirty;
         file.chain = prefix;
+        let mut filling_gap = false;
         let result = (|| {
             if original.is_none() {
                 self.append_bytes::<N>(file, &inline[..prefix_size as usize], scratch)?;
             }
             let mut remaining = gap as usize;
+            filling_gap = remaining != 0;
             while remaining != 0 {
                 let count = core::cmp::min(remaining, chunk.len());
                 self.append_bytes::<N>(file, &chunk[..count], scratch)?;
                 remaining -= count;
             }
+            filling_gap = false;
             self.append_bytes::<N>(file, data, scratch)?;
             if let Some(source) = original {
                 let mut offset = suffix_start;
@@ -2113,6 +2116,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.chain = original;
                 file.inline = inline;
                 file.dirty = was_dirty;
+                if filling_gap && original.is_some() {
+                    file.position = old_size;
+                }
             }
             self.registry.poison();
             file.erred = true;
