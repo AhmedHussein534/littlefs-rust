@@ -30,7 +30,8 @@ over `no-alloc`.
   mount/unmount with metadata-tail scanning and global-state reporting.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
-- User-attribute get, set, remove, and read-open loading by metadata entry ID.
+- User-attribute get, set, remove, and limited writable file-open transactions
+  by metadata entry ID.
 
 File creation inserts sorted IDs and rejects duplicate file or directory names
 in an unsplit directory. Insertions and removals shift later IDs; reopen other
@@ -186,7 +187,7 @@ threshold are validated only: wear leveling and filesystem GC are not
 implemented. C's compile-time default name/file/attribute limits are used.
 
 Configuration resolution alone is not mount validation: block count discovery,
-per-file writable attributes, relocation, and locking across mounted operations
+full per-file handle semantics, relocation, and locking across mounted operations
 need filesystem-level implementation.
 For read-only use, `ReadOnly` wraps a shared device reference and rejects
 program and erase requests through that view. It does not exclude write code at
@@ -217,10 +218,26 @@ entry ID 0. Missing entries return `NotFound`; missing attributes return
 buffer and configured limit, and zero-pad the copied region.
 
 `open_read` loads attributes for an existing file, leaving buffers for missing
-attributes unchanged. Writable file-open attributes are **not implemented**:
-this prototype has no open-handle sync/close lifecycle to atomically commit
-attributes with file data. Separate `set` calls do not provide that guarantee.
-Callers must coordinate open handles and refresh IDs after namespace changes.
+attributes unchanged. `open_writable` supports existing files by ID, with
+write-only or read/write attribute loading. It borrows attribute buffers until
+explicit `close` or drop. Opening with attributes marks the handle dirty;
+`sync` and `close` commit them with the current file, and `replace` immediately
+commits new whole-file contents and attributes together. Like C, modifying a
+buffer after a successful sync does not itself make the file dirty; a later
+`replace` does. Dropping the handle does not sync. CTZ sync rewrites the file,
+so it needs scratch space and fresh blocks even when only attributes change.
+
+The file structure and all supplied attributes share one metadata commit;
+new CTZ data is synced first. This relies on a correctly ordered, durable
+device `sync` and a complete allocator. On error the outcome may be old or new;
+discard caches, refetch/remount, and abandon the failed allocator transaction.
+The handle rejects further mutations after an error and returns `Unsupported`
+if a refetch detects a changed directory. This is not a full C open-file
+lifecycle: there are no path/open flags, staged writes, namespace tracking,
+automatic drop sync, or concurrent-handle coordination. Callers must serialize
+all filesystem access, retain stable global state and configuration, and
+refresh IDs after namespace changes. Separate `set` calls do not provide the
+same atomicity.
 Compaction preserves existing attributes but cannot split or relocate metadata
 pairs, and may return `NoSpace` even when a replacement would fit after
 discarding the old value. After mutation errors, discard the program cache and

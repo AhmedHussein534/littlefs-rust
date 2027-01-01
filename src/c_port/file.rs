@@ -9,6 +9,7 @@
 use super::{
     BlockIo, Cache,
     allocator::BlockAllocator,
+    attributes::OpenAttribute,
     commit::{Commit, Source},
     ctz,
     metadata::{self, Directory, GlobalState, Query},
@@ -276,6 +277,7 @@ impl File {
             config,
             seed,
             None,
+            &[],
             |_, _, offset, out| {
                 let end = offset.checked_add(out.len()).ok_or(Error::NoSpace)?;
                 out.copy_from_slice(data.get(offset..end).ok_or(Error::Corrupt)?);
@@ -307,6 +309,7 @@ impl File {
             scratch,
             config,
             seed,
+            &[],
             |_, _, offset, out| {
                 let end = offset.checked_add(out.len()).ok_or(Error::NoSpace)?;
                 out.copy_from_slice(data.get(offset..end).ok_or(Error::Corrupt)?);
@@ -372,6 +375,7 @@ impl File {
             scratch,
             config,
             seed,
+            &[],
             |io, rcache, source_off, out| {
                 out.fill(0);
                 let source_end = source_off.checked_add(out.len()).ok_or(Error::NoSpace)?;
@@ -448,6 +452,7 @@ impl File {
             scratch,
             config,
             seed,
+            &[],
             |io, rcache, source_off, out| {
                 out.fill(0);
                 let old_len =
@@ -518,7 +523,7 @@ impl File {
         result
     }
 
-    fn rewrite<D: BlockDevice>(
+    pub(super) fn rewrite<D: BlockDevice>(
         &self,
         io: &mut BlockIo<'_, D>,
         pcache: &mut Cache<'_>,
@@ -528,6 +533,7 @@ impl File {
         scratch: &mut [u8],
         config: FileConfig,
         seed: u32,
+        attrs: &[OpenAttribute<'_>],
         read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
         allocate: &mut impl BlockAllocator<D>,
     ) -> Result<(Directory, Self)> {
@@ -544,6 +550,7 @@ impl File {
             config,
             seed,
             self.global,
+            attrs,
             read_data,
             allocate,
         )
@@ -562,6 +569,7 @@ fn publish<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
     global: Option<GlobalState>,
+    attrs: &[OpenAttribute<'_>],
     read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
     allocate: &mut impl BlockAllocator<D>,
 ) -> Result<(Directory, File)> {
@@ -578,6 +586,7 @@ fn publish<D: BlockDevice>(
         config,
         seed,
         global,
+        attrs,
         read_data,
         allocate,
     );
@@ -599,6 +608,7 @@ fn publish_inner<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
     global: Option<GlobalState>,
+    attrs: &[OpenAttribute<'_>],
     mut read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
     allocate: &mut impl BlockAllocator<D>,
 ) -> Result<(Directory, File)> {
@@ -611,11 +621,19 @@ fn publish_inner<D: BlockDevice>(
     let mut current_directory = *directory;
     let block_size = io.device.config().block_size;
     let metadata_limit = config.metadata_max.unwrap_or(block_size);
+    let attr_size = attrs
+        .iter()
+        .try_fold(0usize, |total, attr| {
+            total.checked_add(4)?.checked_add(attr.buffer.len())
+        })
+        .ok_or(Error::NoSpace)?;
     let fixed_size = if let Some(name) = create_name {
         8usize.checked_add(name.len()).ok_or(Error::NoSpace)?
     } else {
         0
-    };
+    }
+    .checked_add(attr_size)
+    .ok_or(Error::NoSpace)?;
     let inline_attr_size = fixed_size
         .checked_add(4)
         .and_then(|attrs| attrs.checked_add(size))
@@ -723,6 +741,20 @@ fn publish_inner<D: BlockDevice>(
             rcache,
             Tag::new(LFS_TYPE_CTZSTRUCT, id, 8).0,
             Source::Memory(&ctz_payload),
+        )?;
+    }
+    for attr in attrs {
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(
+                LFS_TYPE_USERATTR + u16::from(attr.kind),
+                id,
+                attr.buffer.len() as u16,
+            )
+            .0,
+            Source::Memory(attr.buffer),
         )?;
     }
     commit.finish(io, pcache, rcache, config.disk_version)?;
