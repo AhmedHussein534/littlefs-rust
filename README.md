@@ -126,18 +126,19 @@ inline-cache, allocation or serialization restrictions.
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
-moves reject operations that would empty a split segment. Directory creation
-supports an unsplit parent or the last segment of a split parent; earlier
-segments remain guarded. Empty directory removal is supported only when its
-parent directly precedes it in the metadata tail and the child has no global
-state share, so unlink and tail update fit in one atomic commit. Directory
-replacement and cross-pair directory moves are supported with restrictions.
+moves unlink non-head split segments that become empty. Emptying a split head
+remains guarded. Directory creation
+supports existing split parent segments using an orphan-marked predecessor
+commit when necessary. Empty directory removal uses an atomic parent update or, when its predecessor
+differs from its parent, an orphan-marked unlink; local global-state shares
+are transferred during unlink. Directory replacement supports same- and cross-pair moves with orphan-marked
+predecessor updates; cross-pair directory moves remain restricted.
 Cross-pair rename returns the modified destination segment and uses littlefs move state;
 after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
-Automatic splitting for other mutations, C's split-size policy, automatic
-empty-segment removal, general orphan recovery, metadata relocation, and
+Automatic splitting for other mutations, C's split-size policy, general
+empty-head removal, general orphan recovery, metadata relocation, and
 production firmware integration remain incomplete. Mount does not perform
 recovery or upgrade older superblocks. Separate bounded recovery primitives
 are described below. The lifecycle handle does not
@@ -166,8 +167,9 @@ mount. They require a complete normalized **zero** global state, a current
 v2.1 superblock, matching limits, serialized access, and a complete allocator
 live set including in-flight blocks. They reject pending or unknown state and
 final empty, `.` or `..` components. Path mutations do not automatically split.
-`mkdir` publishes the child and its tail link together in the parent commit;
-interrupted writes still require cache discard and remount/recovery. Invalidate
+`mkdir` publishes the child and its tail link in the parent commit when
+possible; earlier split segments require a predecessor commit with an orphan
+marker. Interrupted writes require cache discard and remount/recovery. Invalidate
 open file descriptors and directory cursors after every mutation. This restricted
 surface is not C flag or error parity.
 

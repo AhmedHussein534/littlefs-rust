@@ -58,6 +58,31 @@ fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
     a == b || a == [b[1], b[0]]
 }
 
+fn predecessor<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    child: [u32; 2],
+    config: FileConfig,
+    seed: &mut u32,
+) -> Result<Directory> {
+    let mut current = metadata::fetch(io, cache, [0, 1], config.disk_version, seed)?;
+    let mut visited = Vec::new();
+    loop {
+        if visited.len() >= io.device.config().block_count
+            || visited
+                .iter()
+                .any(|pair: &[u32; 2]| pair.iter().any(|b| current.pair.contains(b)))
+        {
+            return Err(Error::Corrupt);
+        }
+        visited.push(current.pair);
+        if same_pair(current.tail, child) {
+            return Ok(current);
+        }
+        current = metadata::fetch(io, cache, current.tail, config.disk_version, seed)?;
+    }
+}
+
 fn validate_name(name: &[u8], config: FileConfig) -> Result<()> {
     if name.len() > config.name_max as usize || name.len() > 0x3fe {
         return Err(Error::NameTooLong);
@@ -100,7 +125,9 @@ pub fn create<D: BlockDevice>(
     )
 }
 
-/// Remove a file, or an empty directory when its unlink can be atomic.
+/// Remove a file or an empty directory, using an orphan marker when its
+/// predecessor differs from its parent. Empty non-head split segments are
+/// unlinked after deletion; emptying a split head remains unsupported.
 pub fn remove<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -122,7 +149,22 @@ pub fn remove<D: BlockDevice>(
         config.disk_version,
         seed,
     )?;
-    let mut dir = found.directory;
+    let dir = found.directory;
+    let split_predecessor = if found.entry_type.is_some()
+        && dir.count <= 1
+        && (head.split || !same_pair(head.pair, dir.pair))
+    {
+        if same_pair(head.pair, dir.pair) {
+            return Err(Error::Unsupported);
+        }
+        let pred = predecessor(io, rcache, dir.pair, config, seed)?;
+        if !pred.split {
+            return Err(Error::Unsupported);
+        }
+        Some(pred)
+    } else {
+        None
+    };
     match found.entry_type {
         None => Err(Error::NotFound),
         Some(LFS_TYPE_DIR) => {
@@ -134,69 +176,169 @@ pub fn remove<D: BlockDevice>(
             }
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, rcache, &child, &mut share)?;
-            if ((head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1)
-                || !same_pair(dir.tail, child.pair)
-                || share != GlobalState::default()
-                || same_pair(child.tail, child.pair)
-                || same_pair(child.tail, dir.pair)
+            if child.pair.iter().any(|b| dir.pair.contains(b))
+                || child
+                    .tail
+                    .iter()
+                    .any(|b| child.pair.contains(b) || dir.pair.contains(b))
             {
+                return Err(Error::Unsupported);
+            }
+            if !same_pair(dir.tail, child.pair) {
+                let predecessor = predecessor(io, rcache, child.pair, config, seed)?;
+                if predecessor.split
+                    || predecessor.pair.iter().any(|b| {
+                        dir.pair.contains(b) || child.pair.contains(b) || child.tail.contains(b)
+                    })
+                {
+                    return Err(Error::Unsupported);
+                }
+                allocator.begin()?;
+                let result = (|| {
+                    let delta = GlobalState {
+                        tag: 0x8000_0000,
+                        pair: [0, 0],
+                    };
+                    file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &predecessor,
+                        None,
+                        None,
+                        GlobalState::default(),
+                        config,
+                        *seed,
+                    )?;
+                    let updated = file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &dir,
+                        None,
+                        Some(found.id),
+                        delta,
+                        config,
+                        *seed,
+                    )?;
+                    let mut unlink_delta = delta;
+                    unlink_delta.xor(share);
+                    file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &predecessor,
+                        Some((child.tail, false)),
+                        None,
+                        unlink_delta,
+                        config,
+                        *seed,
+                    )?;
+                    let updated = if let Some(pred) = split_predecessor {
+                        let pred =
+                            metadata::fetch(io, rcache, pred.pair, config.disk_version, seed)?;
+                        file::drop_empty_segment(
+                            io,
+                            pcache,
+                            rcache,
+                            &pred,
+                            GlobalState::default(),
+                            config,
+                            *seed,
+                        )?
+                    } else {
+                        updated
+                    };
+                    allocator.committed();
+                    Ok(updated)
+                })();
+                if result.is_err() {
+                    allocator.failed();
+                }
+                return result;
+            }
+            if dir.split {
                 return Err(Error::Unsupported);
             }
             allocator.begin()?;
             let result = (|| {
-                let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-                if !dir.erased
-                    || file::metadata_capacity(limit, dir.offset, config.disk_version) < 16
-                {
-                    dir = file::compact_directory(
-                        io, pcache, rcache, &dir, ns.global, config, *seed,
-                    )?;
-                }
-                if file::metadata_capacity(limit, dir.offset, config.disk_version) < 16 {
-                    return Err(Error::NoSpace);
-                }
-                let mut tail = [0; 8];
-                tail[..4].copy_from_slice(&child.tail[0].to_le_bytes());
-                tail[4..].copy_from_slice(&child.tail[1].to_le_bytes());
-                let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
-                commit.attr(
+                let updated = file::commit_tail_and_state(
                     io,
                     pcache,
                     rcache,
-                    Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
-                    Source::Memory(&[]),
+                    &dir,
+                    Some((child.tail, false)),
+                    Some(found.id),
+                    share,
+                    config,
+                    *seed,
                 )?;
-                commit.attr(
-                    io,
-                    pcache,
-                    rcache,
-                    Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
-                    Source::Memory(&tail),
-                )?;
-                commit.finish(io, pcache, rcache, config.disk_version)?;
-                let updated =
-                    file::refresh_directory(io, rcache, &dir, config.disk_version, *seed)?;
-                allocator.committed();
-                Ok(updated)
+                if let Some(pred) = split_predecessor {
+                    let pred = metadata::fetch(io, rcache, pred.pair, config.disk_version, seed)?;
+                    file::drop_empty_segment(
+                        io,
+                        pcache,
+                        rcache,
+                        &pred,
+                        GlobalState::default(),
+                        config,
+                        *seed,
+                    )
+                } else {
+                    Ok(updated)
+                }
             })();
-            if result.is_err() {
+            if result.is_ok() {
+                allocator.committed();
+            } else {
                 allocator.failed();
             }
             result
         }
         Some(LFS_TYPE_REG) => {
-            if (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
-                return Err(Error::Unsupported);
+            if let Some(pred) = split_predecessor {
+                allocator.begin()?;
+                let result = (|| {
+                    file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &dir,
+                        None,
+                        Some(found.id),
+                        GlobalState::default(),
+                        config,
+                        *seed,
+                    )?;
+                    let pred = metadata::fetch(io, rcache, pred.pair, config.disk_version, seed)?;
+                    let updated = file::drop_empty_segment(
+                        io,
+                        pcache,
+                        rcache,
+                        &pred,
+                        GlobalState::default(),
+                        config,
+                        *seed,
+                    )?;
+                    allocator.committed();
+                    Ok(updated)
+                })();
+                if result.is_err() {
+                    allocator.failed();
+                }
+                result
+            } else {
+                File::open(io, rcache, &dir, ns.global, found.id)?
+                    .remove(io, pcache, rcache, &dir, config, *seed, allocator)
             }
-            File::open(io, rcache, &dir, ns.global, found.id)?
-                .remove(io, pcache, rcache, &dir, config, *seed, allocator)
         }
         Some(_) => Err(Error::Corrupt),
     }
 }
 
-/// Create a directory when its containing segment is the tail predecessor.
-/// Other split segments, relocation, and recovery are not implemented. Corrupt
+/// Create a directory in an existing parent segment, using an orphan marker
+/// when the containing segment is not the tail predecessor. Relocation and
+/// automatic splitting are not implemented. Corrupt
 /// freshly allocated child blocks are retried only when the allocator
 /// explicitly guarantees they remain reserved for the transaction.
 pub fn mkdir<D: BlockDevice>(
@@ -225,15 +367,12 @@ pub fn mkdir<D: BlockDevice>(
         return Err(Error::AlreadyExists);
     }
     let mut dir = found.directory;
-    if dir.split {
-        return Err(Error::Unsupported);
-    }
     if dir.count >= 0x3ff {
         return Err(Error::NoSpace);
     }
     allocator.begin()?;
     let result = (|| {
-        let required = 4 + 4 + name.len() + 12 + 12;
+        let required = 4 + 4 + name.len() + 12 + if dir.split { 16 } else { 12 };
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
         if !dir.erased || file::metadata_capacity(limit, dir.offset, config.disk_version) < required
         {
@@ -242,19 +381,48 @@ pub fn mkdir<D: BlockDevice>(
         if file::metadata_capacity(limit, dir.offset, config.disk_version) < required {
             return Err(Error::NoSpace);
         }
+        let mut predecessor = dir;
+        let mut visited = Vec::new();
+        while predecessor.split {
+            if visited.len() >= io.device.config().block_count {
+                return Err(Error::Corrupt);
+            }
+            visited.push(predecessor.pair);
+            predecessor = metadata::fetch(io, rcache, predecessor.tail, config.disk_version, seed)?;
+            if visited
+                .iter()
+                .any(|pair: &[u32; 2]| pair.iter().any(|block| predecessor.pair.contains(block)))
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        let orphan_delta = GlobalState {
+            tag: 0x8000_0000,
+            pair: [0, 0],
+        };
+        let mut parent_share = GlobalState::default();
+        if dir.split {
+            metadata::xor_global_state(io, rcache, &dir, &mut parent_share)?;
+            parent_share.xor(orphan_delta);
+        }
+        let conflicts = |block| {
+            predecessor.pair.contains(&block)
+                || predecessor.tail.contains(&block)
+                || visited.iter().any(|pair| pair.contains(&block))
+        };
         let mut a = allocator.allocate(io, rcache, &dir)?;
         let mut b = allocator.allocate(io, rcache, &dir)?;
         if a == b
-            || dir.pair.contains(&a)
-            || dir.pair.contains(&b)
+            || conflicts(a)
+            || conflicts(b)
             || a as usize >= io.device.config().block_count
             || b as usize >= io.device.config().block_count
         {
             return Err(Error::InvalidConfig);
         }
         let mut old_tail = [0; 8];
-        old_tail[..4].copy_from_slice(&dir.tail[0].to_le_bytes());
-        old_tail[4..].copy_from_slice(&dir.tail[1].to_le_bytes());
+        old_tail[..4].copy_from_slice(&predecessor.tail[0].to_le_bytes());
+        old_tail[4..].copy_from_slice(&predecessor.tail[1].to_le_bytes());
         let mut retries = 0usize;
         loop {
             match io.erase_validate(rcache, b) {
@@ -265,10 +433,7 @@ pub fn mkdir<D: BlockDevice>(
                     retries += 1;
                     rcache.drop_contents();
                     b = allocator.allocate(io, rcache, &dir)?;
-                    if a == b
-                        || dir.pair.contains(&b)
-                        || b as usize >= io.device.config().block_count
-                    {
+                    if a == b || conflicts(b) || b as usize >= io.device.config().block_count {
                         return Err(Error::InvalidConfig);
                     }
                 }
@@ -285,10 +450,7 @@ pub fn mkdir<D: BlockDevice>(
                     pcache.zero();
                     rcache.drop_contents();
                     a = allocator.allocate(io, rcache, &dir)?;
-                    if a == b
-                        || dir.pair.contains(&a)
-                        || a as usize >= io.device.config().block_count
-                    {
+                    if a == b || conflicts(a) || a as usize >= io.device.config().block_count {
                         return Err(Error::InvalidConfig);
                     }
                 }
@@ -307,14 +469,43 @@ pub fn mkdir<D: BlockDevice>(
         let mut pair = [0; 8];
         pair[..4].copy_from_slice(&a.to_le_bytes());
         pair[4..].copy_from_slice(&b.to_le_bytes());
+        if dir.split {
+            file::commit_tail_and_state(
+                io,
+                pcache,
+                rcache,
+                &predecessor,
+                Some(([a, b], false)),
+                None,
+                orphan_delta,
+                config,
+                *seed,
+            )?;
+        }
         let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
         for (tag, data) in [
             (Tag::new(LFS_TYPE_CREATE, found.id, 0), &[][..]),
             (Tag::new(LFS_TYPE_DIR, found.id, name.len() as u16), name),
             (Tag::new(LFS_TYPE_DIRSTRUCT, found.id, 8), &pair[..]),
-            (Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8), &pair[..]),
         ] {
             commit.attr(io, pcache, rcache, tag.0, Source::Memory(data))?;
+        }
+        if dir.split {
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                Source::Memory(&parent_share.to_le_bytes()),
+            )?;
+        } else {
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+                Source::Memory(&pair),
+            )?;
         }
         commit.finish(io, pcache, rcache, config.disk_version)?;
         let updated = file::refresh_directory(io, rcache, &dir, config.disk_version, *seed)?;
@@ -369,7 +560,7 @@ fn attributes<D: BlockDevice>(
 }
 
 /// Rename entries using littlefs move state for cross-pair moves.
-/// Directory replacement is limited to an atomic same-pair predecessor update.
+/// Directory replacement uses orphan-marked predecessor updates when needed.
 /// A cross-pair directory move rejects paths whose intermediate prefixes cannot
 /// be resolved or intersect the moved directory; this conservatively prevents
 /// moving into a descendant.
@@ -406,6 +597,7 @@ pub fn rename<D: BlockDevice>(
         return Err(Error::Unsupported);
     }
     let mut replacement_tail = None;
+    let mut replacement = None;
     if let Some(dest_kind) = destination.entry_type {
         if same && destination.id == found.id {
             return Ok(dir);
@@ -428,19 +620,41 @@ pub fn rename<D: BlockDevice>(
             let source_pair = ns.entry_pair(io, cache, &source)?;
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, cache, &child, &mut share)?;
-            if !same
-                || target.split
-                || !same_pair(target.tail, child.pair)
-                || share != GlobalState::default()
-                || child.pair.iter().any(|block| source_pair.contains(block))
-                || child.pair.iter().any(|block| target.pair.contains(block))
+            if child.pair.iter().any(|block| source_pair.contains(block))
+                || child
+                    .pair
+                    .iter()
+                    .any(|block| target.pair.contains(block) || dir.pair.contains(block))
                 || source_pair.iter().any(|block| target.pair.contains(block))
-                || child.tail.iter().any(|block| child.pair.contains(block))
-                || child.tail.iter().any(|block| target.pair.contains(block))
+                || child
+                    .tail
+                    .iter()
+                    .any(|block| child.pair.contains(block) || target.pair.contains(block))
             {
                 return Err(Error::Unsupported);
             }
-            replacement_tail = Some(child.tail);
+            if same
+                && !target.split
+                && same_pair(target.tail, child.pair)
+                && share == GlobalState::default()
+            {
+                replacement_tail = Some(child.tail);
+            } else {
+                let pred = predecessor(io, cache, child.pair, config, seed)?;
+                if pred.split
+                    || pred
+                        .pair
+                        .iter()
+                        .any(|block| child.pair.contains(block) || child.tail.contains(block))
+                    || (pred.pair.iter().any(|b| target.pair.contains(b))
+                        && !same_pair(pred.pair, target.pair))
+                    || (pred.pair.iter().any(|b| dir.pair.contains(b))
+                        && !same_pair(pred.pair, dir.pair))
+                {
+                    return Err(Error::Unsupported);
+                }
+                replacement = Some((pred, child, share));
+            }
         }
     }
     if !same && kind == LFS_TYPE_DIR {
@@ -467,9 +681,19 @@ pub fn rename<D: BlockDevice>(
             }
         }
     }
-    if !same && (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
-        return Err(Error::Unsupported);
-    }
+    let split_predecessor =
+        if !same && dir.count <= 1 && (head.split || !same_pair(head.pair, dir.pair)) {
+            if same_pair(head.pair, dir.pair) {
+                return Err(Error::Unsupported);
+            }
+            let pred = predecessor(io, cache, dir.pair, config, seed)?;
+            if !pred.split {
+                return Err(Error::Unsupported);
+            }
+            Some(pred)
+        } else {
+            None
+        };
     validate_name(new_name, config)?;
     if destination.entry_type.is_none() && target.count >= 0x3ff {
         return Err(Error::NoSpace);
@@ -486,7 +710,8 @@ pub fn rename<D: BlockDevice>(
                 0
             }
             + if same { 4 } else { 16 }
-            + if replacement_tail.is_some() { 12 } else { 0 };
+            + if replacement_tail.is_some() { 12 } else { 0 }
+            + if same && replacement.is_some() { 16 } else { 0 };
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
         let source_required = if same { required } else { 20 };
         if !dir.erased
@@ -512,13 +737,36 @@ pub fn rename<D: BlockDevice>(
             tag: Tag::new(LFS_TYPE_DELETE, found.id, 0).0,
             pair: dir.pair,
         };
+        let orphan_delta = GlobalState {
+            tag: 0x8000_0000,
+            pair: [0, 0],
+        };
         let mut dest_share = GlobalState::default();
         let mut source_share = GlobalState::default();
-        if !same {
+        if !same || replacement.is_some() {
             metadata::xor_global_state(io, cache, &target, &mut dest_share)?;
-            metadata::xor_global_state(io, cache, &dir, &mut source_share)?;
-            dest_share.xor(move_state);
-            source_share.xor(move_state);
+            if !same {
+                metadata::xor_global_state(io, cache, &dir, &mut source_share)?;
+                dest_share.xor(move_state);
+                source_share.xor(move_state);
+            }
+            if replacement.is_some() {
+                dest_share.xor(orphan_delta);
+            }
+        }
+        if let Some((pred, _, _)) = replacement {
+            let pred = metadata::fetch(io, cache, pred.pair, config.disk_version, seed)?;
+            file::commit_tail_and_state(
+                io,
+                pcache,
+                cache,
+                &pred,
+                None,
+                None,
+                GlobalState::default(),
+                config,
+                *seed,
+            )?;
         }
         let mut commit = Commit::append(io, pcache, &target, config.metadata_max)?;
         if destination.entry_type.is_some() {
@@ -566,6 +814,15 @@ pub fn rename<D: BlockDevice>(
                 Tag::new(LFS_TYPE_DELETE, old_id, 0).0,
                 Source::Memory(&[]),
             )?;
+            if replacement.is_some() {
+                commit.attr(
+                    io,
+                    pcache,
+                    cache,
+                    Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                    Source::Memory(&dest_share.to_le_bytes()),
+                )?;
+            }
             if let Some(tail) = replacement_tail {
                 let mut bytes = [0; 8];
                 bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
@@ -588,7 +845,7 @@ pub fn rename<D: BlockDevice>(
             )?;
         }
         commit.finish(io, pcache, cache, config.disk_version)?;
-        let updated = file::refresh_directory(io, cache, &target, config.disk_version, *seed)?;
+        let mut updated = file::refresh_directory(io, cache, &target, config.disk_version, *seed)?;
         if !same {
             let mut commit = Commit::append(io, pcache, &dir, config.metadata_max)?;
             commit.attr(
@@ -606,6 +863,39 @@ pub fn rename<D: BlockDevice>(
                 Source::Memory(&source_share.to_le_bytes()),
             )?;
             commit.finish(io, pcache, cache, config.disk_version)?;
+        }
+        if let Some((pred, child, mut share)) = replacement {
+            let pred = metadata::fetch(io, cache, pred.pair, config.disk_version, seed)?;
+            share.xor(orphan_delta);
+            let repaired = file::commit_tail_and_state(
+                io,
+                pcache,
+                cache,
+                &pred,
+                Some((child.tail, false)),
+                None,
+                share,
+                config,
+                *seed,
+            )?;
+            if same_pair(pred.pair, updated.pair) {
+                updated = repaired;
+            }
+        }
+        if let Some(pred) = split_predecessor {
+            let pred = metadata::fetch(io, cache, pred.pair, config.disk_version, seed)?;
+            let repaired = file::drop_empty_segment(
+                io,
+                pcache,
+                cache,
+                &pred,
+                GlobalState::default(),
+                config,
+                *seed,
+            )?;
+            if same_pair(pred.pair, updated.pair) {
+                updated = repaired;
+            }
         }
         allocator.committed();
         Ok(updated)
