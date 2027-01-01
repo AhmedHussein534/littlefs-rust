@@ -39,6 +39,10 @@ $oracles = @(
        Sources = "tests\c_readonly_oracle.c", "$lib\lfs_util.c" }
     @{ Name = 'v1reader'; Var = 'LFS_C_V1_READER'; Flags = @()
        Sources = "tests\c_v1_reader.c", "$lib\lfs_util.c" }
+    @{ Name = 'v1migration'; Var = 'LFS_C_V1_MIGRATION_ORACLE'; Flags = @()
+       Sources = "tests\c_v1_migration.c", "$lib\lfs_util.c" }
+    @{ Name = 'v1migration-nomalloc'; Var = 'LFS_C_V1_MIGRATION_NOALLOC_ORACLE'; Flags = @('/DLFS_NO_MALLOC')
+       Sources = "tests\c_v1_migration.c", "$lib\lfs_util.c" }
 )
 
 function Find-VcVars {
@@ -71,24 +75,41 @@ foreach ($oracle in $oracles) {
 
     if ($Force -or -not (Test-Path $exe)) {
         if (-not $vcvars) { $vcvars = Find-VcVars }
-        # Build aside, then move, so parallel runs never see a partial binary.
-        $work = Join-Path $dir ([guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Force $work | Out-Null
+        # Unique build files keep concurrent compilers separate; publishing
+        # the completed executable remains atomic within the cache directory.
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $prefix = Join-Path $dir "build-$PID"
+        $files = @()
+        $objects = @()
         try {
-            $arguments = @('/nologo', '/w') + $common + $oracle.Flags
-            $arguments += "/I`"$(Join-Path $root $lib)`""
-            $arguments += "/Fo`"$work\\`""
-            $arguments += "/Fe`"$work\out.exe`""
-            $arguments += $oracle.Sources | ForEach-Object { "`"$(Join-Path $root $_)`"" }
-            $response = Join-Path $work 'cl.rsp'
+            $index = 0
+            foreach ($source in $oracle.Sources) {
+                $object = "$prefix-$index.obj"
+                $response = "$prefix-$index.rsp"
+                $files += $object, $response
+                $arguments = @('/nologo', '/w', '/c') + $common + $oracle.Flags
+                $arguments += "/I`"$(Join-Path $root $lib)`""
+                $arguments += "/Fo`"$object`""
+                $arguments += "`"$(Join-Path $root $source)`""
+                Set-Content -LiteralPath $response -Value $arguments
+                $log = & $env:ComSpec /c "call `"$vcvars`" >nul && cl @`"$response`""
+                if ($LASTEXITCODE -ne 0) { throw "Building the $($oracle.Name) oracle failed:`n$($log -join "`n")" }
+                $objects += $object
+                $index++
+            }
+            $output = "$prefix-out.exe"
+            $response = "$prefix-link.rsp"
+            $files += $output, $response
+            $arguments = @('/nologo', "/Fe`"$output`"")
+            $arguments += $objects | ForEach-Object { "`"$_`"" }
             Set-Content -LiteralPath $response -Value $arguments
             $log = & $env:ComSpec /c "call `"$vcvars`" >nul && cl @`"$response`""
-            if ($LASTEXITCODE -ne 0) { throw "Building the $($oracle.Name) oracle failed:`n$($log -join "`n")" }
-            try { Move-Item -LiteralPath (Join-Path $work 'out.exe') $exe -Force }
+            if ($LASTEXITCODE -ne 0) { throw "Linking the $($oracle.Name) oracle failed:`n$($log -join "`n")" }
+            try { Move-Item -LiteralPath $output $exe -Force }
             catch { if (-not (Test-Path $exe)) { throw } }
             Write-Host "built  $($oracle.Name)"
         }
-        finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+        finally { $files | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue } }
     }
     else { Write-Host "cached $($oracle.Name)" }
 

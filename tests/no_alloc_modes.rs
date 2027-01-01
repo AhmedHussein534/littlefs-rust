@@ -60,3 +60,141 @@ fn c_fixture_is_readable_without_alloc_through_write_rejecting_view() {
     drop(io);
     assert_eq!(image, original);
 }
+
+fn migrate_v1_with_workspace(image: &mut [u8], short: Option<usize>) -> littlefs_rust::Result<()> {
+    use littlefs_rust::c_port::migration_no_alloc::{
+        self, DirectorySlot, EntrySlot, Scratch, SegmentSlot,
+    };
+    let mut blocks = [0; 16];
+    let mut chain = [0; 16];
+    let mut parents = [0; 16];
+    let mut directories = [DirectorySlot::empty(); 16];
+    let mut entries = [EntrySlot::empty(); 16];
+    let mut segments = [SegmentSlot::empty(); 16];
+    let mut scratch = Scratch {
+        blocks: &mut blocks[..if short == Some(0) { 15 } else { 16 }],
+        chain: &mut chain[..if short == Some(1) { 0 } else { 16 }],
+        parents: &mut parents[..if short == Some(2) { 0 } else { 16 }],
+        directories: &mut directories[..if short == Some(3) { 0 } else { 16 }],
+        entries: &mut entries[..if short == Some(4) { 0 } else { 16 }],
+        segments: &mut segments[..if short == Some(5) { 0 } else { 16 }],
+    };
+    let mut dev = SliceBlockDevice::new(
+        Config {
+            block_size: 512,
+            block_count: image.len() / 512,
+        },
+        image,
+    )?;
+    let options = Options {
+        geometry: Geometry {
+            read_size: 16,
+            prog_size: 16,
+            cache_size: 64,
+        },
+        disk_version: 0,
+        limits: Limits::default(),
+    };
+    migration_no_alloc::migrate(&mut dev, options, &mut [0; 64], &mut [0; 64], &mut scratch)
+}
+
+fn verify_migrated_v1(image: &mut [u8]) {
+    let geometry = Geometry {
+        read_size: 16,
+        prog_size: 16,
+        cache_size: 64,
+    };
+    let options = Options {
+        geometry,
+        disk_version: 0,
+        limits: Limits::default(),
+    };
+    let mut dev = SliceBlockDevice::new(
+        Config {
+            block_size: 512,
+            block_count: 16,
+        },
+        image,
+    )
+    .unwrap();
+    let mut read = [0; 64];
+    let mounted = lifecycle::mount(&mut dev, options, &mut read, &mut [0; 64]).unwrap();
+    let ns = Namespace {
+        root: mounted.root.pair,
+        disk_version: mounted.superblock.version,
+        global: Some(mounted.global_state),
+    };
+    let mut io = BlockIo::new(mounted.unmount(), geometry).unwrap();
+    let mut cache = Cache::new(&mut read);
+    for (path, expected) in [
+        (b"alpha".as_slice(), b"v1-data".as_slice()),
+        (b"dir/nested".as_slice(), b"nested".as_slice()),
+    ] {
+        let entry = ns.resolve(&mut io, &mut cache, path, &mut 0).unwrap();
+        let parent = entry.parent.unwrap();
+        let file = File::open(&mut io, &mut cache, &parent, ns.global, entry.id).unwrap();
+        let mut data = [0; 16];
+        let len = file
+            .read_at(&mut io, &mut cache, &parent, 0, &mut data)
+            .unwrap();
+        assert_eq!(&data[..len], expected);
+    }
+}
+
+#[test]
+fn migration_without_allocation_interoperates_with_c_no_malloc() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    fn oracle(path: &std::ffi::OsStr, command: &str, image: &[u8]) -> Vec<u8> {
+        let mut child = Command::new(path)
+            .arg(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(image).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "C {command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+    let original = *include_bytes!("c_v1_7_2.img");
+    let mut image = original;
+    migrate_v1_with_workspace(&mut image, None).unwrap();
+    verify_migrated_v1(&mut image);
+    if let Some(path) = std::env::var_os("LFS_C_V1_MIGRATION_NOALLOC_ORACLE") {
+        oracle(&path, "check", &image);
+        let mut c_image = oracle(&path, "migrate", &original);
+        verify_migrated_v1(&mut c_image);
+        oracle(&path, "check", &c_image);
+    }
+}
+
+#[test]
+fn migration_rejects_each_short_workspace_before_writing() {
+    let original = *include_bytes!("c_v1_7_2.img");
+    for short in 0..6 {
+        let mut image = original;
+        assert_eq!(
+            migrate_v1_with_workspace(&mut image, Some(short)),
+            Err(Error::NoMemory),
+            "workspace {short}"
+        );
+        assert_eq!(image, original, "workspace {short} wrote to the device");
+    }
+}
+
+#[test]
+fn migration_without_allocation_respects_filesystem_size() {
+    let mut image = [0xa5; 20 * 512];
+    image[..16 * 512].copy_from_slice(include_bytes!("c_v1_7_2.img"));
+    migrate_v1_with_workspace(&mut image, None).unwrap();
+    assert!(image[16 * 512..].iter().all(|&byte| byte == 0xa5));
+    verify_migrated_v1(&mut image[..16 * 512]);
+}
