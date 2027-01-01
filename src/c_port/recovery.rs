@@ -138,6 +138,7 @@ fn find_orphan<D: BlockDevice>(
     cache: &mut Cache<'_>,
     version: u32,
     replacement: Option<PairReplacement>,
+    allow_identical_parents: bool,
 ) -> Result<Option<OrphanRepair>> {
     let mut pair = [0, 1];
     let mut predecessor: Option<Directory> = None;
@@ -170,7 +171,6 @@ fn find_orphan<D: BlockDevice>(
             return Err(Error::Corrupt);
         }
 
-        let mut parent_count = 0;
         let mut parent_pair = None;
         let mut scan = [0, 1];
         for _ in 0..blocks {
@@ -234,7 +234,11 @@ fn find_orphan<D: BlockDevice>(
                 ];
                 reference_head(io, cache, reference, version, replacement)?;
                 if overlaps(reference, dir.pair) {
-                    parent_count += 1;
+                    if let Some(previous) = parent_pair {
+                        if !allow_identical_parents || !same_pair(previous, reference) {
+                            return Err(Error::Unsupported);
+                        }
+                    }
                     parent_pair = Some(reference);
                 }
             }
@@ -245,9 +249,6 @@ fn find_orphan<D: BlockDevice>(
         }
         if let Some(pred) = predecessor {
             if !pred.split {
-                if parent_count > 1 {
-                    return Err(Error::Unsupported);
-                }
                 if let Some(reference) = parent_pair {
                     if !same_pair(reference, dir.pair) && half.is_none() {
                         half = Some(OrphanRepair::Half(
@@ -261,7 +262,7 @@ fn find_orphan<D: BlockDevice>(
                 } else if orphan.is_none() {
                     orphan = Some(OrphanRepair::Full(pred, dir));
                 }
-            } else if parent_count != 0 {
+            } else if parent_pair.is_some() {
                 return Err(Error::Unsupported);
             }
         }
@@ -280,7 +281,7 @@ pub(super) fn validate_relocation_topology<D: BlockDevice>(
     if version != 0x0002_0001 {
         return Err(Error::Unsupported);
     }
-    match find_orphan(io, cache, version, None)? {
+    match find_orphan(io, cache, version, None, false)? {
         None => Ok(()),
         Some(_) => Err(Error::Unsupported),
     }
@@ -319,7 +320,7 @@ pub fn recover_orphans<D: BlockDevice>(
         let mut io = BlockIo::new(device, options.geometry)?;
         let mut rcache = Cache::new(read);
         let mut pcache = Cache::new(prog);
-        let orphan = find_orphan(&mut io, &mut rcache, options.disk_version, None)?;
+        let orphan = find_orphan(&mut io, &mut rcache, options.disk_version, None, true)?;
         let config = FileConfig {
             disk_version: options.disk_version,
             file_max: limits.file_max,
@@ -335,6 +336,7 @@ pub fn recover_orphans<D: BlockDevice>(
                 &mut rcache,
                 options.disk_version,
                 Some(replacement),
+                true,
             )?;
             let before = chain_state(&mut io, &mut rcache, options.disk_version, None)?;
             let after = chain_state(
