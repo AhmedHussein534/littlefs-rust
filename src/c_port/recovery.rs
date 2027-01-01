@@ -288,6 +288,7 @@ pub fn recover_orphans<D: BlockDevice>(
             name_max: limits.name_max,
             inline_max: 0,
             metadata_max: None,
+            block_cycles: -1,
         };
         if let Some(OrphanRepair::Half(pred, replacement)) = orphan {
             let old = metadata::fetch(
@@ -461,6 +462,7 @@ pub fn recover_move<D: BlockDevice>(
                 name_max: mounted_limits.name_max,
                 inline_max: 0,
                 metadata_max: None,
+                block_cycles: -1,
             },
             0,
             Some(RecoveryCompaction {
@@ -548,6 +550,7 @@ pub fn upgrade_superblock<D: BlockDevice>(
             name_max: limits.name_max,
             inline_max: 0,
             metadata_max: None,
+            block_cycles: -1,
         },
         0,
         Some(RecoveryCompaction {

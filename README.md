@@ -93,15 +93,37 @@ The new half is committed before the predecessor is changed; after any error
 discard caches and remount before reclaiming blocks. It does not update parent
 references, track handles, retry bad blocks, or perform wear leveling.
 
+`file::relocate_child_in_parent_tail` handles the bounded case where a child
+has exactly two references: a parent entry and that same parent's soft tail.
+It commits the replacement first, then updates both references atomically in
+one parent append. The caller must validate uniqueness, reserve the replacement
+and exclude handles and writers; the operation fails closed if the parent
+needs compaction. After an error, remount before reclaiming blocks. Separate
+parent and predecessor pairs still require unsupported half-orphan recovery.
+
+`FileConfig::block_cycles` supplies the littlefs metadata wear interval;
+`metadata_relocation_due` reports the v2.9 revision trigger (excluding the
+fixed superblock pair). Same-pair compaction and split fail with `Unsupported`
+when relocation is due; automatic reference-safe relocation is not implemented.
+Negative intervals disable the trigger and zero is invalid. The lifecycle-only
+admin and recovery APIs do not expose this setting and currently disable it.
+
+`open_files::Registry::metadata_transaction` applies an explicit ordered
+insert/remove/split/relocate identity plan after a successful callback and
+poisons the registry on callback failure or panic. Callers must supply every
+effect; this does not derive plans, support cross-pair renames, or relax the
+underlying operations' existing handle and inline-cache safety restrictions.
+
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
 moves reject operations that would empty a split segment. Directory creation
-requires an unsplit parent. Empty directory removal is supported only when its
+supports an unsplit parent or the last segment of a split parent; earlier
+segments remain guarded. Empty directory removal is supported only when its
 parent directly precedes it in the metadata tail and the child has no global
 state share, so unlink and tail update fit in one atomic commit. Directory
-replacement and cross-pair directory moves remain guarded. Cross-pair file
-rename returns the modified destination segment and uses littlefs move state;
+replacement and cross-pair directory moves are supported with restrictions.
+Cross-pair rename returns the modified destination segment and uses littlefs move state;
 after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
