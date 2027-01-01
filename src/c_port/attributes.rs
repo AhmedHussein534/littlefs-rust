@@ -68,7 +68,7 @@ fn validate_entry<D: BlockDevice>(
     Err(Error::NotFound)
 }
 
-fn read_attribute<D: BlockDevice>(
+pub(super) fn read_attribute<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     rcache: &mut Cache<'_>,
     directory: &Directory,
@@ -434,6 +434,7 @@ fn mutate<D: BlockDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::c_port::file_handle::{FileHandle, HandleTracker, OpenFlags};
     use crate::{MemoryBlockDevice, c_port::Geometry, types::Config};
     use alloc::vec;
 
@@ -873,8 +874,235 @@ mod tests {
     }
 
     #[test]
+    fn stateful_attributes_create_load_and_resync() {
+        fixture(|io, pcache, rcache, mut dir, config| {
+            let mut tracker = HandleTracker::new();
+            let mut scratch = [0; 128];
+            let mut contents = [0; 256];
+            {
+                let mut value = *b"new";
+                let mut attrs = [OpenAttribute {
+                    kind: 7,
+                    buffer: &mut value,
+                }];
+                let mut handle = FileHandle::open_with_attributes(
+                    &mut tracker,
+                    io,
+                    pcache,
+                    rcache,
+                    &mut dir,
+                    GlobalState::default(),
+                    b"b",
+                    OpenFlags::RDWR | OpenFlags::CREATE,
+                    &mut contents,
+                    &mut attrs,
+                    ATTR_MAX,
+                    &mut scratch,
+                    config,
+                    0,
+                    || Err(Error::NoSpace),
+                )
+                .unwrap();
+                assert_eq!(handle.attribute_buffer_mut(0).unwrap(), b"new");
+                handle.write(b"hello").unwrap();
+                handle
+                    .sync(io, pcache, rcache, &mut scratch, 0, || Err(Error::NoSpace))
+                    .unwrap();
+                handle
+                    .attribute_buffer_mut(0)
+                    .unwrap()
+                    .copy_from_slice(b"two");
+                handle
+                    .sync(io, pcache, rcache, &mut scratch, 0, || Err(Error::NoSpace))
+                    .unwrap();
+                let persisted =
+                    metadata::fetch(io, rcache, [0, 1], config.disk_version, &mut 0).unwrap();
+                let mut out = [0; 3];
+                get(io, rcache, &persisted, None, 1, 7, ATTR_MAX, &mut out).unwrap();
+                assert_eq!(&out, b"new");
+                handle.write(b"!").unwrap();
+                handle
+                    .close(io, pcache, rcache, &mut scratch, 0, || Err(Error::NoSpace))
+                    .unwrap();
+                let mut handle = FileHandle::open_with_attributes(
+                    &mut tracker,
+                    io,
+                    pcache,
+                    rcache,
+                    &mut dir,
+                    GlobalState::default(),
+                    b"b",
+                    OpenFlags::RDWR,
+                    &mut contents,
+                    &mut attrs,
+                    ATTR_MAX,
+                    &mut scratch,
+                    config,
+                    0,
+                    || Err(Error::NoSpace),
+                )
+                .unwrap();
+                assert_eq!(handle.attribute_buffer_mut(0).unwrap(), b"two");
+                handle
+                    .close(io, pcache, rcache, &mut scratch, 0, || Err(Error::NoSpace))
+                    .unwrap();
+            }
+            {
+                let mut value = [0xff; 5];
+                let mut missing = [9; 2];
+                let mut attrs = [
+                    OpenAttribute {
+                        kind: 7,
+                        buffer: &mut value,
+                    },
+                    OpenAttribute {
+                        kind: 8,
+                        buffer: &mut missing,
+                    },
+                ];
+                let mut handle = FileHandle::open_with_attributes(
+                    &mut tracker,
+                    io,
+                    pcache,
+                    rcache,
+                    &mut dir,
+                    GlobalState::default(),
+                    b"b",
+                    OpenFlags::RDONLY,
+                    &mut contents,
+                    &mut attrs,
+                    1,
+                    &mut scratch,
+                    config,
+                    0,
+                    || Err(Error::NoSpace),
+                )
+                .unwrap();
+                assert_eq!(handle.attribute_buffer_mut(0).unwrap(), b"two\0\0");
+                assert_eq!(handle.attribute_buffer_mut(1).unwrap(), &[9; 2]);
+                let mut data = [0; 6];
+                assert_eq!(handle.read(&mut data), Ok(6));
+                assert_eq!(&data, b"hello!");
+                handle
+                    .close(io, pcache, rcache, &mut scratch, 0, || Err(Error::NoSpace))
+                    .unwrap();
+            }
+            {
+                let mut value = *b"xyz";
+                let mut attrs = [OpenAttribute {
+                    kind: 7,
+                    buffer: &mut value,
+                }];
+                let mut handle = FileHandle::open_with_attributes(
+                    &mut tracker,
+                    io,
+                    pcache,
+                    rcache,
+                    &mut dir,
+                    GlobalState::default(),
+                    b"b",
+                    OpenFlags::WRONLY,
+                    &mut contents,
+                    &mut attrs,
+                    ATTR_MAX,
+                    &mut scratch,
+                    config,
+                    0,
+                    || Err(Error::NoSpace),
+                )
+                .unwrap();
+                assert_eq!(handle.attribute_buffer_mut(0).unwrap(), b"xyz");
+                handle
+                    .close(io, pcache, rcache, &mut scratch, 0, || Err(Error::NoSpace))
+                    .unwrap();
+            }
+            let mut out = [0; 3];
+            get(io, rcache, &dir, None, 1, 7, ATTR_MAX, &mut out).unwrap();
+            assert_eq!(&out, b"xyz");
+            assert!(!tracker.is_poisoned());
+        });
+    }
+
+    #[test]
+    fn stateful_attributes_failed_open_and_stale_directory_are_safe() {
+        fixture(|io, pcache, rcache, mut dir, config| {
+            let mut tracker = HandleTracker::new();
+            let mut scratch = [0; 128];
+            let mut contents = [0; 32];
+            {
+                let mut value = [1; 3];
+                let mut attrs = [OpenAttribute {
+                    kind: 7,
+                    buffer: &mut value,
+                }];
+                assert!(matches!(
+                    FileHandle::open_with_attributes(
+                        &mut tracker,
+                        io,
+                        pcache,
+                        rcache,
+                        &mut dir,
+                        GlobalState::default(),
+                        b"b",
+                        OpenFlags::WRONLY | OpenFlags::CREATE,
+                        &mut contents,
+                        &mut attrs,
+                        2,
+                        &mut scratch,
+                        config,
+                        0,
+                        || Err(Error::NoSpace),
+                    ),
+                    Err(Error::NoSpace)
+                ));
+            }
+            assert!(!tracker.is_poisoned());
+            assert!(File::open(io, rcache, &dir, None, 1).is_ok());
+            assert_eq!(
+                get(io, rcache, &dir, None, 1, 7, ATTR_MAX, &mut [0; 3]),
+                Err(Error::NoAttribute)
+            );
+            let snapshot = dir;
+            {
+                let mut value = [1; 3];
+                let mut attrs = [OpenAttribute {
+                    kind: 7,
+                    buffer: &mut value,
+                }];
+                let mut handle = FileHandle::open_with_attributes(
+                    &mut tracker,
+                    io,
+                    pcache,
+                    rcache,
+                    &mut dir,
+                    GlobalState::default(),
+                    b"b",
+                    OpenFlags::WRONLY,
+                    &mut contents,
+                    &mut attrs,
+                    ATTR_MAX,
+                    &mut scratch,
+                    config,
+                    0,
+                    || Err(Error::NoSpace),
+                )
+                .unwrap();
+                set(
+                    io, pcache, rcache, &snapshot, None, 0, 4, b"x", ATTR_MAX, config, 0,
+                )
+                .unwrap();
+                assert_eq!(
+                    handle.sync(io, pcache, rcache, &mut scratch, 0, || Err(Error::NoSpace)),
+                    Err(Error::Unsupported)
+                );
+            }
+            assert!(tracker.is_poisoned());
+        });
+    }
+
+    #[test]
     fn writable_open_interrupted_commit_never_mixes_data_and_attributes() {
-        for compact in [false, true] {
+        for (compact, stateful) in [(false, false), (true, false), (false, true), (true, true)] {
             fixture(|io, pcache, rcache, dir, config| {
                 let mut dir = set(
                     io, pcache, rcache, &dir, None, 0, 9, b"old", ATTR_MAX, config, 0,
@@ -934,40 +1162,85 @@ mod tests {
                                 buffer: &mut second,
                             },
                         ];
-                        let mut handle = open_writable(
-                            &mut io, &mut r, &dir, None, 0, &mut attrs, ATTR_MAX, false,
-                        )
-                        .unwrap();
                         let mut scratch = [0; 128];
                         let mut next = 2;
-                        let result = handle.replace(
-                            &mut io,
-                            &mut p,
-                            &mut r,
-                            &[42; 300],
-                            &mut scratch,
-                            config,
-                            0,
-                            || {
-                                let block = next;
-                                next += 1;
-                                Ok(block)
-                            },
-                        );
+                        let result = if stateful {
+                            let mut tracker = HandleTracker::new();
+                            let mut directory = dir;
+                            let mut contents = [0; 300];
+                            let mut handle = FileHandle::open_with_attributes(
+                                &mut tracker,
+                                &mut io,
+                                &mut p,
+                                &mut r,
+                                &mut directory,
+                                GlobalState::default(),
+                                b"a",
+                                OpenFlags::WRONLY | OpenFlags::TRUNC,
+                                &mut contents,
+                                &mut attrs,
+                                ATTR_MAX,
+                                &mut scratch,
+                                config,
+                                0,
+                                || Err(Error::NoSpace),
+                            )
+                            .unwrap();
+                            handle.write(&[42; 300]).unwrap();
+                            let result =
+                                handle.sync(&mut io, &mut p, &mut r, &mut scratch, 0, || {
+                                    let block = next;
+                                    next += 1;
+                                    Ok(block)
+                                });
+                            if result.is_err() {
+                                assert_eq!(
+                                    handle.sync(&mut io, &mut p, &mut r, &mut scratch, 0, || Err(
+                                        Error::NoSpace
+                                    ),),
+                                    Err(Error::Unsupported)
+                                );
+                            }
+                            drop(handle);
+                            assert_eq!(tracker.is_poisoned(), result.is_err());
+                            result
+                        } else {
+                            let mut handle = open_writable(
+                                &mut io, &mut r, &dir, None, 0, &mut attrs, ATTR_MAX, false,
+                            )
+                            .unwrap();
+                            let result = handle.replace(
+                                &mut io,
+                                &mut p,
+                                &mut r,
+                                &[42; 300],
+                                &mut scratch,
+                                config,
+                                0,
+                                || {
+                                    let block = next;
+                                    next += 1;
+                                    Ok(block)
+                                },
+                            );
+                            if result.is_err() {
+                                assert_eq!(
+                                    handle.sync(
+                                        &mut io,
+                                        &mut p,
+                                        &mut r,
+                                        &mut scratch,
+                                        config,
+                                        0,
+                                        || Err(Error::NoSpace)
+                                    ),
+                                    Err(Error::Unsupported)
+                                );
+                            }
+                            result
+                        };
                         if cut.is_some() {
                             assert_eq!(result, Err(Error::Io));
-                            assert_eq!(
-                                handle.sync(
-                                    &mut io,
-                                    &mut p,
-                                    &mut r,
-                                    &mut scratch,
-                                    config,
-                                    0,
-                                    || Err(Error::NoSpace)
-                                ),
-                                Err(Error::Unsupported)
-                            );
                         } else {
                             result.unwrap();
                         }

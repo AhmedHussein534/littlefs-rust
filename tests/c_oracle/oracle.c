@@ -211,6 +211,20 @@ int main(int argc, char **argv) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;
             if (lfs_file_write(&lfs, &file, data, (lfs_size_t)n) != (lfs_ssize_t)n) return 8;
             if (lfs_file_close(&lfs, &file) < 0) return 9;
+        } else if (!strcmp(argv[1], "attr-handles")) {
+            unsigned char value[3] = {'o', 'n', 'e'};
+            struct lfs_attr attrs[] = {{.type = 7, .buffer = value, .size = sizeof(value)}};
+            struct lfs_file_config file_config = {.attrs = attrs, .attr_count = 1};
+            if (lfs_file_opencfg(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_CREAT, &file_config) < 0) return 16;
+            if (lfs_file_write(&lfs, &file, "abc", 3) != 3 || lfs_file_sync(&lfs, &file) < 0) return 17;
+            memcpy(value, "two", 3);
+            if (lfs_file_sync(&lfs, &file) < 0) return 18;
+            unsigned char check[3];
+            if (lfs_getattr(&lfs, argv[2], 7, check, sizeof(check)) != 3 || memcmp(check, "one", 3)) return 19;
+            if (lfs_file_write(&lfs, &file, "d", 1) != 1 || lfs_file_close(&lfs, &file) < 0) return 20;
+            memset(value, 0, sizeof(value));
+            if (lfs_file_opencfg(&lfs, &file, argv[2], LFS_O_RDWR, &file_config) < 0) return 21;
+            if (memcmp(value, "two", 3) || lfs_file_close(&lfs, &file) < 0) return 22;
         } else if (!strcmp(argv[1], "handles")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_CREAT) < 0) return 16;
             if (lfs_file_write(&lfs, &file, "abc", 3) != 3) return 17;

@@ -8,6 +8,7 @@
 use super::{
     BlockIo, Cache,
     allocator::BlockAllocator,
+    attributes::{self, OpenAttribute},
     file::{File, FileConfig, validate_name},
     metadata::{self, Directory, GlobalState},
 };
@@ -90,10 +91,11 @@ pub enum SeekFrom {
 /// Other directory snapshots and low-level mutation APIs must not be used
 /// concurrently. Dirty drop does not sync; it poisons the tracker.
 #[must_use = "call close to publish buffered changes"]
-pub struct FileHandle<'a> {
+pub struct FileHandle<'a, 'b> {
     tracker: &'a mut HandleTracker,
     directory: &'a mut Directory,
     buffer: &'a mut [u8],
+    attrs: Option<&'a mut [OpenAttribute<'b>]>,
     file: File,
     flags: OpenFlags,
     config: FileConfig,
@@ -102,7 +104,7 @@ pub struct FileHandle<'a> {
     dirty: bool,
 }
 
-impl<'a> FileHandle<'a> {
+impl<'a, 'b> FileHandle<'a, 'b> {
     /// Open a single name in an unsplit directory. `global` must be the
     /// complete normalized mount-time state, not an individual pair's share.
     /// The caller must additionally ensure mount/recovery and allocator safety,
@@ -117,6 +119,71 @@ impl<'a> FileHandle<'a> {
         name: &[u8],
         flags: OpenFlags,
         buffer: &'a mut [u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<Self> {
+        Self::open_inner(
+            tracker, io, pcache, rcache, directory, global, name, flags, buffer, None, 0, scratch,
+            config, seed, allocate,
+        )
+    }
+
+    /// Opens with caller-owned attribute buffers retained until close or drop.
+    /// Readable opens load existing attributes; writable opens publish all
+    /// attributes on the next dirty sync. `attr_max` is the mounted limit.
+    pub fn open_with_attributes<D: BlockDevice>(
+        tracker: &'a mut HandleTracker,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &'a mut Directory,
+        global: GlobalState,
+        name: &[u8],
+        flags: OpenFlags,
+        buffer: &'a mut [u8],
+        attrs: &'a mut [OpenAttribute<'b>],
+        attr_max: usize,
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<Self> {
+        if attr_max > attributes::ATTR_MAX {
+            return Err(Error::InvalidConfig);
+        }
+        Self::open_inner(
+            tracker,
+            io,
+            pcache,
+            rcache,
+            directory,
+            global,
+            name,
+            flags,
+            buffer,
+            Some(attrs),
+            attr_max,
+            scratch,
+            config,
+            seed,
+            allocate,
+        )
+    }
+
+    fn open_inner<D: BlockDevice>(
+        tracker: &'a mut HandleTracker,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &'a mut Directory,
+        global: GlobalState,
+        name: &[u8],
+        flags: OpenFlags,
+        buffer: &'a mut [u8],
+        mut attrs: Option<&'a mut [OpenAttribute<'b>]>,
+        attr_max: usize,
         scratch: &mut [u8],
         config: FileConfig,
         seed: u32,
@@ -166,6 +233,27 @@ impl<'a> FileHandle<'a> {
             }
         };
         let trunc = flags.contains(OpenFlags::TRUNC);
+        if let Some(attrs) = attrs.as_deref_mut() {
+            for attr in attrs {
+                if flags.readable() {
+                    match attributes::read_attribute(
+                        io,
+                        rcache,
+                        directory,
+                        Some(global),
+                        file.id(),
+                        attr.kind,
+                        attr.buffer,
+                    ) {
+                        Ok(_) | Err(Error::NoAttribute) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                if flags.writable() && attr.buffer.len() > attr_max {
+                    return Err(Error::NoSpace);
+                }
+            }
+        }
         let len = if trunc { 0 } else { file.size() as usize };
         if len > config.file_max as usize {
             return Err(Error::FileTooLarge);
@@ -180,12 +268,13 @@ impl<'a> FileHandle<'a> {
             tracker,
             directory,
             buffer,
+            dirty: trunc || (flags.writable() && attrs.as_ref().is_some_and(|a| !a.is_empty())),
+            attrs,
             file,
             flags,
             config,
             len,
             pos: 0,
-            dirty: trunc,
         })
     }
 
@@ -198,6 +287,14 @@ impl<'a> FileHandle<'a> {
     }
     pub fn size(&self) -> u32 {
         self.len as u32
+    }
+
+    /// Editing an attribute after sync does not itself dirty the file.
+    pub fn attribute_buffer_mut(&mut self, index: usize) -> Option<&mut [u8]> {
+        self.attrs
+            .as_deref_mut()?
+            .get_mut(index)
+            .map(|a| &mut *a.buffer)
     }
 
     pub fn seek(&mut self, offset: i32, whence: SeekFrom) -> Result<u32> {
@@ -285,7 +382,7 @@ impl<'a> FileHandle<'a> {
         rcache: &mut Cache<'_>,
         scratch: &mut [u8],
         seed: u32,
-        allocate: impl BlockAllocator<D>,
+        mut allocate: impl BlockAllocator<D>,
     ) -> Result<()> {
         if self.tracker.poisoned {
             return Err(Error::Unsupported);
@@ -293,17 +390,40 @@ impl<'a> FileHandle<'a> {
         if !self.dirty {
             return Ok(());
         }
-        match self.file.replace(
-            io,
-            pcache,
-            rcache,
-            self.directory,
-            &self.buffer[..self.len],
-            scratch,
-            self.config,
-            seed,
-            allocate,
-        ) {
+        let result = (|| {
+            if self.attrs.is_some() {
+                rcache.drop_contents();
+                let mut current_seed = seed;
+                let current = metadata::fetch(
+                    io,
+                    rcache,
+                    self.directory.pair,
+                    self.config.disk_version,
+                    &mut current_seed,
+                )?;
+                if current != *self.directory {
+                    return Err(Error::Unsupported);
+                }
+            }
+            self.file.rewrite(
+                io,
+                pcache,
+                rcache,
+                self.directory,
+                self.len,
+                scratch,
+                self.config,
+                seed,
+                self.attrs.as_deref().unwrap_or(&[]),
+                |_, _, offset, out| {
+                    let end = offset.checked_add(out.len()).ok_or(Error::NoSpace)?;
+                    out.copy_from_slice(self.buffer.get(offset..end).ok_or(Error::Corrupt)?);
+                    Ok(())
+                },
+                &mut allocate,
+            )
+        })();
+        match result {
             Ok((directory, file)) => {
                 *self.directory = directory;
                 self.file = file;
@@ -330,7 +450,7 @@ impl<'a> FileHandle<'a> {
     }
 }
 
-impl Drop for FileHandle<'_> {
+impl Drop for FileHandle<'_, '_> {
     fn drop(&mut self) {
         if self.dirty {
             self.tracker.poisoned = true;
