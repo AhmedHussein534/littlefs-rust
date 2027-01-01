@@ -473,9 +473,96 @@ fn mounted_incremental_append_is_c_readable_at_all_interruption_points() {
     }
 }
 
+fn create_append_transaction(device: &mut RecoveryCut, data: &[u8]) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mounted = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        179,
+    )?;
+    let mut cache = [0; 128];
+    let mut file = mounted.open_append_file(
+        b"/record",
+        OpenFlags::RDWR | OpenFlags::APPEND | OpenFlags::CREATE,
+        &mut cache,
+    )?;
+    let mut reserved = [0; 16];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    mounted.write_append_file::<2>(
+        &mut file,
+        data,
+        &mut RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        },
+    )?;
+    mounted.close_append_file(&mut file)?;
+    mounted.try_unmount().ok().expect("handle closed");
+    Ok(())
+}
+
+#[test]
+fn mounted_append_create_survives_interruptions() {
+    let image = c_format();
+    let data = [0xa7; 700];
+    let mut complete = RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    create_append_transaction(&mut complete, &data).unwrap();
+    assert_eq!(c_read(complete.device.as_bytes()), data);
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert!(
+                create_append_transaction(&mut failed, &data).is_err(),
+                "cut {cut}"
+            );
+            let image = failed.device.as_bytes();
+            if oracle("exists", Some("record"), image, &[]) != [0] {
+                let recovered = c_read(image);
+                assert!(
+                    recovered.is_empty() || recovered == data,
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn mounted_incremental_append_starts_empty_and_follows_rename() {
-    let image = c_write(&c_format(), &[]);
+    let image = c_format();
     let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
     let options = littlefs_rust::c_port::config::Options {
         geometry: GEOMETRY,
@@ -507,8 +594,21 @@ fn mounted_incremental_append_starts_empty_and_follows_rename() {
     .unwrap();
     let mut cache = [0; 128];
     let mut file = mounted
-        .open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)
+        .open_append_file(
+            b"/record",
+            OpenFlags::RDWR | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::EXCL,
+            &mut cache,
+        )
         .unwrap();
+    let mut second_cache = [0; 128];
+    assert!(matches!(
+        mounted.open_append_file(
+            b"/record",
+            OpenFlags::RDWR | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::EXCL,
+            &mut second_cache,
+        ),
+        Err(Error::AlreadyExists)
+    ));
     let data = [0x73; 1100];
     let mut reserved = [0; 16];
     let mut bitmap = [0; 8];

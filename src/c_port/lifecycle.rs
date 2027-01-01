@@ -1285,7 +1285,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 /// Operations use the mount explicitly. New blocks remain reserved until sync,
 /// and the source chain remains pinned while the handle is open. The caller
 /// must close every handle and use only tracked metadata mutations. Nonempty
-/// inline files, in-place writes, truncate, create and configured attributes
+/// inline files, in-place writes, truncate and configured attributes
 /// are not supported by this restricted handle.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
@@ -1328,7 +1328,8 @@ impl AppendManagedFile {
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
-    /// Open an existing CTZ or empty inline file as an append-only snapshot.
+    /// Open or create a CTZ or empty inline file as an append-only snapshot.
+    /// Creating an entry retains tracked namespace split/relocation restrictions.
     pub fn open_append_file(
         &mut self,
         path: &[u8],
@@ -1340,9 +1341,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::Unsupported);
         }
         if flags.0 & 3 == 0
-            || flags.0 & !0x803 != 0
+            || flags.0 & !0xb03 != 0
             || (flags.writable() && !flags.contains(OpenFlags::APPEND))
-            || (!flags.writable() && flags.contains(OpenFlags::APPEND))
+            || (!flags.writable() && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::APPEND.0) != 0)
         {
             return Err(Error::Unsupported);
         }
@@ -1351,6 +1352,34 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         }
         if flags.writable() {
             self.prepare_write()?;
+        }
+        if flags.contains(OpenFlags::CREATE) {
+            match self.managed.stat(path) {
+                Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
+                Ok(_) => {}
+                Err(Error::NotFound) => {
+                    let namespace = self.managed.namespace()?;
+                    let config = self.managed.config.file;
+                    let mut seed = self.managed.mounted.seed;
+                    self.with_write(|io, rcache, pcache, _, registry| {
+                        super::mutation::create_tracked(
+                            registry,
+                            &namespace,
+                            io,
+                            pcache,
+                            rcache,
+                            path,
+                            &[],
+                            &mut [],
+                            config,
+                            &mut seed,
+                            || Err(Error::NoSpace),
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let max = self.managed.config.file.file_max;
         let file = self.managed.open_file(path)?;
