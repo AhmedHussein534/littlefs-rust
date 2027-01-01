@@ -1493,7 +1493,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 config,
                 io.device.config().block_size,
             )?;
-            let relocate = compact && config.metadata_relocation_due(&directory)?;
+            let prepare = compact && !directory.pair.contains(&0) && !directory.pair.contains(&1);
             let expand = compact
                 && super::allocator::root_expansion_due::<N, _>(
                     io,
@@ -1516,7 +1516,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     registry,
                     &mut traversal,
                 )?;
-            } else if relocate {
+            } else if prepare {
                 super::allocator::compact_directory_discovering::<N, _>(
                     io,
                     pcache,
@@ -1560,7 +1560,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 )?;
                 Ok(())
             };
-            if relocate || expand {
+            if prepare || expand {
                 registry.metadata_transaction(&[], finish)
             } else {
                 finish(registry)
@@ -2093,9 +2093,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     config,
                     io.device.config().block_size,
                 )?;
-                let relocate = compact && config.metadata_relocation_due(&directory)?;
                 let fixed_root = directory.pair == [0, 1] || directory.pair == [1, 0];
-                if compact && (relocate || (fixed_root && config.block_cycles > 0)) {
+                if compact && (!fixed_root || config.block_cycles > 0) {
                     use super::allocator::{RegisteredTraversalScratch, TraversalPair};
                     fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
                         let mut result = alloc::vec::Vec::new();
@@ -2132,7 +2131,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                             registry,
                             &mut traversal,
                         )?;
-                    } else if relocate {
+                    } else if !fixed_root {
                         super::allocator::compact_directory_discovering::<64, _>(
                             io,
                             pcache,
