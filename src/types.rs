@@ -26,7 +26,7 @@ pub struct Config {
 impl Config {
     pub const DEFAULT_CACHE_SIZE: usize = 256;
 
-    #[cfg(any(feature = "std", test))]
+    #[cfg(feature = "std")]
     pub(crate) fn cache_size(self) -> usize {
         core::cmp::min(self.block_size, Self::DEFAULT_CACHE_SIZE)
     }

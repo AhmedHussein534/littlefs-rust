@@ -934,6 +934,87 @@ mod tests {
     }
 
     #[test]
+    fn resolved_limits_are_applied_to_file_mutations() {
+        use crate::c_port::config::{DISABLED, Options};
+
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 8,
+        };
+        let image = empty_root_image(cfg);
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &image).unwrap();
+        let options = Options {
+            geometry: geometry(),
+            lookahead_size: 1,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 3,
+            file_max: 2,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: DISABLED,
+            disk_version: 0,
+        };
+        let resolved = options.resolve(cfg).unwrap();
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut bitmap = [0; 1];
+        let (mut rcache, mut pcache, _) = resolved
+            .buffers(&mut read, &mut program, &mut bitmap, 0)
+            .unwrap();
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut seed = 0;
+        let directory =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let mut scratch = [0; 128];
+        let mut allocate = || Ok(2);
+        assert_eq!(
+            File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                b"long",
+                b"x",
+                &mut scratch,
+                resolved.file,
+                seed,
+                &mut allocate
+            ),
+            Err(Error::NameTooLong)
+        );
+        assert_eq!(
+            File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &directory,
+                b"ok",
+                b"big",
+                &mut scratch,
+                resolved.file,
+                seed,
+                &mut allocate
+            ),
+            Err(Error::FileTooLarge)
+        );
+        let (_, file) = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"ok",
+            b"hi",
+            &mut scratch,
+            resolved.file,
+            seed,
+            &mut allocate,
+        )
+        .unwrap();
+        assert!(!file.is_inline());
+    }
+
+    #[test]
     fn creates_reads_replaces_appends_patches_truncates_and_removes() {
         let cfg = DeviceConfig {
             block_size: 512,
