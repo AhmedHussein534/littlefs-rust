@@ -469,10 +469,11 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
     /// order, including all changes hidden inside the callback. The callback
     /// may reserve allocations but must not register, detach, or directly
     /// change file identities. This method does not derive events from
-    /// mutations. Existing mutation safety requirements remain in force. A
-    /// tracked mutation may retain open files only if they are independently
-    /// buffered and re-resolve metadata through their registry identities;
-    /// there must be no other file handles, directory cursors or writers.
+    /// mutations. Existing mutation safety requirements remain in force.
+    /// Open files must re-resolve metadata through their registry identities,
+    /// and either be independently buffered or have flushed CTZ snapshots
+    /// whose source chains and all unpublished blocks are registered. No
+    /// unregistered handles, directory cursors or external writers may exist.
     ///
     /// Invalid plans fail before the callback. Once the callback starts, any
     /// error, panic, or failed fixup poisons the registry; discard it after
