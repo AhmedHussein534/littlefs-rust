@@ -2823,6 +2823,198 @@ fn mounted_attributes_trigger_relocation_and_recover_each_cut() {
     }
 }
 
+fn erred_buffered_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 32];
+    let mut mounted = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        194,
+    )?;
+    let mut cache = [0; 128];
+    let mut buffer = [0; 1200];
+    let mut attrs = [];
+    let mut file = mounted.open_buffered_file(
+        b"/record",
+        OpenFlags::RDWR | OpenFlags::APPEND,
+        &mut buffer,
+        &mut cache,
+        &mut attrs,
+    )?;
+    file.write(&[0xc8; 700])?;
+    let mut scratch = [0; 512];
+    let mut reserved = [0; 32];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    macro_rules! traversal {
+        () => {
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            }
+        };
+    }
+    let result = mounted.sync_buffered_file::<2>(&mut file, &mut scratch, traversal!());
+    if let Err(error) = result {
+        assert_eq!(
+            mounted.sync_buffered_file::<2>(&mut file, &mut scratch, traversal!()),
+            Ok(())
+        );
+        assert_eq!(
+            mounted.close_buffered_file::<2>(&mut file, &mut scratch, traversal!()),
+            Ok(())
+        );
+        assert_eq!(
+            mounted.close_buffered_file::<2>(&mut file, &mut scratch, traversal!()),
+            Err(Error::BadFile)
+        );
+        assert!(mounted.try_unmount().is_err());
+        return Err(error);
+    }
+    mounted.close_buffered_file::<2>(&mut file, &mut scratch, traversal!())?;
+    assert!(mounted.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn errored_buffered_handle_syncs_and_closes_without_publication() {
+    let old = vec![0x31; 400];
+    let image = c_write(&c_format(), &old);
+    let mut expected = old.clone();
+    expected.extend_from_slice(&[0xc8; 700]);
+    let make = |cut, torn| RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: 0,
+        torn,
+    };
+    let mut complete = make(None, false);
+    erred_buffered_transaction(&mut complete).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(erred_buffered_transaction(&mut failed).is_err());
+            let recovered = c_read(failed.device.as_bytes());
+            assert!(
+                recovered == old || recovered == expected,
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
+fn mounted_streaming_relocation_sync<D: BlockDevice>(device: &mut D) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: 1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        184,
+    )?;
+    let mut cache = [0; 128];
+    let mut old_cache = [0; 128];
+    let mut reader = mount.open_append_file(b"/dir/record", OpenFlags::RDONLY, &mut old_cache)?;
+    let mut file = mount.open_append_file(b"/dir/record", OpenFlags::RDWR, &mut cache)?;
+    let mut reserved = [0; 16];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    mount.write_append_file::<4>(&mut file, b"X", &mut scratch)?;
+    mount.sync_append_file(&mut file)?;
+    let mut old = [0; 6];
+    assert_eq!(mount.read_append_file(&mut reader, &mut old)?, 6);
+    assert_eq!(&old, b"nested");
+    mount.close_append_file(&mut file)?;
+    mount.close_append_file(&mut reader)?;
+    mount.try_unmount().ok().expect("handles closed");
+    Ok(())
+}
+
+#[test]
+fn mounted_streaming_relocation_recovers_at_every_cut() {
+    let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let separate = oracle("mkdir", Some("other"), &image, &[]);
+    for image in [image, separate] {
+        let image = mounted_relocation_fixture(image);
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        mounted_streaming_relocation_sync(&mut complete).unwrap();
+        assert_eq!(
+            oracle("read", Some("dir/record"), complete.device.as_bytes(), &[]),
+            b"Xested"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(
+                    mounted_streaming_relocation_sync(&mut failed).is_err(),
+                    "cut {cut}"
+                );
+                let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                let contents = oracle("read", Some("dir/record"), &repaired, &[]);
+                assert!(
+                    contents == b"nested" || contents == b"Xested",
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
+}
+
 fn configured_append_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
     let options = littlefs_rust::c_port::config::Options {
         geometry: GEOMETRY,
