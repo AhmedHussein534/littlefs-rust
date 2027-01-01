@@ -5,11 +5,14 @@
 
 //! Formatting and read-only mounting of littlefs v2 metadata.
 //!
-//! This does not provide filesystem-wide allocation, recovery, or path operations.
+//! Managed mounts retain caller-provided caches and lookahead state, but do
+//! not provide mounted writes, recovery, or open-file tracking.
 
 use super::{
     BlockIo, Cache, Geometry,
+    allocator::Lookahead,
     commit::{Commit, Source},
+    config,
     metadata::{self, Directory, GlobalState, Query},
 };
 use crate::{
@@ -325,5 +328,114 @@ pub fn mount<'a, D: BlockDevice>(
         global_state: global,
         seed,
         needs_superblock_upgrade,
+    })
+}
+
+/// A mounted device with exclusive ownership of caller-provided working
+/// buffers. Only read-only device access is exposed; the retained program
+/// cache and lookahead are not a license to perform mounted writes.
+pub struct Managed<'a, D: BlockDevice> {
+    mounted: Mounted<'a, D>,
+    config: config::Resolved,
+    read: Cache<'a>,
+    _program: Cache<'a>,
+    _lookahead: Lookahead<'a>,
+}
+
+impl<'a, D: BlockDevice> Managed<'a, D> {
+    pub fn superblock(&self) -> Superblock {
+        self.mounted.superblock
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.mounted.limits
+    }
+
+    pub fn root(&self) -> Directory {
+        self.mounted.root
+    }
+
+    pub fn global_state(&self) -> GlobalState {
+        self.mounted.global_state
+    }
+
+    pub fn seed(&self) -> u32 {
+        self.mounted.seed
+    }
+
+    pub fn needs_superblock_upgrade(&self) -> bool {
+        self.mounted.needs_superblock_upgrade
+    }
+
+    /// Resolved configuration, including limits reconciled with the disk.
+    pub fn config(&self) -> &config::Resolved {
+        &self.config
+    }
+
+    /// Run a read operation using the mount's cache and a write-rejecting
+    /// device view. The cache is reset between calls, including after errors,
+    /// because the low-level callback can also use it as a program cache.
+    /// External aliases or interior mutability must not modify the device for
+    /// the lifetime of the mount.
+    pub fn with_read<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut BlockIo<'_, super::read_only::ReadOnly<'_, D>>,
+            &mut Cache<'_>,
+        ) -> Result<R>,
+    ) -> Result<R> {
+        self.read.zero();
+        let mut device = super::read_only::ReadOnly::new(&*self.mounted.device);
+        let mut io = BlockIo::new(&mut device, self.config.geometry())?;
+        let result = operation(&mut io, &mut self.read);
+        self.read.zero();
+        result
+    }
+
+    /// Release the device and all working buffers without syncing, as in C.
+    pub fn unmount(self) -> &'a mut D {
+        self.mounted.unmount()
+    }
+}
+
+/// Mount with C-style configuration and caller-owned working storage.
+///
+/// Buffer sizes and configuration are checked before any buffer is modified
+/// or device I/O is performed. Failures during the scan may initialize caches;
+/// no mounted state is returned and no writes are issued.
+pub fn mount_managed<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: config::Options,
+    read: &'a mut [u8],
+    program: &'a mut [u8],
+    lookahead: &'a mut [u8],
+) -> Result<Managed<'a, D>> {
+    let mut resolved = options.resolve(device.config())?;
+    resolved.check_buffer_lengths(read, program, lookahead)?;
+    let mounted = mount(
+        device,
+        Options {
+            geometry: options.geometry,
+            disk_version: resolved.file.disk_version,
+            limits: Limits {
+                name_max: resolved.file.name_max,
+                file_max: resolved.file.file_max,
+                attr_max: resolved.attr_max,
+            },
+        },
+        read,
+        program,
+    )?;
+    resolved.file.name_max = mounted.limits.name_max;
+    resolved.file.file_max = mounted.limits.file_max;
+    resolved.attr_max = mounted.limits.attr_max;
+    resolved.file.inline_max = resolved.file.inline_max.min(resolved.attr_max as usize);
+    let (read, program, lookahead) = resolved.buffers(read, program, lookahead, mounted.seed)?;
+    Ok(Managed {
+        mounted,
+        config: resolved,
+        read,
+        _program: program,
+        _lookahead: lookahead,
     })
 }

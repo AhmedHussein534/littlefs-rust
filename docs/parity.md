@@ -22,12 +22,27 @@ No row claims exhaustive behavioral equivalence.
 | File open/read/close/sync/seek/tell/size: `lfs_file_*` | **Partial:** `File::open`, `read_at`, `size`, `id`, `is_inline` | Open is by metadata ID and supplied directory/global state, not path or flags. No stateful cursor, access modes, open handles, file sync or close API. Baseline covers inline and CTZ read, offset and EOF. |
 | Create, write, append, truncate, remove: `lfs_file_*`, `lfs_remove` | **Partial:** `File::{create,replace,write_at,append,truncate,remove}` | Caller supplies caches, scratch, limits and allocator; mutations return a new directory/descriptor. Creation supports sorted IDs in an unsplit directory. No full C flags, path mutations or concurrent-handle semantics. |
 | Write beyond EOF and truncate extension: `lfs_file_write_`, `lfs_file_truncate_` | **Partial:** `File::write_at`, `truncate` | Extensions fill with zero; the differential baseline cross-reads the resulting images. Stateful file-handle semantics remain missing. |
-| Format, mount/unmount, superblock validation: `lfs_format`, `lfs_mount`, `lfs_unmount` | **Partial:** `lifecycle::{format,mount}`, `Mounted::unmount` | C reads Rust-formatted images and Rust mounts a C fixture. Mount is read-only and does not perform recovery or superblock upgrades. |
+| Format, mount/unmount, superblock validation: `lfs_format`, `lfs_mount`, `lfs_unmount` | **Partial:** `lifecycle::{format,mount,mount_managed}` | C reads Rust-formatted images and Rust mounts a C fixture. Managed mount retains buffers and seeded lookahead, reconciles disk limits, and releases without syncing. It is read-only and does not perform recovery or superblock upgrades. |
 | Paths, stat, rename, mkdir, directory iteration: `lfs_stat`, `lfs_rename`, `lfs_mkdir`, `lfs_dir_*` | **Partial:** read-only `namespace` operations | Path mutations, directory creation, removal and rename remain missing. The allocation-backed namespace requires a stable filesystem. |
 | User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** ID-addressed attribute get/set/remove and read-open loading | Writable open attributes and atomic file sync/close remain missing. |
 | Global state, consistency and recovery: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, orphan/move repair | **Partial:** aggregation and pending-state detection | No mounted writable recovery, GC, growth or complete power-loss consistency guarantee. |
 | Errors, limits and config: `LFS_ERR_*`, `lfs_config` | **Different/partial:** `types::{Error,Config}`, `Geometry`, `FileConfig` | No complete numeric error mapping or C parameter/limit validation equivalence. Caller supplies disk version, maxima, geometry and allocation policy; unsupported cases must not be interpreted as C-complete behavior. |
 | Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/untested** | Core primitives can build with `no-alloc`; traversal and namespace require allocation. Read-only device views are available, but are not C compile-time read-only mode. No migration or complete mode matrix. |
+
+## Managed lifecycle boundary
+
+Against vendored v2.9.3 `lfs_init`, `lfs_mount_`, `lfs_alloc_drop`, and
+`lfs_unmount_`, managed mount validates caller-provided cache/lookahead buffers,
+resolves defaults, scans and normalizes global state, clamps the effective
+inline limit to the mounted attribute limit, seeds an empty lookahead window
+from the mount scan, and releases resources without syncing. Unlike C it
+requires a known nonzero device block count and caller-provided buffers, resets
+the read cache across callbacks, and reports the upgrade requirement separately
+from the disk global state. Cache and allocator state are deliberately private.
+The low-level file mutation APIs are not connected to this handle: complete
+move/orphan recovery, superblock upgrade, relocation and bad-block handling,
+open-file/in-flight block tracking, complete traversal guarantees, and
+uncertain-write recovery are prerequisites for mounted mutation.
 
 ## Running the differential baseline
 

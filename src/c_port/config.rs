@@ -20,6 +20,7 @@ pub const DISABLED: u32 = u32::MAX;
 
 /// C-style initialization settings. Zero selects the C default for optional
 /// limits and disk version; `inline_max = DISABLED` disables inline data.
+#[derive(Clone, Copy)]
 pub struct Options {
     pub geometry: Geometry,
     pub lookahead_size: usize,
@@ -40,6 +41,9 @@ pub struct Resolved {
     block_count: u32,
     pub file: FileConfig,
     pub attr_max: u32,
+    /// Retained for future wear-leveling and filesystem GC coordination.
+    pub block_cycles: i32,
+    pub compact_thresh: u32,
 }
 
 impl Options {
@@ -119,11 +123,32 @@ impl Options {
                 metadata_max: (self.metadata_max != 0).then_some(metadata_max),
             },
             attr_max,
+            block_cycles: self.block_cycles,
+            compact_thresh: self.compact_thresh,
         })
     }
 }
 
 impl Resolved {
+    pub(crate) fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    pub(crate) fn check_buffer_lengths(
+        &self,
+        read: &[u8],
+        program: &[u8],
+        lookahead: &[u8],
+    ) -> Result<()> {
+        if read.len() != self.geometry.cache_size
+            || program.len() != self.geometry.cache_size
+            || lookahead.len() != self.lookahead_size
+        {
+            return Err(Error::InvalidConfig);
+        }
+        Ok(())
+    }
+
     /// Checks buffer lengths before initializing either cache or the bitmap.
     pub fn buffers<'a>(
         &self,
@@ -132,12 +157,7 @@ impl Resolved {
         lookahead: &'a mut [u8],
         seed: u32,
     ) -> Result<(Cache<'a>, Cache<'a>, Lookahead<'a>)> {
-        if read.len() != self.geometry.cache_size
-            || program.len() != self.geometry.cache_size
-            || lookahead.len() != self.lookahead_size
-        {
-            return Err(Error::InvalidConfig);
-        }
+        self.check_buffer_lengths(read, program, lookahead)?;
         let bitmap = Lookahead::new(self.block_count, seed, lookahead)?;
         Ok((Cache::new(read), Cache::new(program), bitmap))
     }

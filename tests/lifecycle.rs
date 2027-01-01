@@ -25,6 +25,141 @@ fn options() -> Options {
     }
 }
 
+fn managed_options() -> littlefs_rust::c_port::config::Options {
+    littlefs_rust::c_port::config::Options {
+        geometry: options().geometry,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    }
+}
+
+#[test]
+fn managed_mount_reconciles_limits_and_retains_read_only_resources() {
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    let mut old = options();
+    old.disk_version = 0x0002_0000;
+    old.limits = Limits {
+        name_max: 42,
+        file_max: 1234,
+        attr_max: 12,
+    };
+    lifecycle::format(&mut device, old, &mut [0; 64], &mut [0; 64]).unwrap();
+    let original = device.as_bytes().to_vec();
+    let mut read = [7; 64];
+    let mut program = [7; 64];
+    let mut bitmap = [7; 8];
+    {
+        let mut mounted = lifecycle::mount_managed(
+            &mut device,
+            managed_options(),
+            &mut read,
+            &mut program,
+            &mut bitmap,
+        )
+        .unwrap();
+        assert!(mounted.needs_superblock_upgrade());
+        assert_eq!(mounted.superblock().version, old.disk_version);
+        assert_eq!(mounted.limits(), old.limits);
+        assert_eq!(mounted.config().file.name_max, 42);
+        assert_eq!(mounted.config().file.file_max, 1234);
+        assert_eq!(mounted.config().attr_max, 12);
+        assert_eq!(mounted.config().file.inline_max, 12);
+        assert_eq!(mounted.config().file.disk_version, DISK_VERSION);
+        assert_eq!(mounted.config().block_cycles, -1);
+        assert_eq!(mounted.root().pair, [0, 1]);
+        assert_eq!(mounted.global_state().tag, 0);
+        let root = mounted.root();
+        mounted
+            .with_read(|io, cache| {
+                let fetched = littlefs_rust::c_port::metadata::fetch(
+                    io,
+                    cache,
+                    root.pair,
+                    DISK_VERSION,
+                    &mut 0,
+                )?;
+                assert_eq!(fetched.pair, root.pair);
+                assert_eq!(io.erase(0), Err(Error::Unsupported));
+                Ok(())
+            })
+            .unwrap();
+        let err: Result<(), Error> = mounted.with_read(|io, cache| {
+            let mut other = [0; 64];
+            let mut other = Cache::new(&mut other);
+            io.prog(cache, &mut other, false, 0, 0, &[0])?;
+            Err(Error::Io)
+        });
+        assert_eq!(err, Err(Error::Io));
+        mounted
+            .with_read(|io, cache| {
+                let mut actual = [0];
+                io.read(None, cache, 1, 0, 0, &mut actual)?;
+                assert_eq!(actual[0], original[0]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(mounted.unmount().as_bytes(), original);
+    }
+    let remounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap();
+    assert_eq!(remounted.limits(), old.limits);
+    remounted.unmount();
+}
+
+#[test]
+fn managed_mount_rejects_bad_buffers_before_io_or_initialization() {
+    struct NoIo;
+    impl BlockDevice for NoIo {
+        fn config(&self) -> Config {
+            CFG
+        }
+        fn read(&self, _: u32, _: usize, _: &mut [u8]) -> Result<(), Error> {
+            panic!("validation must precede I/O")
+        }
+        fn prog(&mut self, _: u32, _: usize, _: &[u8]) -> Result<(), Error> {
+            panic!("mount must not write")
+        }
+        fn erase(&mut self, _: u32) -> Result<(), Error> {
+            panic!("mount must not erase")
+        }
+    }
+    let mut read = [7; 64];
+    let mut program = [7; 64];
+    let mut bitmap = [7; 7];
+    assert!(matches!(
+        lifecycle::mount_managed(
+            &mut NoIo,
+            managed_options(),
+            &mut read,
+            &mut program,
+            &mut bitmap
+        ),
+        Err(Error::InvalidConfig)
+    ));
+    assert_eq!(read, [7; 64]);
+    assert_eq!(program, [7; 64]);
+    assert_eq!(bitmap, [7; 7]);
+    let mut opts = managed_options();
+    opts.block_cycles = 0;
+    assert!(matches!(
+        lifecycle::mount_managed(&mut NoIo, opts, &mut read, &mut program, &mut [7; 8]),
+        Err(Error::InvalidConfig)
+    ));
+}
+
 fn mount_result(device: &mut MemoryBlockDevice, options: Options) -> Result<(), Error> {
     lifecycle::mount(device, options, &mut [0; 64], &mut [0; 64]).map(|_| ())
 }
@@ -46,6 +181,36 @@ fn mounts_c_2_9_3_filesystem_with_directories() {
     assert_eq!(mounted.global_state.tag, 0);
     let device = mounted.unmount();
     assert!(mount_result(device, options()).is_ok());
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut bitmap = [0; 8];
+    let mut managed = lifecycle::mount_managed(
+        device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap();
+    let ns = littlefs_rust::c_port::namespace::Namespace {
+        root: managed.root().pair,
+        disk_version: managed.superblock().version,
+        global: Some(managed.global_state()),
+    };
+    let mut seed = managed.seed();
+    managed
+        .with_read(|io, cache| {
+            let entry = ns.resolve(io, cache, b"/dir/data", &mut seed)?;
+            let parent = entry.parent.unwrap();
+            let file =
+                littlefs_rust::c_port::file::File::open(io, cache, &parent, ns.global, entry.id)?;
+            let mut data = [0; 6];
+            assert_eq!(file.read_at(io, cache, &parent, 0, &mut data)?, 6);
+            assert_eq!(&data, b"oracle");
+            Ok(())
+        })
+        .unwrap();
+    managed.unmount();
 }
 
 #[test]
@@ -305,6 +470,24 @@ fn mount_reports_pending_global_state() {
     let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
     assert_eq!(mounted.global_state.tag, 1);
     assert_eq!(mounted.global_state.pair, [3, 4]);
+    mounted.unmount();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut bitmap = [0; 8];
+    let mounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap();
+    assert_eq!(mounted.global_state().orphan_count(), 1);
+    assert_eq!(
+        mounted.global_state().require_no_pending_state(),
+        Err(Error::Unsupported)
+    );
+    mounted.unmount();
 }
 
 #[test]
@@ -370,5 +553,17 @@ fn respects_device_alignment_and_unmount_does_not_sync() {
     assert!(device.syncs >= 2);
     let before = device.syncs;
     let mounted = lifecycle::mount(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    assert_eq!(mounted.unmount().syncs, before);
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut bitmap = [0; 8];
+    let mounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut bitmap,
+    )
+    .unwrap();
     assert_eq!(mounted.unmount().syncs, before);
 }
