@@ -52,7 +52,7 @@ fn compact_clean_directory<D: BlockDevice>(
             file::compact_directory(io, pcache, rcache, dir, None, config, seed)
         }
         Err(error) => Err(error),
-        Ok(_) if config.disk_version == 0x0002_0001 => {
+        Ok(_) if (0x0002_0000..=0x0002_0001).contains(&config.disk_version) => {
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, rcache, dir, &mut share)?;
             file::compact_directory_inner(
@@ -252,7 +252,7 @@ pub fn mkconsistent<D: BlockDevice>(
 /// Repair supported pending moves and orphans, compact eligible metadata in the same pair,
 /// and populate the lookahead window. Compaction requires supported v2.9
 /// metadata without extension tags and a consistent, non-overlapping tail list.
-/// On v2.1, compaction preserves local MOVESTATE shares on a clean filesystem.
+/// On v2.0 and v2.1, compaction preserves local MOVESTATE shares on a clean filesystem.
 /// Relocation and bad-block retries are unsupported.
 /// The traversal must reserve every live and externally held block, and the
 /// lookahead must not contain allocations from an uncommitted transaction.
@@ -320,7 +320,7 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
 /// Grow to the device's current physical block count, compacting the root in
 /// its existing pair if needed. Supported v2.9 metadata without extension tags
 /// and a consistent, non-overlapping tail list are required. Relocation
-/// and recovery are unsupported. On v2.1, compaction preserves local MOVESTATE
+/// and recovery are unsupported. On v2.0 and v2.1, compaction preserves local MOVESTATE
 /// shares on a clean filesystem.
 /// Discard old allocation windows after growth. On any write or verification
 /// error, discard caches and remount before further operations; either geometry

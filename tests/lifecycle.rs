@@ -1335,7 +1335,7 @@ fn mount_reports_pending_global_state() {
 }
 
 #[test]
-fn move_recovery_is_a_noop_only_on_current_clean_filesystems() {
+fn move_recovery_accepts_selected_v20_but_not_unupgraded_default() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
     let before = device.as_bytes().to_vec();
@@ -1364,7 +1364,7 @@ fn move_recovery_is_a_noop_only_on_current_clean_filesystems() {
     assert_eq!(device.as_bytes(), before);
     assert_eq!(
         littlefs_rust::c_port::recovery::recover_move(&mut device, old, &mut [0; 64], &mut [0; 64]),
-        Err(Error::Unsupported)
+        Ok(())
     );
     assert_eq!(device.as_bytes(), before);
 }
@@ -1615,7 +1615,7 @@ fn gc_thresholds_and_local_move_share() {
 }
 
 #[test]
-fn gc_still_rejects_v20_local_move_share_compaction() {
+fn gc_compacts_v20_local_move_share() {
     let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
     let mut old_options = options();
     old_options.disk_version = 0x0002_0000;
@@ -1675,9 +1675,15 @@ fn gc_still_rejects_v20_local_move_share_compaction() {
             &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
             &mut FilesystemTraversal::new(old_options.disk_version),
         ),
-        Err(Error::Unsupported)
+        Ok(())
     );
-    assert_eq!(device.as_bytes(), before);
+    assert_ne!(device.as_bytes(), before);
+    assert_eq!(
+        lifecycle::mount(&mut device, old_options, &mut [0; 64], &mut [0; 64])
+            .unwrap()
+            .global_state,
+        Default::default()
+    );
 }
 
 #[test]
