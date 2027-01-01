@@ -426,7 +426,13 @@ pub struct LookaheadAllocator<'a, 'bitmap, T> {
 }
 
 impl<'a, 'bitmap, T> LookaheadAllocator<'a, 'bitmap, T> {
+    /// Connects a traversal to a lookahead, rescanning any unconsumed window.
+    ///
+    /// A previous traversal may have omitted blocks protected by this one.
+    /// Allocations made since the last checkpoint remain excluded even if the
+    /// allocator is reconstructed before publication.
     pub fn new(lookahead: &'a mut Lookahead<'bitmap>, traversal: T) -> Self {
+        lookahead.invalidate_window();
         Self {
             lookahead,
             traversal,
@@ -516,6 +522,12 @@ impl<'a> Lookahead<'a> {
         self.next = 0;
         self.checkpoint();
         self.failed = false;
+    }
+
+    fn invalidate_window(&mut self) {
+        self.start = ((self.start as u64 + self.next as u64) % self.block_count as u64) as u32;
+        self.size = 0;
+        self.next = 0;
     }
 
     pub(super) fn populate<F>(&mut self, block_count: u32, mut traverse: F) -> Result<()>
@@ -744,6 +756,78 @@ mod tests {
             &mut allocator,
         );
         assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(3));
+    }
+
+    #[test]
+    fn replacing_traversal_rescans_without_reusing_pending_allocations() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        write_metadata(&mut io, &mut pcache, &mut rcache, 0, &[]);
+        let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+        {
+            let mut allocator =
+                LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(0x0002_0001));
+            assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(2));
+        }
+        let traversal = FilesystemTraversal {
+            disk_version: 0x0002_0001,
+            in_flight: &[],
+            reserved: &[3],
+        };
+        let mut allocator = LookaheadAllocator::new(&mut lookahead, traversal);
+        for expected in 4..16 {
+            assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(expected));
+        }
+        assert_eq!(
+            allocator.allocate(&mut io, &mut rcache, &dir),
+            Err(Error::NoSpace)
+        );
+    }
+
+    #[test]
+    fn replacement_traversal_error_poisoning_is_not_masked_by_cached_window() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        write_metadata(&mut io, &mut pcache, &mut rcache, 0, &[]);
+        let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+        {
+            let mut allocator =
+                LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(0x0002_0001));
+            assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(2));
+        }
+        let failing = |_: &mut BlockIo<'_, MemoryBlockDevice>,
+                       _: &mut Cache<'_>,
+                       _: &Directory,
+                       _: &mut dyn FnMut(u32) -> Result<()>| Err(Error::Io);
+        let mut allocator = LookaheadAllocator::new(&mut lookahead, failing);
+        assert_eq!(
+            allocator.allocate(&mut io, &mut rcache, &dir),
+            Err(Error::Io)
+        );
+        assert_eq!(
+            allocator.allocate(&mut io, &mut rcache, &dir),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]

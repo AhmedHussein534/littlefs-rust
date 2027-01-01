@@ -68,8 +68,8 @@ head. The caller must reserve two unreachable blocks, serialize access, ensure
 filesystem consistency and supported v2.9 metadata (no extension tags), and
 invalidate open handles. The new tail is committed
 before the head; after any error, discard caches and remount/rebuild allocation
-state before reusing reserved blocks. The split rejects local MOVESTATE shares,
-including zero shares, and does not process global-state deltas.
+state before reusing reserved blocks. The split preserves the original pair's
+raw MOVESTATE share in the head; it does not process global-state deltas.
 
 `File::create_in_chain_with_split` additionally selects a split point and
 allocates a pair when a compacted segment cannot accommodate the new entry.
@@ -80,9 +80,10 @@ requirements apply, and allocator reservations must span the entire operation.
 It cannot split a segment with fewer than two existing entries. An interrupted
 operation may leave the split published without the new file.
 `file::drop_empty_segment` unlinks an empty hard-tail successor, provided it
-has no other references and neither pair contains a MOVESTATE share. It does
-not transfer global state or discover references; the caller must establish
-these prerequisites and remount after any failure before reclaiming blocks.
+has no other references. On disk v2.1 it transfers the successor's raw
+MOVESTATE share atomically; disk v2.0 rejects local shares. It does not discover
+references; the caller must establish these prerequisites and remount after any
+failure before reclaiming blocks.
 
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
@@ -234,11 +235,12 @@ discard caches and remount before retrying. An error from sync can mean either
 outcome. Disk v2.0 lacks the forward CRC used to verify an erased append tail
 after interruption. No other writers may access the device during recovery.
 
-`recovery::upgrade_superblock` upgrades a clean older filesystem by compacting
-the root into its other half. It preserves supported entries, attributes and
-global-state shares, and rejects pending state and unknown extension tags.
-Interrupted upgrades may be retried after remount. It does not relocate bad
-blocks or repair orphans.
+`recovery::upgrade_superblock` upgrades an older filesystem by compacting the
+root into its other half. It preserves supported entries, attributes and
+global-state shares, including pending move and orphan state; it does not
+repair that state. It rejects unknown extension tags. Interrupted upgrades
+may be retried after remount. It does not relocate bad blocks or repair
+orphans. `admin::mkconsistent` still rejects an upgrade with pending state.
 
 `require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem

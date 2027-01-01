@@ -3,7 +3,7 @@
 // Copyright (c) 2017, Arm Limited. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Conservative recovery of a pending cross-directory move and clean upgrades.
+//! Conservative recovery of a pending cross-directory move and upgrades.
 
 use super::{
     BlockIo, Cache,
@@ -142,9 +142,10 @@ pub fn recover_move<D: BlockDevice>(
     Ok(())
 }
 
-/// Upgrade a clean v2.0 filesystem by rewriting its superblock in the other
-/// half of the root pair. Pending global state and relocation remain guarded.
-/// On error, discard caches and remount before retrying.
+/// Upgrade a v2.0 filesystem by rewriting its superblock in the other half of
+/// the root pair, preserving any pending global state without repairing it.
+/// Relocation remains unsupported. On error, discard caches and remount before
+/// retrying. This operation does not authorize writes to an inconsistent disk.
 pub fn upgrade_superblock<D: BlockDevice>(
     device: &mut D,
     options: Options,
@@ -152,10 +153,10 @@ pub fn upgrade_superblock<D: BlockDevice>(
     prog: &mut [u8],
 ) -> Result<()> {
     let mounted = lifecycle::mount(device, options, read, prog)?;
-    mounted.global_state.require_no_pending_state()?;
     if !mounted.needs_superblock_upgrade {
         return Ok(());
     }
+    let global = mounted.global_state;
     let mut superblock = mounted.superblock;
     superblock.version = options.disk_version;
     superblock.limits = mounted.limits;
@@ -209,7 +210,7 @@ pub fn upgrade_superblock<D: BlockDevice>(
     )?;
     drop(io);
     let verified = lifecycle::mount(device, options, read, prog)?;
-    if verified.needs_superblock_upgrade || verified.global_state != GlobalState::default() {
+    if verified.needs_superblock_upgrade || verified.global_state != global {
         return Err(Error::Corrupt);
     }
     Ok(())
