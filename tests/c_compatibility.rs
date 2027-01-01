@@ -7741,6 +7741,7 @@ enum MetadataFailure {
     Program,
     SilentProgram,
     Reference,
+    RootReference,
 }
 
 struct BadMetadataDevice<D> {
@@ -7760,8 +7761,15 @@ impl<D: BlockDevice> BlockDevice for BadMetadataDevice<D> {
     }
     fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
         self.erases.push(block);
-        let bad = *self.bad.get_or_insert(block);
-        if block == bad && !self.failed {
+        let bad = if matches!(
+            self.mode,
+            MetadataFailure::Program | MetadataFailure::SilentProgram
+        ) {
+            self.bad
+        } else {
+            Some(*self.bad.get_or_insert(block))
+        };
+        if bad == Some(block) && !self.failed {
             match self.mode {
                 MetadataFailure::Erase => {
                     self.failed = true;
@@ -7779,6 +7787,12 @@ impl<D: BlockDevice> BlockDevice for BadMetadataDevice<D> {
         self.inner.erase(block)
     }
     fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+        if matches!(
+            self.mode,
+            MetadataFailure::Program | MetadataFailure::SilentProgram
+        ) {
+            self.bad.get_or_insert(block);
+        }
         if !self.failed && self.bad.is_some_and(|bad| bad == block) {
             match self.mode {
                 MetadataFailure::Program => {
@@ -7795,6 +7809,10 @@ impl<D: BlockDevice> BlockDevice for BadMetadataDevice<D> {
                 _ => {}
             }
         }
+        if !self.failed && matches!(self.mode, MetadataFailure::RootReference) && block < 2 {
+            self.failed = true;
+            return Err(Error::Corrupt);
+        }
         if !self.failed
             && matches!(self.mode, MetadataFailure::Reference)
             && self.bad.is_some_and(|bad| bad != block)
@@ -7806,6 +7824,99 @@ impl<D: BlockDevice> BlockDevice for BadMetadataDevice<D> {
     }
     fn sync(&mut self) -> littlefs_rust::Result<()> {
         self.inner.sync()
+    }
+}
+
+#[test]
+fn mounted_split_retries_unpublished_bad_pairs_and_recovers_cuts() {
+    let mut image = c_format();
+    for i in 0..10 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"value");
+    }
+    for mode in [
+        MetadataFailure::Erase,
+        MetadataFailure::SilentErase,
+        MetadataFailure::Program,
+        MetadataFailure::SilentProgram,
+    ] {
+        let mut device = BadMetadataDevice {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            mode,
+            bad: None,
+            failed: false,
+            erases: Vec::new(),
+        };
+        mounted_automatic_create(&mut device, b"a-new", false).unwrap();
+        assert!(device.failed);
+        assert_eq!(
+            oracle("read", Some("a-new"), device.inner.as_bytes(), &[]),
+            b""
+        );
+        assert_eq!(
+            oracle("read", Some("entry-09"), device.inner.as_bytes(), &[]),
+            b"value"
+        );
+    }
+    let mut reference = BadMetadataDevice {
+        inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        mode: MetadataFailure::RootReference,
+        bad: None,
+        failed: false,
+        erases: Vec::new(),
+    };
+    assert_eq!(
+        mounted_automatic_create(&mut reference, b"a-new", false),
+        Err(Error::Corrupt)
+    );
+    assert!(reference.failed);
+    assert_eq!(reference.erases.iter().filter(|&&b| b >= 2).count(), 2);
+    let make = |cut, torn| BadMetadataDevice {
+        inner: RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        },
+        mode: MetadataFailure::SilentProgram,
+        bad: None,
+        failed: false,
+        erases: Vec::new(),
+    };
+    let mut complete = make(None, false);
+    mounted_automatic_create(&mut complete, b"a-new", false).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.inner.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(mounted_automatic_create(&mut failed, b"a-new", false).is_err());
+            let repaired = oracle(
+                "mkconsistent",
+                Some("-"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            assert_eq!(
+                oracle("read", Some("entry-09"), &repaired, &[]),
+                b"value",
+                "cut {cut}, torn {torn}"
+            );
+            recovery::recover_orphans(
+                &mut failed.inner.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some("entry-09"),
+                    failed.inner.device.as_bytes(),
+                    &[]
+                ),
+                b"value",
+                "cut {cut}, torn {torn}"
+            );
+        }
     }
 }
 

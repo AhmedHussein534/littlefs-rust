@@ -45,7 +45,7 @@ pub trait BlockAllocator<D: BlockDevice> {
         directory: &Directory,
     ) -> Result<u32>;
 
-    /// Permit retry after corruption of a freshly allocated data block.
+    /// Permit retry after corruption of an unpublished freshly allocated block.
     ///
     /// Returning true promises that this and all other allocations in the
     /// transaction cannot be returned again before publication or failure.
@@ -724,6 +724,10 @@ impl<D: BlockDevice, const N: usize> BlockAllocator<D>
         )
     }
 
+    fn retry_bad_block(&mut self, _block: u32) -> bool {
+        !self.lookahead.failed
+    }
+
     fn committed(&mut self) {
         commit_lookahead(self.lookahead);
     }
@@ -852,30 +856,46 @@ fn relocate_directory<D: BlockDevice>(
 
 // Only retry before any reference pair has been touched. A corruption reported
 // by another block or by sync has ambiguous provenance and is never retried.
-struct RelocationAttempt<'a, D> {
+pub(super) struct MetadataAttempt<'a, D> {
     device: &'a mut D,
-    replacement: u32,
-    attempted_replacement: bool,
+    fresh: [u32; 2],
+    attempted_fresh: bool,
     touched_other: bool,
     other_fault: core::cell::Cell<bool>,
 }
 
-impl<D: BlockDevice> BlockDevice for RelocationAttempt<'_, D> {
+impl<'a, D> MetadataAttempt<'a, D> {
+    pub(super) fn new(device: &'a mut D, fresh: [u32; 2]) -> Self {
+        Self {
+            device,
+            fresh,
+            attempted_fresh: false,
+            touched_other: false,
+            other_fault: core::cell::Cell::new(false),
+        }
+    }
+
+    pub(super) fn can_retry(&self) -> bool {
+        self.attempted_fresh && !self.touched_other && !self.other_fault.get()
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for MetadataAttempt<'_, D> {
     fn config(&self) -> crate::types::Config {
         self.device.config()
     }
 
     fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
         let result = self.device.read(block, off, out);
-        if block != self.replacement && result.is_err() {
+        if !self.fresh.contains(&block) && result.is_err() {
             self.other_fault.set(true);
         }
         result
     }
 
     fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> Result<()> {
-        if block == self.replacement {
-            self.attempted_replacement = true;
+        if self.fresh.contains(&block) {
+            self.attempted_fresh = true;
         } else {
             self.touched_other = true;
         }
@@ -883,8 +903,8 @@ impl<D: BlockDevice> BlockDevice for RelocationAttempt<'_, D> {
     }
 
     fn erase(&mut self, block: u32) -> Result<()> {
-        if block == self.replacement {
-            self.attempted_replacement = true;
+        if self.fresh.contains(&block) {
+            self.attempted_fresh = true;
         } else {
             self.touched_other = true;
         }
@@ -1016,13 +1036,7 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
                 registry,
                 scratch,
             )?;
-            let mut attempt = RelocationAttempt {
-                device: &mut *io.device,
-                replacement,
-                attempted_replacement: false,
-                touched_other: false,
-                other_fault: core::cell::Cell::new(false),
-            };
+            let mut attempt = MetadataAttempt::new(&mut *io.device, [replacement, replacement]);
             let outcome = {
                 let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
                 relocate_directory(
@@ -1038,11 +1052,7 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
                 )
             };
             match outcome {
-                Err(Error::Corrupt)
-                    if attempt.attempted_replacement
-                        && !attempt.touched_other
-                        && !attempt.other_fault.get() =>
-                {
+                Err(Error::Corrupt) if attempt.can_retry() => {
                     pcache.zero();
                     rcache.drop_contents();
                 }
