@@ -7,7 +7,8 @@
 //!
 //! Managed mounts retain caller-provided caches and lookahead state. Path
 //! reads and serialized read handles are available when allocation is enabled;
-//! Mounted reads are available. Writable operations require an explicit consistency gate;`n//! recovery and mutation APIs remain caller-coordinated and fail closed.
+//! Mounted reads are available. Writable operations require an explicit consistency gate;
+//! recovery and mutation APIs remain caller-coordinated and fail closed.
 
 use super::{
     BlockIo, Cache, Geometry,
@@ -769,6 +770,10 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             || self.managed.global_state().has_move()
             || self.managed.global_state().orphan_count() != 0
         {
+            if self.registry.identities()?.next().is_some() {
+                self.registry.poison();
+                return Err(Error::Unsupported);
+            }
             let mount_options = Options {
                 geometry: self.managed.config.geometry(),
                 disk_version: self.managed.config.file.disk_version,
@@ -857,6 +862,10 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         &mut self.managed._lookahead
     }
 
+    /// Run a caller-coordinated mutation on the mounted filesystem.
+    /// All mutations while buffered handles are open must use tracked metadata
+    /// operations. Do not retain directory cursors or unregistered handles,
+    /// use external writers, or mutate registered file caches and chains.
     pub fn with_write<R>(
         &mut self,
         operation: impl FnOnce(
@@ -950,6 +959,324 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(self);
         }
         Ok(self.managed.unmount())
+    }
+}
+
+/// Independently owned, caller-buffered mounted file handle.
+///
+/// Multiple handles may coexist. Data is buffered until sync; the buffer must
+/// hold the entire file. Reads use that independent snapshot, and sync fetches
+/// the current directory using its registry identity. When metadata changes,
+/// every open handle must use this buffering model and every change must use
+/// the tracked transaction; unregistered files and directory cursors are not
+/// supported. Drop does not sync or unregister: a dropped handle keeps the
+/// mount from unmounting, so close every handle explicitly.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+#[must_use = "close the handle through its mount"]
+pub struct BufferedManagedFile<'data, 'attrs> {
+    id: super::open_files::FileId,
+    buffer: &'data mut [u8],
+    attrs: &'data mut [super::attributes::OpenAttribute<'attrs>],
+    flags: super::file_handle::OpenFlags,
+    max: u32,
+    len: usize,
+    pos: u32,
+    dirty: bool,
+    closed: bool,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl BufferedManagedFile<'_, '_> {
+    pub fn size(&self) -> u32 {
+        self.len as u32
+    }
+    pub fn tell(&self) -> u32 {
+        self.pos
+    }
+    pub fn attribute_buffer_mut(&mut self, index: usize) -> Option<&mut [u8]> {
+        if self.closed {
+            return None;
+        }
+        self.attrs.get_mut(index).map(|attr| &mut *attr.buffer)
+    }
+    pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
+        use super::file_handle::SeekFrom;
+        if self.closed {
+            return Err(Error::BadFile);
+        }
+        let base = match whence {
+            SeekFrom::Start => 0,
+            SeekFrom::Current => i64::from(self.pos),
+            SeekFrom::End => self.len as i64,
+        };
+        let next = base + i64::from(offset);
+        if next < 0 || next > i64::from(self.max) {
+            return Err(Error::OutOfBounds);
+        }
+        self.pos = next as u32;
+        Ok(self.pos)
+    }
+    pub fn rewind(&mut self) {
+        if !self.closed {
+            self.pos = 0;
+        }
+    }
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        if self.closed {
+            return Err(Error::BadFile);
+        }
+        if !self.flags.readable() {
+            return Err(Error::Unsupported);
+        }
+        let start = self.pos as usize;
+        let count = core::cmp::min(out.len(), self.len.saturating_sub(start));
+        if count != 0 {
+            out[..count].copy_from_slice(&self.buffer[start..start + count]);
+            self.pos += count as u32;
+        }
+        Ok(count)
+    }
+    pub fn write(&mut self, data: &[u8]) -> Result<usize> {
+        use super::file_handle::OpenFlags;
+        if self.closed {
+            return Err(Error::BadFile);
+        }
+        if !self.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        let start = if self.flags.contains(OpenFlags::APPEND) {
+            (self.pos as usize).max(self.len)
+        } else {
+            self.pos as usize
+        };
+        let end = start.checked_add(data.len()).ok_or(Error::FileTooLarge)?;
+        if end > self.max as usize {
+            return Err(Error::FileTooLarge);
+        }
+        if end > self.buffer.len() {
+            return Err(Error::NoSpace);
+        }
+        if start > self.len {
+            self.buffer[self.len..start].fill(0);
+        }
+        self.buffer[start..end].copy_from_slice(data);
+        self.dirty |= end > self.len || !data.is_empty();
+        self.len = self.len.max(end);
+        self.pos = end as u32;
+        Ok(data.len())
+    }
+    pub fn truncate(&mut self, size: u32) -> Result<()> {
+        if self.closed {
+            return Err(Error::BadFile);
+        }
+        if !self.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        if size > self.max {
+            return Err(Error::FileTooLarge);
+        }
+        let size = size as usize;
+        if size > self.buffer.len() {
+            return Err(Error::NoSpace);
+        }
+        if size > self.len {
+            self.buffer[self.len..size].fill(0);
+        }
+        self.dirty |= size != self.len;
+        self.len = size;
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
+    /// Open an existing file into caller-owned storage without borrowing the
+    /// mount for the handle's lifetime. Creation uses the tracked namespace
+    /// transaction and retains its existing split/relocation restrictions.
+    pub fn open_buffered_file<'data, 'attrs>(
+        &mut self,
+        path: &[u8],
+        flags: super::file_handle::OpenFlags,
+        buffer: &'data mut [u8],
+        cache: &'cache mut [u8],
+        attrs: &'data mut [super::attributes::OpenAttribute<'attrs>],
+    ) -> Result<BufferedManagedFile<'data, 'attrs>> {
+        use super::file_handle::OpenFlags;
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        if flags.0 & 3 == 0
+            || flags.0 & !0xf03 != 0
+            || (!flags.writable()
+                && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::TRUNC.0 | OpenFlags::APPEND.0) != 0)
+        {
+            return Err(Error::Unsupported);
+        }
+        if cache.len() != self.managed.config.geometry().cache_size {
+            return Err(Error::InvalidConfig);
+        }
+        if flags.writable()
+            && attrs
+                .iter()
+                .any(|a| a.buffer.len() > self.managed.config.attr_max as usize)
+        {
+            return Err(Error::NoSpace);
+        }
+        if flags.writable() {
+            self.prepare_write()?;
+        }
+        if flags.contains(OpenFlags::CREATE) {
+            match self.managed.stat(path) {
+                Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
+                Ok(_) => {}
+                Err(Error::NotFound) => {
+                    let namespace = self.managed.namespace()?;
+                    let config = self.managed.config.file;
+                    let mut seed = self.managed.mounted.seed;
+                    self.with_write(|io, rcache, pcache, _, registry| {
+                        super::mutation::create_tracked(
+                            registry,
+                            &namespace,
+                            io,
+                            pcache,
+                            rcache,
+                            path,
+                            &[],
+                            &mut [],
+                            config,
+                            &mut seed,
+                            || Err(Error::NoSpace),
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let max = self.managed.config.file.file_max;
+        let global = self.managed.mounted.global_state;
+        let mut file = self.managed.open_file(path)?;
+        let len = if flags.contains(OpenFlags::TRUNC) {
+            0
+        } else {
+            file.size() as usize
+        };
+        if len > max as usize {
+            return Err(Error::FileTooLarge);
+        }
+        if len > buffer.len() {
+            return Err(Error::NoSpace);
+        }
+        if file.read(&mut buffer[..len])? != len {
+            return Err(Error::Corrupt);
+        }
+        if flags.readable() {
+            let directory = file.directory;
+            let id = file.id;
+            file.mounted.with_read(|io, rcache| {
+                for attr in attrs.iter_mut() {
+                    match super::attributes::read_attribute(
+                        io,
+                        rcache,
+                        &directory,
+                        Some(global),
+                        id,
+                        attr.kind,
+                        attr.buffer,
+                    ) {
+                        Ok(_) | Err(Error::NoAttribute) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let identity = super::open_files::Identity {
+            pair: file.directory.pair,
+            id: file.id,
+        };
+        let id = self.registry.register(identity, Cache::new(cache))?;
+        Ok(BufferedManagedFile {
+            id,
+            buffer,
+            dirty: flags.contains(OpenFlags::TRUNC) || (flags.writable() && !attrs.is_empty()),
+            attrs,
+            flags,
+            max,
+            len,
+            pos: 0,
+            closed: false,
+        })
+    }
+
+    /// Flush a buffered handle using the current registry identity. The caller
+    /// supplies traversal scratch for the complete filesystem and reservations.
+    pub fn sync_buffered_file<const N: usize>(
+        &mut self,
+        file: &mut BufferedManagedFile<'_, '_>,
+        scratch: &mut [u8],
+        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        use super::{allocator::RegisteredBlockAllocator, file::File};
+        let identity = self.registry.identity(file.id)?;
+        if !file.dirty {
+            return Ok(());
+        }
+        if identity.is_none() {
+            self.registry.published(file.id)?;
+            file.dirty = false;
+            return Ok(());
+        }
+        let identity = identity.unwrap();
+        let config = self.managed.config.file;
+        let global = self.managed.mounted.global_state;
+        let seed = self.managed.mounted.seed;
+        self.with_write(|io, rcache, pcache, lookahead, registry| {
+            let directory =
+                metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
+            let current = File::open(io, rcache, &directory, Some(global), identity.id)?;
+            let mut allocator = RegisteredBlockAllocator::<N>::new(
+                lookahead,
+                registry,
+                file.id,
+                config.disk_version,
+                traversal,
+            )?;
+            current.rewrite(
+                io,
+                pcache,
+                rcache,
+                &directory,
+                file.len,
+                scratch,
+                config,
+                seed,
+                file.attrs,
+                |_, _, off, out| {
+                    out.copy_from_slice(&file.buffer[off..off + out.len()]);
+                    Ok(())
+                },
+                &mut allocator,
+            )?;
+            Ok(())
+        })?;
+        self.registry.published(file.id)?;
+        file.dirty = false;
+        Ok(())
+    }
+
+    /// Sync and unregister a handle. On failure it remains available to the
+    /// caller for inspection; the mount may require recovery.
+    pub fn close_buffered_file<const N: usize>(
+        &mut self,
+        file: &mut BufferedManagedFile<'_, '_>,
+        scratch: &mut [u8],
+        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        self.sync_buffered_file::<N>(file, scratch, traversal)?;
+        self.registry.unregister(file.id)?;
+        file.closed = true;
+        Ok(())
     }
 }
 

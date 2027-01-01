@@ -24,7 +24,7 @@ use super::{mutation, namespace::Namespace};
 
 /// C-compatible open flags. Unsupported combinations fail closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpenFlags(u32);
+pub struct OpenFlags(pub(super) u32);
 
 impl OpenFlags {
     pub const RDONLY: Self = Self(1);
@@ -35,15 +35,15 @@ impl OpenFlags {
     pub const TRUNC: Self = Self(0x400);
     pub const APPEND: Self = Self(0x800);
 
-    fn contains(self, other: Self) -> bool {
+    pub(super) fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
-    fn readable(self) -> bool {
+    pub(super) fn readable(self) -> bool {
         self.0 & 1 != 0
     }
 
-    fn writable(self) -> bool {
+    pub(super) fn writable(self) -> bool {
         self.0 & 2 != 0
     }
 }
