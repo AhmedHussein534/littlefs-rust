@@ -289,11 +289,12 @@ orphans.
 including nonempty and split full-orphan heads. It scans and validates the
 chain before and after a half-orphan repair, then atomically updates the
 predecessor. Successor tails and individual shares may differ if the whole
-chain's raw global state remains unchanged. Full-orphan commits transfer the
-removed share. The orphan count is cleared separately. Ambiguous references,
-half-orphans that change aggregated global state, simultaneous moves,
-relocation and new splitting remain guarded. The repeated scans may be
-expensive. Serialize access, and discard caches and rebuild
+chain's raw global state remains unchanged. Identical parent references are
+accepted during recovery; relocation discovery still requires uniqueness.
+Full-orphan commits transfer the removed share. The orphan count is cleared
+separately. Ambiguous references, half-orphans that change aggregated global
+state, simultaneous moves, relocation and new splitting remain guarded. The
+repeated scans may be expensive. Serialize access, and discard caches and rebuild
 allocation state after errors. Interrupted repairs can be retried.
 
 `require_no_pending_state`
