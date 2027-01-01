@@ -14,10 +14,10 @@ No row claims exhaustive behavioral equivalence.
 
 | C area and reference | Rust surface and status | Evidence / remaining work |
 |---|---|---|
-| Block caching, compare, CRC, program, flush, sync, erase: `lfs_bd_*` | **Partial:** `c_port::BlockIo`, `Cache` | Unit tests cover overlay, padding, validation and errors. No callback trace, alignment, fault-injection or exhaustive cache-state differential. `BlockDevice` is a Rust interface, not C's callback/error ABI. |
-| Metadata tags, revision selection, CRC/FCRC commits: `lfs_dir_fetch`, `lfs_dir_getslice`, `lfs_dir_commit*` | **Partial:** `metadata::{fetch,find_tag,get_slice}`, `commit::Commit` | C-formatted root fetched and read; C mounts Rust commits in the baseline below. Unit tests cover revision wrap, bad CRC fallback and failed commits. `fetch` is the no-match case, not `lfs_dir_fetchmatch`; no exhaustive corrupted/torn commit or power-loss comparison. |
+| Block caching, compare, CRC, program, flush, sync, erase: `lfs_bd_*` | **Partial:** `c_port::BlockIo`, `Cache` | The vendored C oracle directly compares one cache-overlay/flush/CRC sequence and read/program/erase/sync errors; filesystem tests enforce alignment and inject each observed callback. No exhaustive callback trace or cache-state differential. `BlockDevice` is a Rust interface, not C's callback/error ABI. |
+| Metadata tags, revision selection, CRC/FCRC commits: `lfs_dir_fetch`, `lfs_dir_getslice`, `lfs_dir_commit*` | **Partial:** `metadata::{fetch,find_tag,get_slice}`, `commit::Commit` | C-formatted root fetched and read; C mounts Rust commits. C and Rust replacement failures and Rust compaction program/erase tears are remounted by both readers. `fetch` is the no-match case, not `lfs_dir_fetchmatch`; no exhaustive corrupted/torn commit or power-loss comparison. |
 | Directory search, splitting, compaction, relocation: `lfs_dir_find`, `lfs_dir_splittingcompact`, `lfs_dir_relocatingcommit` | **Partial:** sorted insertion, chain lookup and same-pair file-mutation compaction | No directory split, cross-pair mutation, wear-level relocation, bad-block recovery or orphan repair. Compaction rejects move state. |
-| CTZ indexing, read, extension and traversal: `lfs_ctz_*` | **Partial:** `ctz::{find,write_new,write_new_from,traverse}` | Baseline reads a C 1300-byte multi-block file and C reads a Rust-written one. Rust rewrites a new chain rather than providing C's stateful incremental extension/relocation behavior; no bad-block/fault differential. |
+| CTZ indexing, read, extension and traversal: `lfs_ctz_*` | **Partial:** `ctz::{find,write_new,write_new_from,traverse}` | Both implementations read files spanning selected inline, CTZ pointer and block boundaries through 8191 bytes. Rust rewrites a new chain rather than providing C's stateful incremental extension/relocation behavior; no bad-block relocation differential. |
 | Allocation: `lfs_alloc_*`, `lfs_fs_traverse` | **Partial:** `Lookahead`, `LookaheadAllocator`, `FilesystemTraversal` | The allocation-backed walker visits reachable metadata and file chains; callers must supply in-flight chains and reserved blocks. Recovery, relocation and complete open-file tracking remain unimplemented. |
 | File open/read/close/sync/seek/tell/size: `lfs_file_*` | **Partial:** `File::open`, `read_at`, `size`, `id`, `is_inline` | Open is by metadata ID and supplied directory/global state, not path or flags. No stateful cursor, access modes, open handles, file sync or close API. Baseline covers inline and CTZ read, offset and EOF. |
 | Create, write, append, truncate, remove: `lfs_file_*`, `lfs_remove` | **Partial:** `File::{create,replace,write_at,append,truncate,remove}` | Caller supplies caches, scratch, limits and allocator; mutations return a new directory/descriptor. Creation supports sorted IDs in an unsplit directory. No full C flags, path mutations or concurrent-handle semantics. |
@@ -43,13 +43,12 @@ checks zero-filled sparse extensions in both directions.
 Failures from the oracle fail the test; absence of the executable never silently
 passes an explicitly requested run. Normal `cargo test` reports it as ignored.
 
-Obtain the **unpatched** C sources from `littlefs2-sys` 0.4.1 locally. The
-oracle has compile-time version checks; avoid the patched feature tree and
-custom C feature flags. On Windows, in a Visual Studio Developer PowerShell
-with `cl` available, from the crate root (set the path for your Cargo registry):
+Build using the vendored, **unpatched** v2.9.3 sources. The oracle has
+compile-time version checks; avoid custom C feature flags. On Windows, in a
+Visual Studio Developer PowerShell with `cl` available, from the crate root:
 
 ```powershell
-$env:LFS_REF = "$env:USERPROFILE\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\littlefs2-sys-0.4.1\littlefs"
+$env:LFS_REF = (Resolve-Path tests\c_oracle\littlefs).Path
 New-Item -ItemType Directory -Force target\oracle | Out-Null
 Push-Location target\oracle
 cl /nologo /std:c11 /DLFS_NO_DEBUG /DLFS_NO_WARN /DLFS_NO_ERROR /I"$env:LFS_REF" ..\..\tests\oracle\oracle.c "$env:LFS_REF\lfs.c" "$env:LFS_REF\lfs_util.c" /Fe:oracle.exe
@@ -67,8 +66,12 @@ For another C compiler, compile `tests/oracle/oracle.c`, `lfs.c` and
 the resulting executable. Disabling C diagnostics on stdout is important
 because it carries the binary protocol.
 
-Next useful differential cases are error-code normalization and I/O failures;
-metadata compaction and interrupted commits; allocation exhaustion and bad
-blocks; CTZ boundary lengths; non-root directories and full C operation
-sequences. These require explicit handling of the gaps in the table first and
-must not be inferred from this baseline.
+The separate `c_compatibility` suite in the README adds executable cache,
+callback failure, exhaustion, CTZ boundary, C replacement interruption and
+Rust replacement/compaction interruption cases. Its errors are checked only
+for the exercised `Io`, `NoSpace`, and bad-block cases, not a complete ABI
+mapping. For sync failures, the memory image retains all earlier programs;
+there is no volatile write buffer or reordering. Further work includes C
+compaction tears, exhaustive bad-block recovery, multiple geometries,
+non-root directories and full C operation sequences. These require explicit
+handling of the gaps in the table and must not be inferred from these tests.

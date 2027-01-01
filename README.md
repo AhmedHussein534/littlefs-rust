@@ -245,8 +245,21 @@ littlefs v2.9.3 (`lfs.c`, `lfs.h`, `lfs_util.c`, and `lfs_util.h`). The fixture
 contains a directory and file. To additionally test Rust-formatted v2.0 and
 v2.1 images with the C implementation, compile that oracle against those
 upstream sources and set `LITTLEFS_C_ORACLE` to its executable before running
-`cargo test --test lifecycle`. The oracle mounts, writes, unmounts and remounts
-each Rust image. The test removes its generated image afterward.
+`cargo test --test lifecycle -- --ignored`. This test is explicitly ignored in
+normal runs and fails if requested without its oracle. The oracle mounts,
+writes, unmounts and remounts each Rust image. The test removes its generated
+image afterward.
+
+For example, from a Visual Studio Developer PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force target\lifecycle-oracle | Out-Null
+Push-Location target\lifecycle-oracle
+cl /nologo /std:c11 /DLFS_NO_DEBUG /DLFS_NO_WARN /DLFS_NO_ERROR /I..\..\tests\c_oracle\littlefs ..\..\tests\c_oracle.c ..\..\tests\c_oracle\littlefs\lfs.c ..\..\tests\c_oracle\littlefs\lfs_util.c /Fe:oracle.exe
+Pop-Location
+$env:LITTLEFS_C_ORACLE = (Resolve-Path target\lifecycle-oracle\oracle.exe).Path
+cargo test --test lifecycle -- --ignored
+```
 
 The bare-metal example links without an allocator or `std`; it exercises the
 caller-owned buffers and block I/O but is not a full filesystem test. Install
@@ -268,30 +281,37 @@ Developer PowerShell at the repository root:
 ```powershell
 New-Item -ItemType Directory -Force target\c-oracle | Out-Null
 Push-Location target\c-oracle
-cl /nologo /std:c11 /DLFS_NO_DEBUG /DLFS_NO_WARN /DLFS_NO_ERROR ..\..\tests\c_oracle\oracle.c ..\..\tests\c_oracle\littlefs\lfs.c ..\..\tests\c_oracle\littlefs\lfs_util.c /Fe:oracle.exe
+cl /nologo /std:c11 /DLFS_NO_DEBUG /DLFS_NO_WARN /DLFS_NO_ERROR ..\..\tests\c_oracle\oracle.c ..\..\tests\c_oracle\littlefs\lfs_util.c /Fe:oracle.exe
 Pop-Location
 $env:LFS_C_ORACLE = (Resolve-Path target\c-oracle\oracle.exe).Path
 cargo test --features c-oracle --test c_compatibility
 ```
 
-The adapter can also be compiled with a C99 compiler from the same three C
-files; set `LFS_C_ORACLE` to the resulting executable. The feature enables
+The adapter includes the vendored `lfs.c` directly to access its static block
+I/O helpers; do not compile that file separately. A C99 compiler can compile
+the adapter and `lfs_util.c`; set `LFS_C_ORACLE` to the resulting executable. The feature enables
 `std` for the integration test; normal builds and `--no-default-features`
 remain independent of the C compiler and oracle.
 
-The tests cover C-created inline and multi-block files read by Rust, Rust
-creation/replacement read by C, and C updates to a Rust-created image. For
-replacement and metadata compaction, each observed Rust program/erase operation
-is interrupted before the operation and after a half-operation; both readers
-must recover the old or the complete new content. A bad data-block erase must
-be reported without publishing the replacement.
+The tests cover inline/CTZ boundary lengths through 8191 bytes in both
+directions, offset reads, and direct C/Rust cache, compare, CRC, flush and
+callback-error behavior. Replacement tests inject persistent read, program,
+erase and sync failures at every callback observed in successful C and Rust
+runs. They also tear each C program/erase and each Rust program/erase in the
+replacement and Rust compaction fixtures. Both readers must recover the same
+old or complete new content. Separate cases cover a bad data-block erase and
+allocation exhaustion. C exhausts the whole device; Rust exhausts its supplied
+known-free allocation range.
 
 These are deterministic in-memory simulations at one geometry, not physical
-power-failure tests. They do not model arbitrary bit-level tears, volatile
-controller caches/sync failures, interruptions during C writes, bad-block
+power-failure tests. A sync error occurs after previously programmed bytes have
+immediately reached the memory image: volatile controller caches and loss or
+reordering of earlier writes are not modeled. They do not cover arbitrary
+bit-level tears, C metadata compaction interruptions, bad-block
 relocation/retry, all allocation states, directories, or filesystem-wide
 traversal. The fixtures reserve a known-free block range rather than supplying
-a general live-block allocator.
+a general live-block allocator. C and Rust callback sequences and allocation
+policies need not be identical; failures are injected independently.
 
 ## License
 

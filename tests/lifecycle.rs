@@ -200,10 +200,10 @@ fn format_replaces_preexisting_high_revision_metadata() {
 }
 
 #[test]
-fn c_oracle_accepts_rust_formatted_image_when_available() {
-    let Some(oracle) = std::env::var_os("LITTLEFS_C_ORACLE") else {
-        return;
-    };
+#[ignore = "requires LITTLEFS_C_ORACLE; see README.md"]
+fn c_oracle_accepts_rust_formatted_image() {
+    let oracle = std::env::var_os("LITTLEFS_C_ORACLE")
+        .expect("set LITTLEFS_C_ORACLE to the compiled tests/c_oracle.c executable");
     for version in [0x0002_0000, DISK_VERSION] {
         let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
         let mut opts = options();

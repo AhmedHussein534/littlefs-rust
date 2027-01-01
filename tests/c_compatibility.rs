@@ -1,5 +1,6 @@
 #![cfg(feature = "c-oracle")]
 
+use std::cell::Cell;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -30,13 +31,18 @@ const FILE_CONFIG: FileConfig = FileConfig {
 };
 
 fn oracle(command: &str, name: Option<&str>, image: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut args = vec![command];
+    if let Some(name) = name {
+        args.push(name);
+    }
+    oracle_args(&args, image, data)
+}
+
+fn oracle_args(args: &[&str], image: &[u8], data: &[u8]) -> Vec<u8> {
     let exe = std::env::var_os("LFS_C_ORACLE")
         .expect("set LFS_C_ORACLE to the compiled tests/c_oracle executable");
     let mut cmd = Command::new(exe);
-    cmd.arg(command);
-    if let Some(name) = name {
-        cmd.arg(name);
-    }
+    cmd.args(args);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -50,7 +56,7 @@ fn oracle(command: &str, name: Option<&str>, image: &[u8], data: &[u8]) -> Vec<u
     let result = child.wait_with_output().unwrap();
     assert!(
         result.status.success(),
-        "C oracle {command} failed: {}, stderr: {}",
+        "C oracle {args:?} failed: {}, stderr: {}",
         result.status,
         String::from_utf8_lossy(&result.stderr)
     );
@@ -96,10 +102,73 @@ fn rust_read<D: BlockDevice>(device: &mut D) -> Vec<u8> {
     output
 }
 
+fn check_boundary_reads<D: BlockDevice>(device: &mut D, expected: &[u8]) {
+    let mut buffer = [0; 128];
+    let mut cache = Cache::new(&mut buffer);
+    let mut io = BlockIo::new(device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let dir = metadata::fetch(
+        &mut io,
+        &mut cache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    let file = File::open(&mut io, &mut cache, &dir, None, 1).unwrap();
+    for offset in [
+        0,
+        63,
+        64,
+        500,
+        503,
+        504,
+        507,
+        508,
+        511,
+        512,
+        1019,
+        1020,
+        1023,
+        1024,
+        expected.len(),
+        expected.len() + 1,
+    ] {
+        let mut actual = [0xa5; 41];
+        let read = file
+            .read_at(&mut io, &mut cache, &dir, offset, &mut actual)
+            .unwrap();
+        let start = offset.min(expected.len());
+        let end = (start + actual.len()).min(expected.len());
+        assert_eq!(
+            read,
+            end - start,
+            "length {}, offset {offset}",
+            expected.len()
+        );
+        assert_eq!(
+            &actual[..read],
+            &expected[start..end],
+            "length {}, offset {offset}",
+            expected.len()
+        );
+        assert!(actual[read..].iter().all(|&b| b == 0xa5));
+    }
+}
+
 fn rust_write<D: BlockDevice>(
     device: &mut D,
     data: &[u8],
     create: bool,
+) -> littlefs_rust::types::Result<()> {
+    rust_write_with_limit(device, data, create, CONFIG.block_count as u32)
+}
+
+fn rust_write_with_limit<D: BlockDevice>(
+    device: &mut D,
+    data: &[u8],
+    create: bool,
+    limit: u32,
 ) -> littlefs_rust::types::Result<()> {
     let mut read_buffer = [0; 128];
     let mut prog_buffer = [0; 128];
@@ -119,7 +188,7 @@ fn rust_write<D: BlockDevice>(
     // pair and use a disjoint range, rather than pretending to traverse a FS.
     let mut next = 32;
     let mut allocate = || {
-        if next >= CONFIG.block_count as u32 {
+        if next >= limit {
             return Err(Error::NoSpace);
         }
         let block = next;
@@ -154,6 +223,27 @@ fn rust_write<D: BlockDevice>(
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn ctz_boundary_lengths_round_trip_in_both_directions() {
+    let lengths = [
+        0, 1, 63, 64, 65, 127, 128, 129, 503, 504, 507, 508, 511, 512, 513, 1015, 1016, 1019, 1020,
+        1023, 1024, 1025, 1520, 2047, 2048, 2049, 4095, 4096, 4097, 8191,
+    ];
+    let empty = c_format();
+    for len in lengths {
+        let data: Vec<_> = (0..len).map(|i| (i * 37 + i / 251) as u8).collect();
+        let image = c_write(&empty, &data);
+        let mut from_c = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        assert_eq!(rust_read(&mut from_c), data, "C -> Rust length {len}");
+        check_boundary_reads(&mut from_c, &data);
+
+        let mut from_rust = MemoryBlockDevice::from_bytes(CONFIG, &empty).unwrap();
+        rust_write(&mut from_rust, &data, true).unwrap();
+        assert_eq!(c_read(from_rust.as_bytes()), data, "Rust -> C length {len}");
+        check_boundary_reads(&mut from_rust, &data);
+    }
 }
 
 #[test]
@@ -336,4 +426,239 @@ fn bad_data_block_is_reported_without_publishing_replacement() {
     );
     assert_eq!(c_read(device.0.as_bytes()), old);
     assert_eq!(rust_read(&mut device.0), old);
+}
+
+fn c_fault_write(
+    image: &[u8],
+    data: &[u8],
+    kind: &str,
+    cut: i32,
+    torn: bool,
+) -> (i32, usize, Vec<u8>) {
+    let cut = cut.to_string();
+    let torn = if torn { "1" } else { "0" };
+    let output = oracle_args(&["fault-write", "record", kind, &cut, torn], image, data);
+    let end = output.iter().position(|&b| b == b'\n').unwrap();
+    let header = std::str::from_utf8(&output[..end]).unwrap();
+    let fields: Vec<_> = header.split_whitespace().collect();
+    assert_eq!(fields.len(), 2);
+    let image = output[end + 1..].to_vec();
+    assert_eq!(image.len(), CONFIG.block_size * CONFIG.block_count);
+    (
+        fields[0].parse().unwrap(),
+        fields[1].parse().unwrap(),
+        image,
+    )
+}
+
+fn assert_recovered(image: &[u8], old: &[u8], new: &[u8], context: &str) {
+    let c = c_read(image);
+    assert!(c == old || c == new, "{context}: unexpected C contents");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+    assert_eq!(rust_read(&mut device), c, "{context}: readers disagree");
+}
+
+#[test]
+fn interrupted_c_writes_recover_in_both_readers() {
+    let old = b"stable before C replacement";
+    let image = c_write(&c_format(), old);
+    let new: Vec<_> = (0..1200).map(|i| (i * 19) as u8).collect();
+    for kind in ["r", "p", "e", "s"] {
+        let (result, count, complete) = c_fault_write(&image, &new, kind, -1, false);
+        assert_eq!(result, 0, "C baseline {kind}");
+        assert!(count > 0, "C baseline did not exercise {kind}");
+        assert_eq!(c_read(&complete), new);
+        for cut in 0..count {
+            for torn in if kind == "p" || kind == "e" {
+                &[false, true][..]
+            } else {
+                &[false][..]
+            } {
+                let (result, observed, interrupted) =
+                    c_fault_write(&image, &new, kind, cut as i32, *torn);
+                assert_eq!(result, -5, "C {kind} cut {cut}, torn {torn}");
+                assert_eq!(observed, cut + 1);
+                assert_recovered(
+                    &interrupted,
+                    old,
+                    &new,
+                    &format!("C {kind} cut {cut}, torn {torn}"),
+                );
+            }
+        }
+    }
+}
+
+struct FaultDevice {
+    inner: MemoryBlockDevice,
+    kind: char,
+    cut: Option<usize>,
+    count: Cell<usize>,
+    tripped: Cell<bool>,
+}
+
+impl FaultDevice {
+    fn new(image: &[u8], kind: char, cut: Option<usize>) -> Self {
+        Self {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+            kind,
+            cut,
+            count: Cell::new(0),
+            tripped: Cell::new(false),
+        }
+    }
+
+    fn check(&self, kind: char) -> littlefs_rust::Result<()> {
+        if self.tripped.get() {
+            return Err(Error::Io);
+        }
+        if self.kind == kind {
+            let count = self.count.get();
+            self.count.set(count + 1);
+            if self.cut == Some(count) {
+                self.tripped.set(true);
+                return Err(Error::Io);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BlockDevice for FaultDevice {
+    fn config(&self) -> Config {
+        CONFIG
+    }
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+        assert_eq!(off % GEOMETRY.read_size, 0);
+        assert_eq!(out.len() % GEOMETRY.read_size, 0);
+        self.check('r')?;
+        self.inner.read(block, off, out)
+    }
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+        assert_eq!(off % GEOMETRY.prog_size, 0);
+        assert_eq!(data.len() % GEOMETRY.prog_size, 0);
+        self.check('p')?;
+        self.inner.prog(block, off, data)?;
+        if self.kind == 'c' && !data.is_empty() {
+            self.count.set(self.count.get() + 1);
+            self.inner.prog(block, off, &[0xfe])?;
+        }
+        Ok(())
+    }
+    fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+        self.check('e')?;
+        self.inner.erase(block)
+    }
+    fn sync(&mut self) -> littlefs_rust::Result<()> {
+        self.check('s')
+    }
+}
+
+#[test]
+fn block_cache_operations_and_callback_errors_match_c() {
+    let erased = vec![0xff; CONFIG.block_size * CONFIG.block_count];
+    for kind in ['n', 'r', 'p', 'e', 's', 'c'] {
+        let label = kind.to_string();
+        let output = oracle_args(&["block", &label], &[], &[]);
+        let end = output.iter().position(|&b| b == b'\n').unwrap();
+        let header = std::str::from_utf8(&output[..end]).unwrap();
+        let values: Vec<i64> = header
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), 4);
+        assert_eq!(output.len() - end - 1, 32 + CONFIG.block_size);
+
+        let mut device = FaultDevice::new(&erased, kind, Some(0));
+        let mut rbuf = [0; 128];
+        let mut pbuf = [0; 128];
+        let mut rcache = Cache::new(&mut rbuf);
+        let mut pcache = Cache::new(&mut pbuf);
+        let mut overlay = [0; 32];
+        let mut crc = u32::MAX;
+        let mut cmp = -1;
+        let data: Vec<u8> = (0..21).map(|i| (i * 11 + 3) as u8).collect();
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let result = (|| {
+            io.erase(3)?;
+            io.prog(&mut pcache, &mut rcache, true, 3, 3, &data)?;
+            io.read(Some(&pcache), &mut rcache, 32, 3, 0, &mut overlay)?;
+            io.sync(&mut pcache, &mut rcache, true)?;
+            cmp = match io.compare(None, &mut rcache, 21, 3, 3, &data)? {
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Less => 1,
+                std::cmp::Ordering::Greater => 2,
+            };
+            io.crc_update(None, &mut rcache, 32, 3, 0..32, &mut crc)
+        })();
+        let error = match result {
+            Ok(()) => 0,
+            Err(Error::Io) => -5,
+            Err(Error::Corrupt) => -84,
+            other => panic!("unexpected Rust result {other:?}, kind {kind}"),
+        };
+        assert_eq!(
+            values,
+            [error, device.count.get() as i64, crc as i64, cmp],
+            "{kind}"
+        );
+        assert_eq!(&output[end + 1..end + 33], &overlay, "{kind} overlay");
+        assert_eq!(
+            &output[end + 33..],
+            &device.inner.as_bytes()[3 * CONFIG.block_size..4 * CONFIG.block_size],
+            "{kind} programmed block"
+        );
+    }
+}
+
+#[test]
+fn rust_propagates_each_block_callback_failure_and_preserves_a_valid_commit() {
+    let old = b"stable before Rust replacement";
+    let image = c_write(&c_format(), old);
+    let new: Vec<_> = (0..1200).map(|i| (i * 23) as u8).collect();
+    for kind in ['r', 'p', 'e', 's'] {
+        let mut complete = FaultDevice::new(&image, kind, None);
+        rust_write(&mut complete, &new, false).unwrap();
+        let count = complete.count.get();
+        assert!(count > 0, "Rust baseline did not exercise {kind}");
+        assert_eq!(c_read(complete.inner.as_bytes()), new);
+        for cut in 0..count {
+            let mut device = FaultDevice::new(&image, kind, Some(cut));
+            assert_eq!(
+                rust_write(&mut device, &new, false),
+                Err(Error::Io),
+                "{kind} cut {cut}"
+            );
+            assert!(device.tripped.get());
+            assert_recovered(
+                device.inner.as_bytes(),
+                old,
+                &new,
+                &format!("Rust {kind} cut {cut}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn allocation_exhaustion_does_not_publish_a_partial_file() {
+    let old = b"before exhaustion";
+    let image = c_write(&c_format(), old);
+    let new = vec![0x67; 2400];
+    for available in 0..5 {
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        assert_eq!(
+            rust_write_with_limit(&mut device, &new, false, 32 + available),
+            Err(Error::NoSpace),
+            "available {available}"
+        );
+        assert_recovered(device.as_bytes(), old, &new, "Rust allocator exhausted");
+        assert_eq!(c_read(device.as_bytes()), old);
+    }
+
+    let too_large = vec![0x35; CONFIG.block_count * CONFIG.block_size];
+    let (result, _, interrupted) = c_fault_write(&image, &too_large, "w", -1, false);
+    assert_eq!(result, -28, "C device should be exhausted");
+    assert_eq!(c_read(&interrupted), old);
+    assert_recovered(&interrupted, old, &too_large, "C device exhausted");
 }
