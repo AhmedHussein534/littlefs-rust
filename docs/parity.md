@@ -167,8 +167,8 @@ Overwrites preserve a CTZ prefix and copy the suffix with bounded scratch;
 seeking beyond EOF zero-fills the gap. Truncation preserves the cursor,
 zero-fills extensions and commits inline or CTZ snapshots on sync. Configured
 attributes are loaded into caller buffers and atomically published with the
-snapshot. Streaming opens follow C create, exclusive, truncate and append
-flag handling, including read-only combinations. After a write or commit
+snapshot. Streaming and buffered opens follow C create, exclusive, truncate
+and append flag handling, including read-only combinations. After a write or commit
 failure, sync and close on the errored handle do not publish partial data.
 The mount remains poisoned and requires recovery/remount; C-style same-handle
 retry after uncertain I/O is not supported. CTZ source snapshots are pinned
