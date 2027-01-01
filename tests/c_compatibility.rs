@@ -10218,6 +10218,98 @@ impl<D: BlockDevice> BlockDevice for BadMetadataDevice<D> {
     }
 }
 
+fn mounted_mkdir_bad_child<D: BlockDevice>(device: &mut D) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        116,
+    )?;
+    mount.mkdir_path(b"/child")?;
+    mount.stat(b"/child")?;
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn mounted_mkdir_retries_bad_child_commit_and_recovers_cuts() {
+    let image = c_format();
+    for mode in [MetadataFailure::Program, MetadataFailure::SilentProgram] {
+        let mut device = BadMetadataDevice {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            mode,
+            bad: None,
+            failed: false,
+            erases: Vec::new(),
+        };
+        mounted_mkdir_bad_child(&mut device).unwrap();
+        assert!(device.failed);
+        assert_eq!(
+            oracle("exists", Some("child"), device.inner.as_bytes(), &[]),
+            [2]
+        );
+    }
+    let make = |cut, torn| BadMetadataDevice {
+        inner: RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        },
+        mode: MetadataFailure::SilentProgram,
+        bad: None,
+        failed: false,
+        erases: Vec::new(),
+    };
+    let mut complete = make(None, false);
+    mounted_mkdir_bad_child(&mut complete).unwrap();
+    assert!(complete.failed);
+    for torn in [false, true] {
+        for cut in 0..complete.inner.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(mounted_mkdir_bad_child(&mut failed).is_err());
+            let repaired = oracle(
+                "mkconsistent",
+                Some("-"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            let exists = oracle("exists", Some("child"), &repaired, &[]);
+            assert!(exists == [0] || exists == [2], "cut {cut}, torn {torn}");
+            admin::mkconsistent(
+                &mut failed.inner.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            let exists = oracle("exists", Some("child"), failed.inner.device.as_bytes(), &[]);
+            assert!(exists == [0] || exists == [2], "cut {cut}, torn {torn}");
+        }
+    }
+}
+
 #[test]
 fn mounted_split_retries_unpublished_bad_pairs_and_recovers_cuts() {
     let mut image = c_format();
