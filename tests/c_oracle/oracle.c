@@ -167,7 +167,8 @@ int main(int argc, char **argv) {
                     && !(argc == 6 && !strcmp(argv[1], "fault-write")))
                 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
         if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count")) config.block_count = 0;
-        if (!strcmp(argv[1], "write-small")) config.block_count = 32;
+        if (!strcmp(argv[1], "write-small") ||
+                !strcmp(argv[1], "write-nested-small")) config.block_count = 32;
         if (!strcmp(argv[1], "gc")) config.compact_thresh = (lfs_size_t)-1;
         if (!strcmp(argv[1], "relocate-cut")) config.block_cycles = 1;
         if (lfs_mount(&lfs, &config) < 0) return 5;
@@ -242,10 +243,11 @@ int main(int argc, char **argv) {
             if (fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
             return 0;
         } else if (!strcmp(argv[1], "write") || !strcmp(argv[1], "write-small") ||
-                !strcmp(argv[1], "write-nested")) {
+                !strcmp(argv[1], "write-nested") || !strcmp(argv[1], "write-nested-small")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin)) return 6;
-            if (!strcmp(argv[1], "write-nested") && lfs_mkdir(&lfs, "dir") < 0) return 19;
+            if ((!strcmp(argv[1], "write-nested") || !strcmp(argv[1], "write-nested-small"))
+                    && lfs_mkdir(&lfs, "dir") < 0) return 19;
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;
             if (lfs_file_write(&lfs, &file, data, (lfs_size_t)n) != (lfs_ssize_t)n) return 8;
             if (lfs_file_close(&lfs, &file) < 0) return 9;
@@ -310,8 +312,21 @@ int main(int argc, char **argv) {
             int err = lfs_stat(&lfs, argv[2], &info);
             if (err < 0 && (strcmp(argv[1], "exists") || err != LFS_ERR_NOENT)) return 19;
             if (fputc(err < 0 ? 0 : info.type, stdout) == EOF) return 20;
-        } else if (!strcmp(argv[1], "size") || !strcmp(argv[1], "count")) {
-            lfs_ssize_t n = !strcmp(argv[1], "size") ? lfs_fs_size(&lfs) : (lfs_ssize_t)lfs.block_count;
+        } else if (!strcmp(argv[1], "size") || !strcmp(argv[1], "count")
+                || !strcmp(argv[1], "size-open-duplicate")) {
+            if (!strcmp(argv[1], "size-open-duplicate")) {
+                if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDONLY) < 0
+                        || (file.flags & LFS_F_INLINE)) return 16;
+                file.flags |= LFS_F_DIRTY | LFS_F_WRITING;
+                file.block = file.ctz.head;
+                file.pos = file.ctz.size;
+            }
+            lfs_ssize_t n = !strcmp(argv[1], "count")
+                ? (lfs_ssize_t)lfs.block_count : lfs_fs_size(&lfs);
+            if (!strcmp(argv[1], "size-open-duplicate")) {
+                file.flags &= ~(LFS_F_DIRTY | LFS_F_WRITING);
+                if (lfs_file_close(&lfs, &file) < 0) return 16;
+            }
             if (n < 0) return 16;
             unsigned char encoded[4] = {(unsigned char)n, (unsigned char)(n >> 8),
                 (unsigned char)(n >> 16), (unsigned char)(n >> 24)};
@@ -331,6 +346,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "read") && strcmp(argv[1], "getattr")
             && strcmp(argv[1], "stat") && strcmp(argv[1], "exists")
             && strcmp(argv[1], "size") && strcmp(argv[1], "count")
+            && strcmp(argv[1], "size-open-duplicate")
             && fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
     return 0;
 }
