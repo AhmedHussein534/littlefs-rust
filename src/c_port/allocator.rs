@@ -501,6 +501,141 @@ pub enum RelocationTopology<'a> {
     },
 }
 
+/// Freshly discovered reference topology for a non-root metadata pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveredRelocationTopology {
+    HardTail {
+        predecessor: Directory,
+    },
+    ChildInParentTail {
+        parent: Directory,
+        child_id: u16,
+    },
+    ChildWithPredecessor {
+        parent: Directory,
+        child_id: u16,
+        predecessor: Directory,
+    },
+}
+
+impl DiscoveredRelocationTopology {
+    fn borrowed(&self) -> RelocationTopology<'_> {
+        match self {
+            Self::HardTail { predecessor } => RelocationTopology::HardTail { predecessor },
+            Self::ChildInParentTail { parent, child_id } => RelocationTopology::ChildInParentTail {
+                parent,
+                child_id: *child_id,
+            },
+            Self::ChildWithPredecessor {
+                parent,
+                child_id,
+                predecessor,
+            } => RelocationTopology::ChildWithPredecessor {
+                parent,
+                child_id: *child_id,
+                predecessor,
+            },
+        }
+    }
+}
+
+fn same_metadata_pair(a: [u32; 2], b: [u32; 2]) -> bool {
+    a == b || a == [b[1], b[0]]
+}
+
+/// Discover and validate every parent/tail reference before relocating a pair.
+///
+/// The caller must serialize access and provide complete clean global state.
+/// Root relocation, orphaned or ambiguous topologies and non-v2.1 disks are
+/// rejected. The returned snapshots must not be used after any mutation.
+pub fn discover_relocation_topology<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    pair: [u32; 2],
+    global: metadata::GlobalState,
+    version: u32,
+) -> Result<(Directory, DiscoveredRelocationTopology)> {
+    global.require_no_pending_state()?;
+    if pair
+        .iter()
+        .any(|b| *b < 2 || *b as usize >= io.device.config().block_count)
+        || pair[0] == pair[1]
+    {
+        return Err(Error::Unsupported);
+    }
+    super::recovery::validate_relocation_topology(io, cache, version)?;
+    let mut current = [0, 1];
+    let mut previous: Option<Directory> = None;
+    let mut target = None;
+    let mut predecessor = None;
+    let mut parent = None;
+    for _ in 0..io.device.config().block_count {
+        if current == [LFS_NULL; 2] {
+            break;
+        }
+        let directory = metadata::fetch(io, cache, current, version, &mut 0)?;
+        if directory.pair.iter().any(|b| pair.contains(b)) {
+            if !same_metadata_pair(directory.pair, pair) || target.is_some() {
+                return Err(Error::Unsupported);
+            }
+            target = Some(directory);
+            predecessor = previous;
+        }
+        for id in 0..directory.count {
+            let found = match metadata::find_tag(
+                io,
+                cache,
+                &directory,
+                None,
+                Query {
+                    mask: (0x7ff << 20) | (0x3ff << 10),
+                    tag: Tag::new(LFS_TYPE_DIRSTRUCT, id, 0).0,
+                    offset: 0,
+                },
+            ) {
+                Ok(found) => found,
+                Err(Error::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if found.size != 8 {
+                return Err(Error::Corrupt);
+            }
+            let mut data = [0; 8];
+            io.read(None, cache, 8, found.block, found.offset, &mut data)?;
+            let reference = [
+                u32::from_le_bytes(data[..4].try_into().unwrap()),
+                u32::from_le_bytes(data[4..].try_into().unwrap()),
+            ];
+            if reference.iter().any(|b| pair.contains(b)) {
+                if !same_metadata_pair(reference, pair) || parent.is_some() {
+                    return Err(Error::Unsupported);
+                }
+                parent = Some((directory, id));
+            }
+        }
+        previous = Some(directory);
+        current = directory.tail;
+    }
+    if current != [LFS_NULL; 2] {
+        return Err(Error::Corrupt);
+    }
+    let directory = target.ok_or(Error::NotFound)?;
+    let predecessor = predecessor.ok_or(Error::Unsupported)?;
+    let topology = match (predecessor.split, parent) {
+        (true, None) => DiscoveredRelocationTopology::HardTail { predecessor },
+        (false, Some((parent, child_id))) if same_metadata_pair(parent.pair, predecessor.pair) => {
+            DiscoveredRelocationTopology::ChildInParentTail { parent, child_id }
+        }
+        (false, Some((parent, child_id))) => DiscoveredRelocationTopology::ChildWithPredecessor {
+            parent,
+            child_id,
+            predecessor,
+        },
+        _ => return Err(Error::Unsupported),
+    };
+    Ok((directory, topology))
+}
+
 /// Updated reference-pair snapshots returned after metadata relocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdatedRelocationTopology {
@@ -708,6 +843,52 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
             Err(error)
         }
     }
+}
+
+/// Compact a freshly fetched directory, discovering its topology when wear
+/// relocation is due. Identity fixups are applied to the supplied registry.
+/// A failed discovery performs no writes; a failed commit poisons the registry
+/// and lookahead and requires remount/recovery. Root expansion and bad-block
+/// retry remain unsupported.
+pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<(
+    Directory,
+    Option<TrackedMutation<UpdatedRelocationTopology>>,
+)> {
+    if !config.metadata_relocation_due(directory)? {
+        return registry.metadata_transaction(&[], |_| {
+            file::compact_directory(io, pcache, rcache, directory, Some(global), config, seed)
+                .map(|compacted| (compacted, None))
+        });
+    }
+    let (fresh, topology) =
+        discover_relocation_topology(io, rcache, directory.pair, global, config.disk_version)?;
+    if fresh != *directory {
+        return Err(Error::Unsupported);
+    }
+    compact_directory_with_relocation::<N, D>(
+        io,
+        pcache,
+        rcache,
+        &fresh,
+        topology.borrowed(),
+        global,
+        config,
+        seed,
+        lookahead,
+        registry,
+        scratch,
+    )
 }
 
 /// Compact a directory, relocating it first when its configured revision

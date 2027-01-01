@@ -126,8 +126,8 @@ inline-cache, allocation or serialization restrictions.
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
-moves unlink non-head split segments that become empty. Emptying a split head
-remains guarded. Directory creation
+moves unlink non-head split segments that become empty; empty split heads
+remain linked, matching C. Directory creation
 supports existing split parent segments using an orphan-marked predecessor
 commit when necessary. Empty directory removal uses an atomic parent update or, when its predecessor
 differs from its parent, an orphan-marked unlink; local global-state shares
@@ -138,7 +138,7 @@ after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
 Automatic splitting for other mutations, C's split-size policy, general
-empty-head removal, general orphan recovery, metadata relocation, and
+orphan recovery, metadata relocation, and
 production firmware integration remain incomplete. Mount does not perform
 recovery or upgrade older superblocks. Separate bounded recovery primitives
 are described below. The lifecycle handle does not
@@ -409,6 +409,12 @@ compile time like C `LFS_READONLY`, nor prevent writes through other handles.
 Mutable borrows prevent simultaneous access to a single `BlockIo` or cache in
 safe Rust, but provide no cross-instance/device locking: callers must serialize
 shared filesystem operations and coordinate external device access.
+With `std`, `c_port::synchronized::Synchronized` serializes entire closures
+over caller-owned filesystem state. An operation error blocks access until an
+explicit successful recovery closure; a panic permanently poisons the wrapper.
+All instances, buffers and handles must use the same wrapper; it cannot protect
+external aliases or other processes, and callbacks must not re-enter it. This
+is not C's lock/unlock callback ABI.
 
 `c_port::lifecycle::{format, mount, Options, Limits}` uses caller-provided read
 and program buffers sized to `Options::geometry.cache_size`. The device's
