@@ -3,7 +3,7 @@
 // Copyright (c) 2017, Arm Limited. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Bounded move and full-orphan recovery and superblock upgrades.
+//! Bounded move and orphan recovery and superblock upgrades.
 
 use super::{
     BlockIo, Cache,
@@ -44,13 +44,42 @@ pub(super) fn is_orphan_only(state: GlobalState) -> bool {
         && state.pair == [0, 0]
 }
 
-// Require every reference to identify exactly one whole directory head.
+#[derive(Clone, Copy)]
+struct PairReplacement {
+    old: [u32; 2],
+    new: [u32; 2],
+}
+
+fn fetch_chain<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    mut pair: [u32; 2],
+    version: u32,
+    replacement: Option<PairReplacement>,
+) -> Result<Directory> {
+    if let Some(replacement) = replacement {
+        if same_pair(pair, replacement.old) {
+            pair = replacement.new;
+        }
+    }
+    metadata::fetch(io, cache, pair, version, &mut 0)
+}
+
+// Require each reference to overlap exactly one directory head.
 fn reference_head<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     cache: &mut Cache<'_>,
     reference: [u32; 2],
     version: u32,
+    replacement: Option<PairReplacement>,
 ) -> Result<()> {
+    if reference[0] == reference[1]
+        || reference
+            .iter()
+            .any(|&block| block as usize >= io.device.config().block_count)
+    {
+        return Err(Error::Corrupt);
+    }
     let mut pair = [0, 1];
     let mut is_head = false;
     let mut found = false;
@@ -62,9 +91,9 @@ fn reference_head<D: BlockDevice>(
                 Err(Error::Unsupported)
             };
         }
-        let dir = metadata::fetch(io, cache, pair, version, &mut 0)?;
+        let dir = fetch_chain(io, cache, pair, version, replacement)?;
         if overlaps(dir.pair, reference) {
-            if !same_pair(dir.pair, reference) || !is_head || found {
+            if !is_head || found {
                 return Err(Error::Unsupported);
             }
             found = true;
@@ -75,22 +104,28 @@ fn reference_head<D: BlockDevice>(
     Err(Error::Corrupt)
 }
 
-// Inspect the whole chain before each write. Deliberately refuse half-orphans,
-// overlapping pairs, nonempty or split orphan heads, and ambiguous references.
-fn empty_orphan<D: BlockDevice>(
+enum OrphanRepair {
+    Half(Directory, PairReplacement),
+    Full(Directory, Directory),
+}
+
+// Inspect the whole chain before each write, prioritizing half-orphans as C does.
+fn find_orphan<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     cache: &mut Cache<'_>,
     version: u32,
-) -> Result<Option<(Directory, Directory)>> {
+    replacement: Option<PairReplacement>,
+) -> Result<Option<OrphanRepair>> {
     let mut pair = [0, 1];
     let mut predecessor: Option<Directory> = None;
     let mut orphan = None;
+    let mut half = None;
     let blocks = io.device.config().block_count;
     for _ in 0..blocks {
         if pair == [LFS_NULL; 2] {
-            return Ok(orphan);
+            return Ok(half.or(orphan));
         }
-        let dir = metadata::fetch(io, cache, pair, version, &mut 0)?;
+        let dir = fetch_chain(io, cache, pair, version, replacement)?;
         metadata::validate_recovery_compaction(io, cache, &dir)?;
 
         let mut other = [0, 1];
@@ -99,7 +134,7 @@ fn empty_orphan<D: BlockDevice>(
             if other == [LFS_NULL; 2] {
                 break;
             }
-            let entry = metadata::fetch(io, cache, other, version, &mut 0)?;
+            let entry = fetch_chain(io, cache, other, version, replacement)?;
             if overlaps(entry.pair, dir.pair) {
                 if !same_pair(entry.pair, dir.pair) {
                     return Err(Error::Unsupported);
@@ -113,12 +148,13 @@ fn empty_orphan<D: BlockDevice>(
         }
 
         let mut parent_count = 0;
+        let mut parent_pair = None;
         let mut scan = [0, 1];
         for _ in 0..blocks {
             if scan == [LFS_NULL; 2] {
                 break;
             }
-            let parent = metadata::fetch(io, cache, scan, version, &mut 0)?;
+            let parent = fetch_chain(io, cache, scan, version, replacement)?;
             for id in 0..parent.count {
                 if id == 0 {
                     match metadata::find_tag(
@@ -173,12 +209,10 @@ fn empty_orphan<D: BlockDevice>(
                     u32::from_le_bytes(bytes[..4].try_into().unwrap()),
                     u32::from_le_bytes(bytes[4..].try_into().unwrap()),
                 ];
-                reference_head(io, cache, reference, version)?;
+                reference_head(io, cache, reference, version, replacement)?;
                 if overlaps(reference, dir.pair) {
-                    if !same_pair(reference, dir.pair) {
-                        return Err(Error::Unsupported);
-                    }
                     parent_count += 1;
+                    parent_pair = Some(reference);
                 }
             }
             scan = parent.tail;
@@ -191,13 +225,18 @@ fn empty_orphan<D: BlockDevice>(
                 if parent_count > 1 {
                     return Err(Error::Unsupported);
                 }
-                if parent_count == 0 {
-                    if dir.count != 0 || dir.split {
-                        return Err(Error::Unsupported);
+                if let Some(reference) = parent_pair {
+                    if !same_pair(reference, dir.pair) && half.is_none() {
+                        half = Some(OrphanRepair::Half(
+                            pred,
+                            PairReplacement {
+                                old: dir.pair,
+                                new: reference,
+                            },
+                        ));
                     }
-                    if orphan.is_none() {
-                        orphan = Some((pred, dir));
-                    }
+                } else if orphan.is_none() {
+                    orphan = Some(OrphanRepair::Full(pred, dir));
                 }
             } else if parent_count != 0 {
                 return Err(Error::Unsupported);
@@ -209,13 +248,14 @@ fn empty_orphan<D: BlockDevice>(
     Err(Error::Corrupt)
 }
 
-/// Repair unambiguous empty full-orphans using same-pair transactions.
+/// Repair unambiguous half- and full-orphans using same-pair transactions.
 ///
 /// The caller must exclude all writers and handles. The complete v2.1 tail
 /// chain and every directory reference are revalidated before each commit.
-/// Half-orphans, nonempty or split orphan heads, simultaneous moves, metadata
-/// relocation and splitting are rejected. A failure may have committed; discard
-/// caches, remount and rebuild allocation state before retrying.
+/// Half-orphans require unchanged successor tails and raw global-state shares.
+/// Simultaneous moves, metadata relocation and new metadata splitting are
+/// rejected. A failure may have committed; discard caches, remount and rebuild
+/// allocation state before retrying.
 pub fn recover_orphans<D: BlockDevice>(
     device: &mut D,
     options: Options,
@@ -241,15 +281,59 @@ pub fn recover_orphans<D: BlockDevice>(
         let mut io = BlockIo::new(device, options.geometry)?;
         let mut rcache = Cache::new(read);
         let mut pcache = Cache::new(prog);
-        let orphan = empty_orphan(&mut io, &mut rcache, options.disk_version)?;
+        let orphan = find_orphan(&mut io, &mut rcache, options.disk_version, None)?;
         let config = FileConfig {
             disk_version: options.disk_version,
             file_max: limits.file_max,
             name_max: limits.name_max,
             inline_max: 0,
             metadata_max: None,
+            block_cycles: -1,
         };
-        if let Some((pred, orphan)) = orphan {
+        if let Some(OrphanRepair::Half(pred, replacement)) = orphan {
+            let old = metadata::fetch(
+                &mut io,
+                &mut rcache,
+                replacement.old,
+                options.disk_version,
+                &mut 0,
+            )?;
+            let new = metadata::fetch(
+                &mut io,
+                &mut rcache,
+                replacement.new,
+                options.disk_version,
+                &mut 0,
+            )?;
+            if old.split != new.split || !same_pair(old.tail, new.tail) {
+                return Err(Error::Unsupported);
+            }
+            metadata::validate_recovery_compaction(&mut io, &mut rcache, &new)?;
+            // Validate the entire chain that would become visible before publishing it.
+            find_orphan(
+                &mut io,
+                &mut rcache,
+                options.disk_version,
+                Some(replacement),
+            )?;
+            let mut share = GlobalState::default();
+            metadata::xor_global_state(&mut io, &mut rcache, &old, &mut share)?;
+            metadata::xor_global_state(&mut io, &mut rcache, &new, &mut share)?;
+            if share != GlobalState::default() {
+                return Err(Error::Unsupported);
+            }
+            file::commit_tail_and_state(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &pred,
+                Some((replacement.new, false)),
+                None,
+                share,
+                config,
+                seed,
+            )?;
+        } else if let Some(OrphanRepair::Full(pred, orphan)) = orphan {
             let mut share = GlobalState::default();
             metadata::xor_global_state(&mut io, &mut rcache, &orphan, &mut share)?;
             file::commit_tail_and_state(
@@ -321,7 +405,7 @@ pub fn recover_move<D: BlockDevice>(
     let mut pair = [0, 1];
     let mut source = None;
     // Mount has already validated this chain. Require an exact pair match:
-    // overlapping relocated pairs need the unsupported half-orphan repair.
+    // overlapping relocated move sources are not supported here.
     for _ in 0..io.device.config().block_count {
         if pair == [LFS_NULL; 2] {
             break;
@@ -378,6 +462,7 @@ pub fn recover_move<D: BlockDevice>(
                 name_max: mounted_limits.name_max,
                 inline_max: 0,
                 metadata_max: None,
+                block_cycles: -1,
             },
             0,
             Some(RecoveryCompaction {
@@ -465,6 +550,7 @@ pub fn upgrade_superblock<D: BlockDevice>(
             name_max: limits.name_max,
             inline_max: 0,
             metadata_max: None,
+            block_cycles: -1,
         },
         0,
         Some(RecoveryCompaction {

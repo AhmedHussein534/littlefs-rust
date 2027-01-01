@@ -93,6 +93,34 @@ The new half is committed before the predecessor is changed; after any error
 discard caches and remount before reclaiming blocks. It does not update parent
 references, track handles, retry bad blocks, or perform wear leveling.
 
+`file::relocate_child_in_parent_tail` handles the bounded case where a child
+has exactly two references: a parent entry and that same parent's soft tail.
+It commits the replacement first, then updates both references atomically in
+one parent append. The caller must validate uniqueness, reserve the replacement
+and exclude handles and writers; the operation fails closed if the parent
+needs compaction. After an error, remount before reclaiming blocks.
+
+`file::relocate_child_with_predecessor` supports a distinct parent and soft-tail
+predecessor under the same uniqueness, reservation and exclusion requirements.
+It preserves the child's tail and raw state share, marks a half-orphan with the
+parent update, then atomically updates the predecessor and clears the marker.
+The parent must be appendable. After any error remount and repair pending
+orphans before reclaiming blocks; general reference discovery, handle fixups
+and automatic relocation remain unsupported.
+
+`FileConfig::block_cycles` supplies the littlefs metadata wear interval;
+`metadata_relocation_due` reports the v2.9 revision trigger (excluding the
+fixed superblock pair). Same-pair compaction and split fail with `Unsupported`
+when relocation is due; automatic reference-safe relocation is not implemented.
+Negative intervals disable the trigger and zero is invalid. The lifecycle-only
+admin and recovery APIs do not expose this setting and currently disable it.
+
+`open_files::Registry::metadata_transaction` applies an explicit ordered
+insert/remove/split/relocate identity plan after a successful callback and
+poisons the registry on callback failure or panic. Callers must supply every
+effect; this does not derive plans, support cross-pair renames, or relax the
+underlying operations' existing handle and inline-cache safety restrictions.
+
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
@@ -155,8 +183,8 @@ block and one entry per reachable metadata pair. Insufficient scratch returns
 `Namespace::stat_into` and `DirCursor::read_into` similarly use caller-owned
 name buffers, reporting `NoMemory` when too short; a directory read may be
 retried without consuming that entry. Cyclic tails, malformed references, and overlapping
-nonidentical metadata pairs fail closed. Half-orphan relocation states that
-share a block between pairs therefore require external recovery.
+nonidentical metadata pairs fail closed. Supported half-orphan relocation states
+can be repaired by `recovery::recover_orphans` before traversal.
 
 Pass the traversal to `LookaheadAllocator` for file mutations. Set its
 `in_flight` slice to every externally held dirty or writing `InFlightChain`,
@@ -253,14 +281,15 @@ repair that state. It rejects unknown extension tags. Interrupted upgrades
 may be retried after remount. It does not relocate bad blocks or repair
 orphans.
 
-`recovery::recover_orphans` handles only empty, unsplit, unreferenced
-full-orphan heads. It repeatedly scans and validates the tail chain and every
-directory reference, unlinks one orphan per same-pair commit while transferring
-its raw MOVESTATE share, then clears the orphan count in a separate commit.
-Half-orphans, overlapping pairs, ambiguous references, nonempty/split orphans,
-simultaneous moves, relocation and splitting remain guarded. The repeated scans
-are bounded but may be expensive. Serialize access and discard caches and
-rebuild allocation state after errors. Interrupted repairs can be retried.
+`recovery::recover_orphans` fixes unambiguous half-orphans before full-orphans,
+including nonempty and split full-orphan heads. A half-orphan must have the same
+successor tail and raw global-state share in both overlapping pairs. It scans
+and validates the chain before and after the proposed repair, then atomically
+updates the predecessor. Full-orphan commits transfer the removed share. The
+orphan count is cleared separately. Ambiguous references, other half-orphans,
+simultaneous moves, relocation and new splitting remain guarded. The repeated
+scans may be expensive. Serialize access, and discard caches and rebuild
+allocation state after errors. Interrupted repairs can be retried.
 
 `require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem
@@ -287,20 +316,25 @@ may encounter the same block again. Custom allocators must explicitly opt in via
 `BlockAllocator::retry_bad_block` and guarantee transaction-local uniqueness;
 the default, and standalone `ctz::write_new`/`write_new_from`, still fail
 closed. Source reads, other I/O errors, and sync failures are not retried.
-Metadata relocation remains blocked by missing automatic directory splitting,
-parent/predecessor updates, and mounted filesystem-wide recovery.
+Automatic metadata relocation remains blocked by missing directory splitting,
+reference discovery, handle fixups, and mounted filesystem-wide recovery.
 Lookahead allocation only provides rotating allocation windows, not a complete
 wear-leveling policy or a record of erase counts.
 
 ## Filesystem-administration boundary
 
-`c_port::admin` operates on a quiescent device, without open file handles or
-uncommitted allocations, using caller-provided caches. Serialize access.
+`c_port::admin` operations except `size_with_open_files` require a quiescent
+device without open handles or uncommitted allocations. Serialize access.
 
 - `size` follows the metadata tail and committed CTZ chains like C
   `lfs_fs_size`, including repeated references but excluding orphan directory
   references not on that list. It applies pending moves but does not count
   externally held dirty or writing chains.
+- `size_with_open_files` additionally counts every dirty and writing CTZ chain
+  from a complete open-file registry, including unflushed cache overlays and
+  repeated references. Reservations alone are not counted. The caller must
+  supply enough scratch for every chain and reservation, and serialize access
+  to the device and registry.
 - `mkconsistent` performs supported upgrades, then moves, then bounded orphan
   repair. An error may leave earlier steps committed; remount and retry. Success
   does not prove general consistency.
@@ -313,8 +347,9 @@ uncommitted allocations, using caller-provided caches. Serialize access.
   allocation windows after growth.
 
 GC and growth compaction require consistent, non-overlapping metadata pairs
-with supported v2.9 tags and no extension tags. Compaction rejects local
-MOVESTATE shares and does not split, relocate, or retry bad blocks. A failed
+with supported v2.9 tags and no extension tags. On v2.1, compaction preserves
+local MOVESTATE shares when the normalized global state is clean; v2.0 local
+shares remain guarded. It does not split, relocate, or retry bad blocks. A failed
 operation can already have compacted earlier pairs or committed a write;
 discard caches and remount/recover before retrying. Growth may leave either
 the old or new geometry durable.
