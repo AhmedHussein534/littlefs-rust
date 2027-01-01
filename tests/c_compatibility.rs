@@ -8,7 +8,9 @@ use littlefs_rust::{
     BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
         BlockIo, Cache, Geometry, admin,
-        allocator::{FilesystemTraversal, Lookahead, LookaheadAllocator},
+        allocator::{
+            BlockAllocator, BlockTraversal, FilesystemTraversal, Lookahead, LookaheadAllocator,
+        },
         attributes,
         commit::{Commit, Source},
         config::DISABLED,
@@ -1807,6 +1809,81 @@ fn c_and_bounded_path_handle_exchange_ctz_data() {
     let mut expected = original;
     expected[510..521].copy_from_slice(b"cross-block");
     assert_eq!(c_read(device.as_bytes()), expected);
+}
+
+#[test]
+fn c_image_mutation_rescans_new_reservations() {
+    let original = vec![0x42; 1400];
+    let image = c_write(&c_format(), &original);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut rb = [0; 128];
+    let mut pb = [0; 128];
+    let mut rcache = Cache::new(&mut rb);
+    let mut pcache = Cache::new(&mut pb);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let dir = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    let mut live = [false; CONFIG.block_count];
+    FilesystemTraversal::new(FILE_CONFIG.disk_version)
+        .traverse(&mut io, &mut rcache, &dir, &mut |block| {
+            live[block as usize] = true;
+            Ok(())
+        })
+        .unwrap();
+    let free: Vec<_> = (0..CONFIG.block_count)
+        .filter(|&block| !live[block])
+        .collect();
+    let pending = free[0] as u32;
+    let reserved = free[1] as u32;
+    drop(io);
+    device.erase(reserved).unwrap();
+    device.prog(reserved, 0, &[0x35; 16]).unwrap();
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut bitmap = [0; 1];
+    let mut lookahead = Lookahead::new(CONFIG.block_count as u32, pending, &mut bitmap).unwrap();
+    {
+        let mut allocator = LookaheadAllocator::new(
+            &mut lookahead,
+            FilesystemTraversal::new(FILE_CONFIG.disk_version),
+        );
+        assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(pending));
+    }
+    let traversal = FilesystemTraversal {
+        disk_version: FILE_CONFIG.disk_version,
+        in_flight: &[],
+        reserved: &[reserved],
+    };
+    let mut scratch = [0; 128];
+    let contents = vec![0xa7; 900];
+    File::create(
+        &mut io,
+        &mut pcache,
+        &mut rcache,
+        &dir,
+        b"new",
+        &contents,
+        &mut scratch,
+        FILE_CONFIG,
+        seed,
+        LookaheadAllocator::new(&mut lookahead, traversal),
+    )
+    .unwrap();
+    drop(io);
+    let mut sentinel = [0; 16];
+    device.read(reserved, 0, &mut sentinel).unwrap();
+    assert_eq!(sentinel, [0x35; 16]);
+    assert_eq!(c_read(device.as_bytes()), original);
+    assert_eq!(
+        oracle("read", Some("new"), device.as_bytes(), &[]),
+        contents
+    );
 }
 
 fn check_boundary_reads<D: BlockDevice>(device: &mut D, expected: &[u8]) {
