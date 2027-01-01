@@ -120,7 +120,8 @@ impl Error {
     }
 }
 
-/// Physical geometry for a block device.
+/// Physical geometry for a block device. `block_count` is the available device
+/// capacity, not littlefs's optional configured or detected filesystem count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub block_size: usize,

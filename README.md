@@ -109,6 +109,13 @@ cache between calls; it does not expose the program cache or allocator. It
 reports pending global state and older superblocks rather than repairing them.
 External aliases and interior mutability must not change the underlying device
 while mounted. Unmount releases resources without a device sync, matching C.
+`mount_with_block_count` and `mount_managed_with_block_count` accept a separate
+filesystem count; zero detects it from the superblock. The device must report
+its actual physical capacity, which bounds the detected count. Managed reads
+and traversal are bounded by the filesystem count even on a larger device.
+The original mount functions still require the filesystem and device counts to
+match. When using the low-level mount, callers must likewise limit subsequent
+independent device operations to the discovered filesystem count.
 
 The `c_port::mutation` operations are low-level building blocks, not a writable
 mount. They require a complete normalized **zero** global state, a current

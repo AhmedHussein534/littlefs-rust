@@ -26,7 +26,7 @@ No row claims exhaustive behavioral equivalence.
 | Paths, stat, rename, mkdir, directory iteration: `lfs_stat`, `lfs_rename`, `lfs_mkdir`, `lfs_dir_*` | **Partial:** `namespace` and `mutation` operations | Existing split chains support file creation, selected removals and renames without dropping segments; same-pair replacement and cross-pair regular-file moves are supported. Empty directory removal is limited to atomic predecessor updates. `mkdir` can retry corrupt fresh child-pair erases with a reserving allocator, but not later commit failures. Directory replacement, cross-pair directory moves, automatic path splitting and general orphan recovery remain guarded. |
 | User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** ID-addressed get/set/remove and configured stateful or low-level opens | C-tested creation, data and attribute sync/close, clean resync and read/write reopen; Rust tests additionally cover write-only buffers, CTZ copying, capacity errors, stale directories, and interrupted commits including compaction. Full C handle lifecycle and concurrent namespace mutation remain missing. |
 | Global state, consistency, GC, growth and size: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, `lfs_fs_size` | **Partial:** state aggregation, bounded move recovery and clean superblock upgrade, and `admin::{mkconsistent,gc,grow,size}` | C differential tests exercise move recovery, clean upgrades, GC same-pair compaction, and growth after root compaction, including interrupted writes. Orphan repair, upgrades with pending state, GC compaction with local MOVESTATE shares, splitting and relocation remain unsupported. |
-| Errors, limits and config: `LFS_ERR_*`, `lfs_init`, `lfs_config` | **Different/partial:** `types::{CError,Error,Config}`, `c_port::config::Options` | All v2.9 error constants have Rust counterparts, but mapping does not establish operation-level equivalence; Rust-specific errors have no invented C codes. `lfs_init` asserts invalid parameters; `Options::resolve` returns `InvalidConfig` and additionally requires a resolved nonzero block count, bounded lookahead and an aligned metadata limit of at least 128 bytes. It validates `block_cycles` and `compact_thresh` but does not implement their policies. Mount has separate on-disk checks. |
+| Errors, limits and config: `LFS_ERR_*`, `lfs_init`, `lfs_config` | **Different/partial:** `types::{CError,Error,Config}`, `c_port::config::Options` | All v2.9 error constants have Rust counterparts, but mapping does not establish operation-level equivalence; Rust-specific errors have no invented C codes. `lfs_init` asserts invalid parameters; `Options::resolve` returns `InvalidConfig` and additionally requires a nonzero physical block count, bounded lookahead and an aligned metadata limit of at least 128 bytes. `mount_with_block_count` and `mount_managed_with_block_count` accept a separate zero configured count to detect the filesystem count. They reject disks larger than the physical device. `block_cycles` is validated but wear-level relocation is not implemented; `admin::gc` implements a guarded compaction threshold policy. |
 | Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal and read-only namespace alongside `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. C `LFS_NO_MALLOC` instead reports `NOMEM` for missing buffers, while Rust APIs require buffers. Read-only device views are not C compile-time `LFS_READONLY`; disk v2.0/v2.1 support is not the complete `LFS_MULTIVERSION` mode. C `LFS_THREADSAFE` wraps public calls in configured lock/unlock callbacks; Rust borrows do not synchronize separate instances. No migration, thread-safe wrapper, or complete C mode matrix. |
 
 ## Managed lifecycle boundary
@@ -36,7 +36,7 @@ Against vendored v2.9.3 `lfs_init`, `lfs_mount_`, `lfs_alloc_drop`, and
 resolves defaults, scans and normalizes global state, clamps the effective
 inline limit to the mounted attribute limit, seeds an empty lookahead window
 from the mount scan, and releases resources without syncing. Unlike C it
-requires a known nonzero device block count and caller-provided buffers, resets
+requires a known nonzero physical capacity and caller-provided buffers, resets
 the read cache across callbacks, and reports the upgrade requirement separately
 from the disk global state. Cache and allocator state are deliberately private.
 For allocation-enabled builds, `stat`, `open_file`, `live_block_count`, and
@@ -100,3 +100,24 @@ there is no volatile write buffer or reordering. Further work includes
 exhaustive corruption and bad-block recovery, additional geometries,
 and broader C operation sequences. These require explicit
 handling of the gaps in the table and must not be inferred from these tests.
+
+## Mount-count mode differential
+
+`tests/c_modes.rs` compares C and Rust mount results for a 16-block C fixture
+on a 32-block physical device with configured counts 0, 15, 16, 17 and 32. It
+compares only these results; Rust's physical-capacity and corrupt-reference
+checks are additional guards. Build the vendored oracle in a Developer
+PowerShell (repeat with the additional flags to test C's combined modes):
+
+```powershell
+New-Item -ItemType Directory -Force target\modes-oracle | Out-Null
+Push-Location target\modes-oracle
+cl /nologo /std:c11 /DLFS_NO_DEBUG /DLFS_NO_WARN /DLFS_NO_ERROR /DLFS_READONLY /DLFS_NO_MALLOC /DLFS_MULTIVERSION /I..\..\tests\c_oracle\littlefs ..\..\tests\c_modes_oracle.c ..\..\tests\c_oracle\littlefs\lfs.c ..\..\tests\c_oracle\littlefs\lfs_util.c /Fe:modes.exe
+Pop-Location
+$env:LFS_C_MODES_ORACLE = (Resolve-Path target\modes-oracle\modes.exe).Path
+cargo test --features c-oracle --test c_modes -- --ignored
+```
+
+These compile-time C modes do not certify corresponding Rust mode parity.
+A C callback ABI is a separate conditional goal, not implied by the Rust
+`BlockDevice` interface or by this executable protocol.

@@ -216,6 +216,21 @@ pub fn mount<'a, D: BlockDevice>(
     mount_inner(device, options, read, prog, false)
 }
 
+/// Mount with a filesystem block count separate from physical capacity.
+/// A count of zero detects the count from the superblock, as in C.
+/// The underlying device must report its actual physical capacity.
+/// Callers of independent low-level operations must enforce the discovered
+/// filesystem count themselves after unmounting this handle.
+pub fn mount_with_block_count<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: Options,
+    configured_block_count: u32,
+    read: &mut [u8],
+    prog: &mut [u8],
+) -> Result<Mounted<'a, D>> {
+    mount_count_inner(device, options, read, prog, Some(configured_block_count))
+}
+
 pub(super) fn mount_inner<'a, D: BlockDevice>(
     device: &'a mut D,
     options: Options,
@@ -223,8 +238,28 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
     prog: &mut [u8],
     allow_larger_device: bool,
 ) -> Result<Mounted<'a, D>> {
+    let expected = if allow_larger_device {
+        None
+    } else {
+        Some(device.config().block_count as u32)
+    };
+    mount_count_inner(device, options, read, prog, expected)
+}
+
+fn mount_count_inner<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: Options,
+    read: &mut [u8],
+    prog: &mut [u8],
+    expected_count: Option<u32>,
+) -> Result<Mounted<'a, D>> {
     let mut limits = validate(device, options, read, prog)?;
     let cfg = device.config();
+    if expected_count
+        .is_some_and(|count| count != 0 && (count < 2 || count as usize > cfg.block_count))
+    {
+        return Err(Error::InvalidConfig);
+    }
     let mut rcache = Cache::new(read);
     let _pcache = Cache::new(prog);
     let mut io = BlockIo::new(device, options.geometry)?;
@@ -235,6 +270,7 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
     let mut seed = 0;
     let mut root = None;
     let mut superblock = None;
+    let mut max_visited_block = 0;
     let mut global = GlobalState {
         tag: 0,
         pair: [0; 2],
@@ -243,9 +279,11 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
         if pair.contains(&LFS_NULL)
             || pair[0] == pair[1]
             || pair.iter().any(|b| *b as usize >= cfg.block_count)
+            || superblock.is_some_and(|sb: Superblock| pair.iter().any(|b| *b >= sb.block_count))
         {
             return Err(Error::Corrupt);
         }
+        max_visited_block = max_visited_block.max(pair[0]).max(pair[1]);
         if pair == tortoise || pair == [tortoise[1], tortoise[0]] {
             return Err(Error::Corrupt);
         }
@@ -302,13 +340,13 @@ pub(super) fn mount_inner<'a, D: BlockDevice>(
                         || sb.version > options.disk_version
                         || sb.block_size as usize != cfg.block_size
                         || sb.block_count < 2
-                        || if allow_larger_device {
-                            sb.block_count as usize > cfg.block_count
-                        } else {
-                            sb.block_count as usize != cfg.block_count
-                        }
+                        || sb.block_count as usize > cfg.block_count
+                        || expected_count.is_some_and(|count| count != 0 && count != sb.block_count)
                     {
                         return Err(Error::InvalidConfig);
+                    }
+                    if max_visited_block >= sb.block_count {
+                        return Err(Error::Corrupt);
                     }
                     for (disk, effective) in [
                         (sb.limits.name_max, &mut limits.name_max),
@@ -401,7 +439,10 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
         ) -> Result<R>,
     ) -> Result<R> {
         self.read.zero();
-        let mut device = super::read_only::ReadOnly::new(&*self.mounted.device);
+        let mut device = super::read_only::ReadOnly::limited(
+            &*self.mounted.device,
+            self.mounted.superblock.block_count,
+        );
         let mut io = BlockIo::new(&mut device, self.config.geometry())?;
         let result = operation(&mut io, &mut self.read);
         self.read.zero();
@@ -480,7 +521,10 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
         let mut traversal = FilesystemTraversal::new(self.mounted.superblock.version);
         let block_count = self.mounted.superblock.block_count;
         self.read.zero();
-        let mut device = super::read_only::ReadOnly::new(&*self.mounted.device);
+        let mut device = super::read_only::ReadOnly::limited(
+            &*self.mounted.device,
+            self.mounted.superblock.block_count,
+        );
         let mut io = BlockIo::new(&mut device, self.config.geometry())?;
         let result = self._lookahead.populate(block_count, |visit| {
             traversal.traverse(&mut io, &mut self.read, &root, visit)
@@ -555,9 +599,25 @@ pub fn mount_managed<'a, D: BlockDevice>(
     program: &'a mut [u8],
     lookahead: &'a mut [u8],
 ) -> Result<Managed<'a, D>> {
+    let block_count =
+        u32::try_from(device.config().block_count).map_err(|_| Error::InvalidConfig)?;
+    mount_managed_with_block_count(device, options, block_count, read, program, lookahead)
+}
+
+/// Managed mount with C's configured block count: zero detects the on-disk
+/// count; nonzero must match it. Physical capacity remains independently bounded
+/// by `BlockDevice::config`.
+pub fn mount_managed_with_block_count<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: config::Options,
+    configured_block_count: u32,
+    read: &'a mut [u8],
+    program: &'a mut [u8],
+    lookahead: &'a mut [u8],
+) -> Result<Managed<'a, D>> {
     let mut resolved = options.resolve(device.config())?;
     resolved.check_buffer_lengths(read, program, lookahead)?;
-    let mounted = mount(
+    let mounted = mount_with_block_count(
         device,
         Options {
             geometry: options.geometry,
@@ -568,9 +628,11 @@ pub fn mount_managed<'a, D: BlockDevice>(
                 attr_max: resolved.attr_max,
             },
         },
+        configured_block_count,
         read,
         program,
     )?;
+    resolved.set_block_count(mounted.superblock.block_count);
     resolved.file.name_max = mounted.limits.name_max;
     resolved.file.file_max = mounted.limits.file_max;
     resolved.attr_max = mounted.limits.attr_max;

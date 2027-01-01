@@ -162,6 +162,33 @@ fn managed_mount_rejects_bad_buffers_before_io_or_initialization() {
     ));
 }
 
+#[test]
+fn autodetected_managed_mount_traverses_with_filesystem_not_physical_count() {
+    let physical = Config {
+        block_size: 512,
+        block_count: 32,
+    };
+    let mut image = vec![0xff; physical.block_size * physical.block_count];
+    image[..CFG.block_size * CFG.block_count].copy_from_slice(include_bytes!("c_v2_9_3.img"));
+    let mut device = MemoryBlockDevice::from_bytes(physical, &image).unwrap();
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    let mut bitmap = [0; 8];
+    let mut mounted = lifecycle::mount_managed_with_block_count(
+        &mut device,
+        managed_options(),
+        0,
+        &mut read,
+        &mut prog,
+        &mut bitmap,
+    )
+    .unwrap();
+    assert_eq!(mounted.stat(b"/dir/data").unwrap().size, 6);
+    assert!(mounted.live_block_count().unwrap() > 0);
+    mounted.prepare_lookahead().unwrap();
+    assert_eq!(mounted.unmount().as_bytes(), image);
+}
+
 fn mount_result(device: &mut MemoryBlockDevice, options: Options) -> Result<(), Error> {
     lifecycle::mount(device, options, &mut [0; 64], &mut [0; 64]).map(|_| ())
 }
@@ -497,6 +524,55 @@ fn detects_missing_superblock_and_tail_cycles() {
         &[((0x600 << 20) | (0x3ff << 10) | 8, &tail)],
     );
     assert_eq!(mount_result(&mut device, options()), Err(Error::Corrupt));
+}
+
+#[test]
+fn autodetect_rejects_tail_pairs_outside_the_discovered_count() {
+    let physical = Config {
+        block_size: 512,
+        block_count: 32,
+    };
+    let mut device = MemoryBlockDevice::new_erased(physical).unwrap();
+    let mut tail = [0; 8];
+    tail[..4].copy_from_slice(&16u32.to_le_bytes());
+    tail[4..].copy_from_slice(&17u32.to_le_bytes());
+    let mut superblock = [0; 24];
+    for (chunk, value) in
+        superblock
+            .chunks_exact_mut(4)
+            .zip([DISK_VERSION, 512, 16, NAME_MAX, FILE_MAX, ATTR_MAX])
+    {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    let attrs: [(u32, &[u8]); 3] = [
+        (0x401 << 20, &[]),
+        ((0x0ff << 20) | 8, b"littlefs"),
+        ((0x201 << 20) | 24, &superblock),
+    ];
+    let tail_tag = (0x600 << 20) | (0x3ff << 10) | 8;
+    for root_contains_superblock in [true, false] {
+        if root_contains_superblock {
+            write_metadata(
+                &mut device,
+                0,
+                &[attrs[0], attrs[1], attrs[2], (tail_tag, &tail)],
+            );
+            write_metadata(&mut device, 16, &[]);
+        } else {
+            write_metadata(&mut device, 0, &[(tail_tag, &tail)]);
+            write_metadata(&mut device, 16, &attrs);
+        }
+        assert!(matches!(
+            lifecycle::mount_with_block_count(
+                &mut device,
+                options(),
+                0,
+                &mut [0; 64],
+                &mut [0; 64]
+            ),
+            Err(Error::Corrupt)
+        ));
+    }
 }
 
 #[test]
