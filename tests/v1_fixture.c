@@ -44,6 +44,8 @@ int main(int argc, char **argv) {
     memset(image, 0xff, sizeof image);
     lfs_t lfs;
     lfs_file_t file;
+    unsigned char large[2000];
+    for (size_t i = 0; i < sizeof large; i++) large[i] = (unsigned char)(i * 37 + 11);
     if (lfs_format(&lfs, &cfg) || lfs_mount(&lfs, &cfg)
             || lfs_mkdir(&lfs, "dir")
             || lfs_file_open(&lfs, &file, "alpha", LFS_O_WRONLY | LFS_O_CREAT)
@@ -51,6 +53,9 @@ int main(int argc, char **argv) {
             || lfs_file_close(&lfs, &file)
             || lfs_file_open(&lfs, &file, "dir/nested", LFS_O_WRONLY | LFS_O_CREAT)
             || lfs_file_write(&lfs, &file, "nested", 6) != 6
+            || lfs_file_close(&lfs, &file)
+            || lfs_file_open(&lfs, &file, "large", LFS_O_WRONLY | LFS_O_CREAT)
+            || lfs_file_write(&lfs, &file, large, sizeof large) != sizeof large
             || lfs_file_close(&lfs, &file) || lfs_unmount(&lfs)) return 2;
     FILE *f = fopen(argv[1], "wb");
     if (!f) return 3;

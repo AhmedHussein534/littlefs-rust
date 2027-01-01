@@ -36,7 +36,7 @@ static int erase(const struct lfs_config *c, lfs_block_t b) {
 static int sync_device(const struct lfs_config *c) { (void)c; return 0; }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
 #endif
@@ -52,6 +52,15 @@ int main(int argc, char **argv) {
     lfs_t lfs;
     struct lfs1 lfs1;
     if (lfs1_mount(&lfs, &lfs1, &cfg)) return 4;
+    if (argc == 4 && !strcmp(argv[1], "move")) {
+        lfs_block_t words[2] = {(lfs_block_t)strtoul(argv[2], NULL, 10),
+            (lfs_block_t)strtoul(argv[3], NULL, 10)};
+        int moved = lfs1_moved(&lfs, words);
+        if (moved < 0 || lfs1_unmount(&lfs)) return 8;
+        printf("%d\n", moved);
+        return 0;
+    }
+    if (argc != 3) return 2;
     lfs_block_t pair[2] = {(lfs_block_t)strtoul(argv[1], NULL, 10),
         (lfs_block_t)strtoul(argv[2], NULL, 10)};
     lfs1_dir_t dir;

@@ -52,8 +52,12 @@ fn inspects_upstream_v1_fixture_without_allocating_or_writing() {
         legacy::read_name(&mut io, &mut cache, &root, &file, &mut [0; 4]),
         Err(Error::NoMemory)
     );
+    let large = legacy::entry(&mut io, &mut cache, &root, file.next_offset)
+        .unwrap()
+        .unwrap();
+    assert_eq!(large.words[1], 2000);
     assert!(
-        legacy::entry(&mut io, &mut cache, &root, file.next_offset)
+        legacy::entry(&mut io, &mut cache, &root, large.next_offset)
             .unwrap()
             .is_none()
     );
@@ -65,6 +69,114 @@ fn inspects_upstream_v1_fixture_without_allocating_or_writing() {
     legacy::read_name(&mut io, &mut cache, &nested, &entry, &mut name).unwrap();
     assert_eq!((&name, entry.words[1]), (b"nested", 6));
     assert_eq!(dev.as_bytes(), original);
+}
+
+#[test]
+fn reads_v1_ctz_files_and_enforces_filesystem_bounds() {
+    let mut image = *include_bytes!("c_v1_7_2.img");
+    let original = image;
+    with_io(&mut image, |io, cache| {
+        let sb = legacy::mount(io, cache).unwrap();
+        let root = legacy::fetch(io, cache, sb.root).unwrap();
+        let dir = legacy::entry(io, cache, &root, 16).unwrap().unwrap();
+        let alpha = legacy::entry(io, cache, &root, dir.next_offset)
+            .unwrap()
+            .unwrap();
+        let large = legacy::entry(io, cache, &root, alpha.next_offset)
+            .unwrap()
+            .unwrap();
+        let mut data = [0; 2100];
+        assert_eq!(
+            legacy::read_file(io, cache, &sb, &alpha, 0, &mut data),
+            Ok(7)
+        );
+        assert_eq!(&data[..7], b"v1-data");
+        assert_eq!(
+            legacy::read_file(io, cache, &sb, &large, 0, &mut data),
+            Ok(2000)
+        );
+        for (i, &byte) in data[..2000].iter().enumerate() {
+            assert_eq!(
+                byte,
+                (i as u8).wrapping_mul(37).wrapping_add(11),
+                "byte {i}"
+            );
+        }
+        for offset in [0u32, 1, 503, 504, 507, 508, 511, 512, 999, 1999, 2000, 2001] {
+            let mut out = [0; 33];
+            let n = legacy::read_file(io, cache, &sb, &large, offset, &mut out).unwrap();
+            let expected = 2000usize.saturating_sub(offset as usize).min(out.len());
+            assert_eq!(n, expected);
+            for (i, &byte) in out[..n].iter().enumerate() {
+                assert_eq!(
+                    byte,
+                    (offset as u8)
+                        .wrapping_add(i as u8)
+                        .wrapping_mul(37)
+                        .wrapping_add(11)
+                );
+            }
+        }
+        let mut invalid = large;
+        invalid.words[0] = sb.block_count;
+        assert_eq!(
+            legacy::read_file(io, cache, &sb, &invalid, 0, &mut data),
+            Err(Error::Corrupt)
+        );
+        let mut smaller = sb;
+        smaller.block_count = 11;
+        assert_eq!(
+            legacy::read_file(io, cache, &smaller, &large, 0, &mut data),
+            Err(Error::Corrupt)
+        );
+        invalid = alpha;
+        invalid.kind |= 0x80;
+        assert_eq!(
+            legacy::read_file(io, cache, &sb, &invalid, 0, &mut data),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            legacy::read_file(io, cache, &sb, &dir, 0, &mut data),
+            Err(Error::Invalid)
+        );
+    });
+    assert_eq!(image, original);
+}
+
+fn set_pending_alpha(image: &mut [u8]) {
+    image[2 * 512 + 31] |= 0x80;
+    rewrite_crc(image, 2);
+}
+
+fn set_nested_duplicate(image: &mut [u8]) {
+    image[5 * 512 + 20..5 * 512 + 24].copy_from_slice(&6u32.to_le_bytes());
+    image[5 * 512 + 24..5 * 512 + 28].copy_from_slice(&7u32.to_le_bytes());
+    rewrite_crc(image, 5);
+}
+
+#[test]
+fn pending_move_visibility_matches_duplicate_and_fails_closed_on_cycles() {
+    let mut image = *include_bytes!("c_v1_7_2.img");
+    set_pending_alpha(&mut image);
+    let visibility = |io: &mut BlockIo<'_, SliceBlockDevice<'_>>, cache: &mut Cache<'_>| {
+        let sb = legacy::mount(io, cache).unwrap();
+        let root = legacy::fetch(io, cache, sb.root).unwrap();
+        let dir = legacy::entry(io, cache, &root, 16).unwrap().unwrap();
+        let alpha = legacy::entry(io, cache, &root, dir.next_offset)
+            .unwrap()
+            .unwrap();
+        legacy::entry_visible(io, cache, &sb, &alpha)
+    };
+    assert_eq!(with_io(&mut image, visibility), Ok(true));
+    set_nested_duplicate(&mut image);
+    assert_eq!(with_io(&mut image, visibility), Ok(false));
+    image[5 * 512 + 16] |= 0x80;
+    rewrite_crc(&mut image, 5);
+    assert_eq!(with_io(&mut image, visibility), Ok(true));
+    image[2 * 512 + 8..2 * 512 + 12].copy_from_slice(&3u32.to_le_bytes());
+    image[2 * 512 + 12..2 * 512 + 16].copy_from_slice(&2u32.to_le_bytes());
+    rewrite_crc(&mut image, 2);
+    assert_eq!(with_io(&mut image, visibility), Err(Error::Corrupt));
 }
 
 #[test]
@@ -254,5 +366,116 @@ fn v1_metadata_matches_v29_migration_reader() {
             c.lines().collect::<Vec<_>>(),
             "pair {pair:?}"
         );
+    }
+}
+
+#[cfg(feature = "c-oracle")]
+#[test]
+#[ignore = "requires LFS_C_V1_READER compiled from tests/c_v1_reader.c"]
+fn v1_pending_moves_match_v29_migration_reader() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let exe = std::env::var_os("LFS_C_V1_READER").expect("set LFS_C_V1_READER");
+    let mut image = *include_bytes!("c_v1_7_2.img");
+    set_pending_alpha(&mut image);
+    for duplicate in [false, true] {
+        if duplicate {
+            set_nested_duplicate(&mut image);
+        }
+        let mut child = Command::new(&exe)
+            .args(["move", "6", "7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&image).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let c_moved: u32 = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let visible = with_io(&mut image, |io, cache| {
+            let sb = legacy::mount(io, cache).unwrap();
+            let dir = legacy::fetch(io, cache, sb.root).unwrap();
+            let first = legacy::entry(io, cache, &dir, 16).unwrap().unwrap();
+            let candidate = legacy::entry(io, cache, &dir, first.next_offset)
+                .unwrap()
+                .unwrap();
+            legacy::entry_visible(io, cache, &sb, &candidate).unwrap()
+        });
+        assert_eq!(!visible, c_moved != 0);
+    }
+}
+
+#[cfg(feature = "c-oracle")]
+#[test]
+#[ignore = "requires LFS_C_V1_DATA compiled from tests/c_v1_data.c"]
+fn v1_file_reads_match_upstream_v1() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let exe = std::env::var_os("LFS_C_V1_DATA").expect("set LFS_C_V1_DATA");
+    let original = *include_bytes!("c_v1_7_2.img");
+    for (path, offset, count) in [
+        ("alpha", 0u32, 32usize),
+        ("dir/nested", 2, 10),
+        ("large", 0, 2000),
+        ("large", 503, 33),
+        ("large", 507, 33),
+        ("large", 511, 33),
+        ("large", 999, 513),
+        ("large", 1999, 33),
+        ("large", 2001, 4),
+    ] {
+        let mut child = Command::new(&exe)
+            .arg(path)
+            .arg(offset.to_string())
+            .arg(count.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&original).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut image = original;
+        let rust = with_io(&mut image, |io, cache| {
+            let sb = legacy::mount(io, cache).unwrap();
+            let root = legacy::fetch(io, cache, sb.root).unwrap();
+            let dir = legacy::entry(io, cache, &root, 16).unwrap().unwrap();
+            let alpha = legacy::entry(io, cache, &root, dir.next_offset)
+                .unwrap()
+                .unwrap();
+            let file = match path {
+                "alpha" => alpha,
+                "large" => legacy::entry(io, cache, &root, alpha.next_offset)
+                    .unwrap()
+                    .unwrap(),
+                _ => {
+                    let nested = legacy::fetch(io, cache, dir.words).unwrap();
+                    legacy::entry(io, cache, &nested, 16).unwrap().unwrap()
+                }
+            };
+            let mut out = vec![0; count];
+            let n = legacy::read_file(io, cache, &sb, &file, offset, &mut out).unwrap();
+            out.truncate(n);
+            out
+        });
+        assert_eq!(rust, output.stdout, "{path} at {offset}");
     }
 }

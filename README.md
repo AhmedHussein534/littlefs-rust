@@ -45,7 +45,7 @@ matching operation errors.
   optional `lifecycle::mount_managed` retains caller-owned read/program caches
   and lookahead storage, with C-style configuration and disk limit resolution.
 - Caller-buffered, read-only inspection of v1 superblocks and individual
-  metadata-pair entries; this is not v1 path/file access or migration.
+  metadata-pair entries, pending-move visibility, and CTZ file data; this is not v1 path access or migration.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
 - Restricted path-based mutations, including file creation and removal in

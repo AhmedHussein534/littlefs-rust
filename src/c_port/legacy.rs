@@ -6,13 +6,14 @@
 
 //! Read-only v1 metadata inspection. This is not a migration implementation.
 //!
-//! Entries are raw on-disk records: moved entries are not resolved, split
-//! directories are not followed automatically, and file contents are not read.
+//! Entries are raw on-disk records and split directories are not followed
+//! automatically. Separate operations resolve v1 move visibility and read
+//! regular-file CTZ data without modifying the filesystem.
 //! These APIs do not identify free blocks or establish that a filesystem is
 //! safe to modify. `fetch` bounds pairs by physical capacity, so callers must
 //! also reject pairs outside the block count returned by `mount`.
 
-use super::{BlockIo, Cache};
+use super::{BlockIo, Cache, ctz, read_only::ReadOnly};
 use crate::{
     BlockDevice,
     types::{Error, Result},
@@ -58,6 +59,22 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 
 fn valid_pair(pair: [u32; 2], count: usize) -> bool {
     pair[0] != pair[1] && pair.iter().all(|&b| (b as usize) < count)
+}
+
+fn validate_superblock<D: BlockDevice>(io: &BlockIo<'_, D>, sb: &Superblock) -> Result<()> {
+    let cfg = io.device.config();
+    if sb.version >> 16 != 1
+        || sb.version > 0x0001_0001
+        || sb.block_size as usize != cfg.block_size
+        || sb.block_count < 2
+        || sb.block_count as usize > cfg.block_count
+    {
+        return Err(Error::InvalidConfig);
+    }
+    if !valid_pair(sb.root, sb.block_count as usize) {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
 }
 
 /// Fetch a v1 metadata pair, validating CRC and comparing wrapping revisions.
@@ -133,18 +150,7 @@ pub fn mount<D: BlockDevice>(io: &mut BlockIo<'_, D>, cache: &mut Cache<'_>) -> 
         block_count: word(&bytes, 16),
         version: word(&bytes, 20),
     };
-    let cfg = io.device.config();
-    if sb.version >> 16 != 1
-        || sb.version > 0x0001_0001
-        || sb.block_size as usize != cfg.block_size
-        || sb.block_count < 2
-        || sb.block_count as usize > cfg.block_count
-    {
-        return Err(Error::InvalidConfig);
-    }
-    if !valid_pair(sb.root, sb.block_count as usize) {
-        return Err(Error::Corrupt);
-    }
+    validate_superblock(io, &sb)?;
     Ok(sb)
 }
 
@@ -216,4 +222,89 @@ pub fn read_name<D: BlockDevice>(
         &mut buffer[..len],
     )?;
     Ok(len)
+}
+
+/// Determine whether a v1 entry is visible under C's pending-move rule.
+/// The metadata tail chain must remain unchanged during this scan. This is a
+/// read-only visibility check, not recovery or a guarantee of consistency.
+pub fn entry_visible<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    sb: &Superblock,
+    candidate: &Entry,
+) -> Result<bool> {
+    validate_superblock(io, sb)?;
+    if candidate.kind & 0x80 == 0 {
+        return Ok(true);
+    }
+    let mut pair = fetch(io, cache, [0, 1])?.tail;
+    for _ in 0..sb.block_count {
+        if pair == [u32::MAX; 2] {
+            return Ok(true);
+        }
+        if !valid_pair(pair, sb.block_count as usize) {
+            return Err(Error::Corrupt);
+        }
+        let dir = fetch(io, cache, pair)?;
+        let mut offset = HEADER_SIZE;
+        while let Some(found) = entry(io, cache, &dir, offset)? {
+            if found.kind & 0x80 == 0 && found.words == candidate.words {
+                return Ok(false);
+            }
+            offset = found.next_offset;
+        }
+        pair = dir.tail;
+    }
+    if pair == [u32::MAX; 2] {
+        Ok(true)
+    } else {
+        Err(Error::Corrupt)
+    }
+}
+
+/// Read v1 regular-file data at an offset using caller-owned cache and output
+/// buffers. Pending-move entries must first be resolved by `entry_visible`;
+/// pass a copy with the move bit cleared only when it reports visible.
+/// CTZ block references are bounded by the validated filesystem count.
+pub fn read_file<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    sb: &Superblock,
+    file: &Entry,
+    offset: u32,
+    out: &mut [u8],
+) -> Result<usize> {
+    validate_superblock(io, sb)?;
+    if file.kind & 0x80 != 0 {
+        return Err(Error::Unsupported);
+    }
+    if file.kind != 0x11 {
+        return Err(Error::Invalid);
+    }
+    let [head, size] = file.words;
+    if offset >= size || out.is_empty() {
+        return Ok(0);
+    }
+    let wanted = out.len().min((size - offset) as usize);
+    let mut limited = ReadOnly::limited(&*io.device, sb.block_count);
+    let mut bounded_io = BlockIo::new(&mut limited, io.geometry)?;
+    let mut copied = 0;
+    while copied < wanted {
+        let pos = offset + copied as u32;
+        let (block, block_off) = ctz::find(&mut bounded_io, None, cache, head, size, pos)?;
+        if block_off >= sb.block_size as usize {
+            return Err(Error::Corrupt);
+        }
+        let len = (wanted - copied).min(sb.block_size as usize - block_off);
+        bounded_io.read(
+            None,
+            cache,
+            len,
+            block,
+            block_off,
+            &mut out[copied..copied + len],
+        )?;
+        copied += len;
+    }
+    Ok(copied)
 }
