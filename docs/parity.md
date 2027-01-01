@@ -27,7 +27,7 @@ No row claims exhaustive behavioral equivalence.
 | User attributes: `lfs_getattr`, `lfs_setattr`, `lfs_removeattr`, `lfs_file_opencfg` | **Partial:** ID-addressed get/set/remove and configured stateful or low-level opens | C-tested creation, data and attribute sync/close, clean resync and read/write reopen; Rust tests additionally cover write-only buffers, CTZ copying, capacity errors, stale directories, and interrupted commits including compaction. Full C handle lifecycle and concurrent namespace mutation remain missing. |
 | Global state, consistency, GC, growth and size: `lfs_fs_mkconsistent`, `lfs_fs_gc`, `lfs_fs_grow`, `lfs_fs_size` | **Partial:** state aggregation, bounded move recovery and clean superblock upgrade, and `admin::{mkconsistent,gc,grow,size}` | C differential tests exercise move recovery, clean upgrades, GC same-pair compaction, and growth after root compaction, including interrupted writes. Orphan repair, upgrades with pending state, GC compaction with local MOVESTATE shares, splitting and relocation remain unsupported. |
 | Errors, limits and config: `LFS_ERR_*`, `lfs_init`, `lfs_config` | **Different/partial:** `types::{CError,Error,Config}`, `c_port::config::Options` | All v2.9 error constants have Rust counterparts, but mapping does not establish operation-level equivalence; Rust-specific errors have no invented C codes. `lfs_init` asserts invalid parameters; `Options::resolve` returns `InvalidConfig` and additionally requires a nonzero physical block count, bounded lookahead and an aligned metadata limit of at least 128 bytes. `mount_with_block_count` and `mount_managed_with_block_count` accept a separate zero configured count to detect the filesystem count. They reject disks larger than the physical device. `block_cycles` is validated but wear-level relocation is not implemented; `admin::gc` implements a guarded compaction threshold policy. |
-| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal and read-only namespace alongside `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. C `LFS_NO_MALLOC` instead reports `NOMEM` for missing buffers, while Rust APIs require buffers. Read-only device views are not C compile-time `LFS_READONLY`; disk v2.0/v2.1 support is not the complete `LFS_MULTIVERSION` mode. C `LFS_THREADSAFE` wraps public calls in configured lock/unlock callbacks; Rust borrows do not synchronize separate instances. No migration, thread-safe wrapper, or complete C mode matrix. |
+| Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal and read-only namespace alongside `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. `legacy` inspects v1 superblocks and individual raw metadata pairs with caller buffers; it does not resolve moved entries, follow split tails, read file data or migrate. C `LFS_NO_MALLOC` instead reports `NOMEM` for missing buffers, while Rust APIs require buffers. Read-only device views are not C compile-time `LFS_READONLY`; disk v2.0/v2.1 support is not the complete `LFS_MULTIVERSION` mode. C `LFS_THREADSAFE` wraps public calls in configured lock/unlock callbacks; Rust borrows do not synchronize separate instances. No migration, thread-safe wrapper, or complete C mode matrix. |
 
 ## Managed lifecycle boundary
 
@@ -121,3 +121,28 @@ cargo test --features c-oracle --test c_modes -- --ignored
 These compile-time C modes do not certify corresponding Rust mode parity.
 A C callback ABI is a separate conditional goal, not implied by the Rust
 `BlockDevice` interface or by this executable protocol.
+
+## V1 metadata inspection
+
+The checked-in `tests/c_v1_7_2.img` was produced by `tests/v1_fixture.c`
+compiled against the unmodified upstream littlefs v1.7.2 (`lfs.c`,
+`lfs.h`, `lfs_util.c`, `lfs_util.h`). It contains a directory and two files.
+The no-allocation test inspects raw v1 entries; it does not perform migration.
+Additional guards reject invalid pair bounds, oversized on-disk geometry and
+malformed record lengths; these are not claims of C error equivalence.
+
+The optional differential test calls the v1 reader embedded in the vendored
+v2.9.3 migration code. From a Developer PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force target\modes-oracle | Out-Null
+Push-Location target\modes-oracle
+cl /nologo /std:c11 /DLFS_NO_DEBUG /DLFS_NO_WARN /DLFS_NO_ERROR /I..\..\tests\c_oracle\littlefs ..\..\tests\c_v1_reader.c ..\..\tests\c_oracle\littlefs\lfs_util.c /Fe:v1-reader.exe
+Pop-Location
+$env:LFS_C_V1_READER = (Resolve-Path target\modes-oracle\v1-reader.exe).Path
+cargo test --features c-oracle --test legacy -- --ignored
+```
+
+It compares three fixture pairs and selected CRC fallback and wrapping
+revision cases. It does not test v1 move resolution, split traversal, file
+contents, interrupted migration, or a full migration implementation.
