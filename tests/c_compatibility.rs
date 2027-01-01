@@ -13,7 +13,7 @@ use littlefs_rust::{
         commit::{Commit, Source},
         config::DISABLED,
         file::{File, FileConfig, drop_empty_segment, split_directory},
-        file_handle::{FileHandle, HandleTracker, OpenFlags, SeekFrom},
+        file_handle::{DirectFileHandle, FileHandle, HandleTracker, OpenFlags, SeekFrom},
         lifecycle::{self, Limits, Options},
         metadata::{self, GlobalState},
         mutation,
@@ -1564,6 +1564,80 @@ fn c_and_rust_stateful_file_sequence_agrees() {
     drop(io);
     assert_eq!(c_read(device.as_bytes()), c_read(&c_image));
     assert_eq!(c_read(&c_image), b"abcd");
+}
+
+#[test]
+fn c_and_bounded_path_handle_exchange_ctz_data() {
+    let original = vec![0x42; 1400];
+    let image = c_write(&c_format(), &original);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut rb = [0; 128];
+    let mut pb = [0; 128];
+    let mut scratch = [0; 32];
+    let mut bitmap = [0; 16];
+    let mut rcache = Cache::new(&mut rb);
+    let mut pcache = Cache::new(&mut pb);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let mut dir = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut tracker = HandleTracker::new();
+    let mut lookahead = Lookahead::new(CONFIG.block_count as u32, 2, &mut bitmap).unwrap();
+    let mut handle = DirectFileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pcache,
+        &mut rcache,
+        &ns,
+        &mut dir,
+        b"/record",
+        OpenFlags::RDWR,
+        &mut scratch,
+        FILE_CONFIG,
+        &mut seed,
+        LookaheadAllocator::new(
+            &mut lookahead,
+            FilesystemTraversal::new(FILE_CONFIG.disk_version),
+        ),
+    )
+    .unwrap();
+    let mut read = [0; 1400];
+    assert_eq!(
+        handle.read(&mut io, &mut rcache, &mut read),
+        Ok(original.len())
+    );
+    assert_eq!(read.as_slice(), original);
+    handle.seek(510, SeekFrom::Start).unwrap();
+    handle
+        .write(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            b"cross-block",
+            &mut scratch,
+            seed,
+            LookaheadAllocator::new(
+                &mut lookahead,
+                FilesystemTraversal::new(FILE_CONFIG.disk_version),
+            ),
+        )
+        .unwrap();
+    handle.close().unwrap();
+    drop(io);
+    let mut expected = original;
+    expected[510..521].copy_from_slice(b"cross-block");
+    assert_eq!(c_read(device.as_bytes()), expected);
 }
 
 fn check_boundary_reads<D: BlockDevice>(device: &mut D, expected: &[u8]) {

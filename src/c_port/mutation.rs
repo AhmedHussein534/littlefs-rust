@@ -23,7 +23,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 
-fn check(ns: &Namespace, config: FileConfig) -> Result<()> {
+pub(super) fn check(ns: &Namespace, config: FileConfig) -> Result<()> {
     if ns.disk_version != 0x0002_0001 || config.disk_version != ns.disk_version {
         return Err(Error::Unsupported);
     }
@@ -32,7 +32,7 @@ fn check(ns: &Namespace, config: FileConfig) -> Result<()> {
         .require_no_pending_state()
 }
 
-fn parent<'a, D: BlockDevice>(
+pub(super) fn parent<'a, D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
     cache: &mut Cache<'_>,

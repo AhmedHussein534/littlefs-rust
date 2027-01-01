@@ -18,6 +18,9 @@ use crate::{
 };
 use core::ops::{BitOr, BitOrAssign};
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+use super::{mutation, namespace::Namespace};
+
 /// C-compatible open flags. Unsupported combinations fail closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenFlags(u32);
@@ -59,9 +62,10 @@ impl BitOrAssign for OpenFlags {
 
 /// One tracker must be shared by all handle opens on a filesystem.
 ///
-/// The mutable borrow allows just one handle at a time. Dropping a dirty
-/// handle or a failed publication poisons the tracker; remount/recover before
-/// creating a new tracker. Bypassing this API requires external serialization.
+/// A mutable borrow allows one writer, while shared borrows allow multiple
+/// read-only handles. Dropping a dirty handle or a failed publication poisons
+/// the tracker; remount/recover before creating a new tracker. Bypassing this
+/// API requires external serialization.
 #[derive(Default, Debug)]
 pub struct HandleTracker {
     poisoned: bool,
@@ -84,6 +88,88 @@ pub enum SeekFrom {
     End,
 }
 
+struct BorrowedAllocator<'a, A>(&'a mut A);
+
+impl<D: BlockDevice, A: BlockAllocator<D>> BlockAllocator<D> for BorrowedAllocator<'_, A> {
+    fn begin(&mut self) -> Result<()> {
+        self.0.begin()
+    }
+    fn allocate(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+    ) -> Result<u32> {
+        self.0.allocate(io, rcache, directory)
+    }
+    fn retry_bad_block(&mut self, block: u32) -> bool {
+        self.0.retry_bad_block(block)
+    }
+    fn committed(&mut self) {
+        self.0.committed()
+    }
+    fn failed(&mut self) {
+        self.0.failed()
+    }
+}
+
+fn open_file<D: BlockDevice>(
+    tracker: &mut HandleTracker,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &mut Directory,
+    global: GlobalState,
+    name: &[u8],
+    flags: OpenFlags,
+    scratch: &mut [u8],
+    config: FileConfig,
+    seed: u32,
+    allocate: impl BlockAllocator<D>,
+) -> Result<File> {
+    if tracker.poisoned {
+        return Err(Error::Unsupported);
+    }
+    global.require_no_pending_state()?;
+    if flags.0 & 3 == 0
+        || flags.0 & !0xf03 != 0
+        || (!flags.writable()
+            && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::TRUNC.0 | OpenFlags::APPEND.0) != 0)
+        || directory.split
+    {
+        return Err(Error::Unsupported);
+    }
+    validate_name(name, config.name_max)?;
+    let found = metadata::lookup_name(io, rcache, directory, Some(global), name)?;
+    match found.entry_type {
+        Some(_) if flags.contains(OpenFlags::CREATE | OpenFlags::EXCL) => Err(Error::AlreadyExists),
+        Some(kind) if kind != LFS_TYPE_REG => Err(Error::IsDir),
+        Some(_) => File::open(io, rcache, directory, Some(global), found.id),
+        None if !flags.contains(OpenFlags::CREATE) => Err(Error::NotFound),
+        None => match File::create(
+            io,
+            pcache,
+            rcache,
+            directory,
+            name,
+            &[],
+            scratch,
+            config,
+            seed,
+            allocate,
+        ) {
+            Ok((updated, file)) => {
+                *directory = updated;
+                Ok(file)
+            }
+            Err(error) => {
+                tracker.poisoned = true;
+                Err(error)
+            }
+        },
+    }
+}
+
 /// Entire file contents are held in caller storage, not a C-sized cache.
 ///
 /// The directory and tracker are exclusively borrowed until close or drop.
@@ -103,6 +189,49 @@ pub struct FileHandle<'a> {
 }
 
 impl<'a> FileHandle<'a> {
+    /// Resolve a path from the supplied namespace and open its final name.
+    ///
+    /// The namespace must describe the current mounted filesystem. As with
+    /// [`Self::open`], all other access must be externally serialized.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_path<D: BlockDevice>(
+        tracker: &'a mut HandleTracker,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        namespace: &Namespace,
+        directory: &'a mut Directory,
+        path: &[u8],
+        flags: OpenFlags,
+        buffer: &'a mut [u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: &mut u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<Self> {
+        if tracker.poisoned {
+            return Err(Error::Unsupported);
+        }
+        mutation::check(namespace, config)?;
+        let (parent, name) = mutation::parent(namespace, io, rcache, path, seed)?;
+        *directory = parent;
+        Self::open(
+            tracker,
+            io,
+            pcache,
+            rcache,
+            directory,
+            namespace.global.unwrap(),
+            name,
+            flags,
+            buffer,
+            scratch,
+            config,
+            *seed,
+            allocate,
+        )
+    }
+
     /// Open a single name in an unsplit directory. `global` must be the
     /// complete normalized mount-time state, not an individual pair's share.
     /// The caller must additionally ensure mount/recovery and allocator safety,
@@ -122,49 +251,10 @@ impl<'a> FileHandle<'a> {
         seed: u32,
         allocate: impl BlockAllocator<D>,
     ) -> Result<Self> {
-        if tracker.poisoned {
-            return Err(Error::Unsupported);
-        }
-        global.require_no_pending_state()?;
-        if flags.0 & 3 == 0
-            || flags.0 & !0xf03 != 0
-            || (!flags.writable() && flags.0 & (Self::write_flags()) != 0)
-            || directory.split
-        {
-            return Err(Error::Unsupported);
-        }
-        validate_name(name, config.name_max)?;
-        let found = metadata::lookup_name(io, rcache, directory, Some(global), name)?;
-        let file = match found.entry_type {
-            Some(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
-            Some(kind) if kind != LFS_TYPE_REG => return Err(Error::IsDir),
-            Some(_) => File::open(io, rcache, directory, Some(global), found.id)?,
-            None if !flags.contains(OpenFlags::CREATE) => return Err(Error::NotFound),
-            None => {
-                let result = File::create(
-                    io,
-                    pcache,
-                    rcache,
-                    directory,
-                    name,
-                    &[],
-                    scratch,
-                    config,
-                    seed,
-                    allocate,
-                );
-                match result {
-                    Ok((updated, file)) => {
-                        *directory = updated;
-                        file
-                    }
-                    Err(error) => {
-                        tracker.poisoned = true;
-                        return Err(error);
-                    }
-                }
-            }
-        };
+        let file = open_file(
+            tracker, io, pcache, rcache, directory, global, name, flags, scratch, config, seed,
+            allocate,
+        )?;
         let trunc = flags.contains(OpenFlags::TRUNC);
         let len = if trunc { 0 } else { file.size() as usize };
         if len > config.file_max as usize {
@@ -187,10 +277,6 @@ impl<'a> FileHandle<'a> {
             pos: 0,
             dirty: trunc,
         })
-    }
-
-    const fn write_flags() -> u32 {
-        OpenFlags::CREATE.0 | OpenFlags::TRUNC.0 | OpenFlags::APPEND.0
     }
 
     pub fn tell(&self) -> u32 {
@@ -334,6 +420,381 @@ impl Drop for FileHandle<'_> {
     fn drop(&mut self) {
         if self.dirty {
             self.tracker.poisoned = true;
+        }
+    }
+}
+
+/// A read-only handle that may coexist with other `ReadFileHandle`s using the
+/// same tracker. Safe Rust excludes the writable handle APIs until every
+/// reader is dropped. All other filesystem access must still be serialized
+/// externally, and every directory snapshot must remain current.
+pub struct ReadFileHandle<'a> {
+    _tracker: &'a HandleTracker,
+    directory: &'a Directory,
+    file: File,
+    config: FileConfig,
+    pos: u32,
+}
+
+impl<'a> ReadFileHandle<'a> {
+    /// Open a single name in an unsplit directory.
+    pub fn open<D: BlockDevice>(
+        tracker: &'a HandleTracker,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &'a Directory,
+        global: GlobalState,
+        name: &[u8],
+        config: FileConfig,
+    ) -> Result<Self> {
+        if tracker.poisoned || directory.split {
+            return Err(Error::Unsupported);
+        }
+        global.require_no_pending_state()?;
+        validate_name(name, config.name_max)?;
+        let found = metadata::lookup_name(io, rcache, directory, Some(global), name)?;
+        let file = match found.entry_type {
+            None => return Err(Error::NotFound),
+            Some(kind) if kind != LFS_TYPE_REG => return Err(Error::IsDir),
+            Some(_) => File::open(io, rcache, directory, Some(global), found.id)?,
+        };
+        if file.size() > config.file_max {
+            return Err(Error::FileTooLarge);
+        }
+        Ok(Self {
+            _tracker: tracker,
+            directory,
+            file,
+            config,
+            pos: 0,
+        })
+    }
+
+    /// Resolve a path, rejecting split parents.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_path<D: BlockDevice>(
+        tracker: &'a HandleTracker,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        namespace: &Namespace,
+        directory: &'a mut Directory,
+        path: &[u8],
+        config: FileConfig,
+        seed: &mut u32,
+    ) -> Result<Self> {
+        if tracker.poisoned {
+            return Err(Error::Unsupported);
+        }
+        mutation::check(namespace, config)?;
+        let (parent, name) = mutation::parent(namespace, io, rcache, path, seed)?;
+        *directory = parent;
+        Self::open(
+            tracker,
+            io,
+            rcache,
+            directory,
+            namespace.global.unwrap(),
+            name,
+            config,
+        )
+    }
+
+    pub fn tell(&self) -> u32 {
+        self.pos
+    }
+    pub fn size(&self) -> u32 {
+        self.file.size()
+    }
+    pub fn rewind(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn seek(&mut self, offset: i32, whence: SeekFrom) -> Result<u32> {
+        let base = match whence {
+            SeekFrom::Start => 0,
+            SeekFrom::Current => i64::from(self.pos),
+            SeekFrom::End => i64::from(self.file.size()),
+        };
+        let next = base + i64::from(offset);
+        if next < 0 || next > i64::from(self.config.file_max) {
+            return Err(Error::OutOfBounds);
+        }
+        self.pos = next as u32;
+        Ok(self.pos)
+    }
+
+    pub fn read<D: BlockDevice>(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let count = self
+            .file
+            .read_at(io, rcache, self.directory, self.pos as usize, out)?;
+        self.pos += count as u32;
+        Ok(count)
+    }
+}
+
+/// Serialized, bounded-memory, write-through handle.
+///
+/// Unlike C's buffered handle, each nonempty write and truncate publishes
+/// immediately, rebuilding the CTZ chain with bounded scratch. This is not an
+/// incremental CTZ writer and does not provide C's sync visibility semantics.
+/// The tracker and directory must be shared exclusively across all operations,
+/// including other APIs. A failed mutation poisons the tracker.
+pub struct DirectFileHandle<'a> {
+    tracker: &'a mut HandleTracker,
+    directory: &'a mut Directory,
+    file: File,
+    flags: OpenFlags,
+    config: FileConfig,
+    pos: u32,
+}
+
+impl<'a> DirectFileHandle<'a> {
+    /// Open a single name in an unsplit directory. Truncation is published
+    /// during open. The same allocator and serialization requirements as
+    /// [`FileHandle::open`] apply.
+    pub fn open<D: BlockDevice>(
+        tracker: &'a mut HandleTracker,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &'a mut Directory,
+        global: GlobalState,
+        name: &[u8],
+        flags: OpenFlags,
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        mut allocate: impl BlockAllocator<D>,
+    ) -> Result<Self> {
+        let mut file = open_file(
+            tracker,
+            io,
+            pcache,
+            rcache,
+            directory,
+            global,
+            name,
+            flags,
+            scratch,
+            config,
+            seed,
+            BorrowedAllocator(&mut allocate),
+        )?;
+        if file.size() > config.file_max {
+            return Err(Error::FileTooLarge);
+        }
+        if flags.contains(OpenFlags::TRUNC) && file.size() != 0 {
+            match file.truncate(
+                io,
+                pcache,
+                rcache,
+                directory,
+                0,
+                scratch,
+                config,
+                seed,
+                BorrowedAllocator(&mut allocate),
+            ) {
+                Ok((updated, truncated)) => {
+                    *directory = updated;
+                    file = truncated;
+                }
+                Err(error) => {
+                    tracker.poisoned = true;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self {
+            tracker,
+            directory,
+            file,
+            flags,
+            config,
+            pos: 0,
+        })
+    }
+
+    /// Resolve a path from the current namespace, rejecting split parents.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_path<D: BlockDevice>(
+        tracker: &'a mut HandleTracker,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        namespace: &Namespace,
+        directory: &'a mut Directory,
+        path: &[u8],
+        flags: OpenFlags,
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: &mut u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<Self> {
+        if tracker.poisoned {
+            return Err(Error::Unsupported);
+        }
+        mutation::check(namespace, config)?;
+        let (parent, name) = mutation::parent(namespace, io, rcache, path, seed)?;
+        *directory = parent;
+        Self::open(
+            tracker,
+            io,
+            pcache,
+            rcache,
+            directory,
+            namespace.global.unwrap(),
+            name,
+            flags,
+            scratch,
+            config,
+            *seed,
+            allocate,
+        )
+    }
+
+    pub fn tell(&self) -> u32 {
+        self.pos
+    }
+    pub fn size(&self) -> u32 {
+        self.file.size()
+    }
+    pub fn rewind(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn seek(&mut self, offset: i32, whence: SeekFrom) -> Result<u32> {
+        let base = match whence {
+            SeekFrom::Start => 0,
+            SeekFrom::Current => i64::from(self.pos),
+            SeekFrom::End => i64::from(self.file.size()),
+        };
+        let next = base + i64::from(offset);
+        if next < 0 || next > i64::from(self.config.file_max) {
+            return Err(Error::OutOfBounds);
+        }
+        self.pos = next as u32;
+        Ok(self.pos)
+    }
+
+    pub fn read<D: BlockDevice>(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        if self.tracker.poisoned || !self.flags.readable() {
+            return Err(Error::Unsupported);
+        }
+        let count = self
+            .file
+            .read_at(io, rcache, self.directory, self.pos as usize, out)?;
+        self.pos += count as u32;
+        Ok(count)
+    }
+
+    pub fn write<D: BlockDevice>(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        data: &[u8],
+        scratch: &mut [u8],
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<usize> {
+        if self.tracker.poisoned || !self.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        let start = if self.flags.contains(OpenFlags::APPEND) {
+            core::cmp::max(self.pos, self.file.size())
+        } else {
+            self.pos
+        };
+        let end = (start as usize)
+            .checked_add(data.len())
+            .ok_or(Error::FileTooLarge)?;
+        if end > self.config.file_max as usize {
+            return Err(Error::FileTooLarge);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        match self.file.write_at(
+            io,
+            pcache,
+            rcache,
+            self.directory,
+            start as usize,
+            data,
+            scratch,
+            self.config,
+            seed,
+            allocate,
+        ) {
+            Ok((directory, file)) => {
+                *self.directory = directory;
+                self.file = file;
+                self.pos = end as u32;
+                Ok(data.len())
+            }
+            Err(error) => {
+                self.tracker.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn truncate<D: BlockDevice>(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        size: u32,
+        scratch: &mut [u8],
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<()> {
+        if self.tracker.poisoned || !self.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        if size > self.config.file_max {
+            return Err(Error::FileTooLarge);
+        }
+        match self.file.truncate(
+            io,
+            pcache,
+            rcache,
+            self.directory,
+            size as usize,
+            scratch,
+            self.config,
+            seed,
+            allocate,
+        ) {
+            Ok((directory, file)) => {
+                *self.directory = directory;
+                self.file = file;
+                Ok(())
+            }
+            Err(error) => {
+                self.tracker.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Writes are already published; closing releases the serialized borrow.
+    pub fn close(self) -> Result<()> {
+        if self.tracker.poisoned {
+            Err(Error::Unsupported)
+        } else {
+            Ok(())
         }
     }
 }
