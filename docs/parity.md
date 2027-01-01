@@ -65,6 +65,13 @@ filesystem, complete global state, fresh metadata, and does not automatically
 route ordinary mounted/path commits, retry bad metadata blocks, or expand the
 root. Unsupported and ambiguous topology remains fail-closed.
 
+`TrackedManaged::sync_buffered_file` automatically discovers and relocates a
+due non-root metadata pair when the buffered write needs compaction, then
+re-resolves its registered identity before publishing. Other buffered handles
+are fixed up by the same registry transaction. C and Rust recovery are tested
+at each observed write/sync cut. This does not yet route namespace operations
+or split a full segment automatically; unsupported relocation remains guarded.
+
 ## Managed lifecycle boundary
 
 Against vendored v2.9.3 `lfs_init`, `lfs_mount_`, `lfs_alloc_drop`, and
@@ -112,9 +119,9 @@ keep deleted files detached, and atomically publish configured attributes with
 data. Callers must use tracked namespace operations through `with_write`,
 provide complete traversal scratch, close every handle, and not mutate through
 untracked APIs. Buffered files must fit their caller-owned buffers. `open_append_file` also
-supports existing CTZ files and empty inline files without a whole-file buffer;
-writable opens require APPEND. It does not support creating files, nonempty
-inline conversion, overwrite, truncate, configured attributes, or full C error
+supports existing CTZ files, empty inline files and tracked creation without a whole-file buffer;
+writable opens require APPEND. It does not support nonempty inline conversion, overwrite, truncate,
+configured attributes, or full C error
 semantics. CTZ source snapshots are pinned and unpublished blocks are reserved
 until sync or close. Automatic metadata relocation and full C parity remain absent.
 Do not use separate untracked low-level mutation APIs concurrently with a handle.
