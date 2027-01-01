@@ -3,28 +3,294 @@
 // Copyright (c) 2017, Arm Limited. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Conservative recovery of a pending cross-directory move and upgrades.
+//! Bounded move and full-orphan recovery and superblock upgrades.
 
 use super::{
     BlockIo, Cache,
     commit::{Commit, Source},
     file::{self, FileConfig, RecoveryCompaction},
     lifecycle::{self, Options},
-    metadata::{self, GlobalState, Query},
+    metadata::{self, Directory, GlobalState, Query},
 };
 use crate::{
     BlockDevice,
-    format::{LFS_NULL, LFS_TYPE_DELETE, LFS_TYPE_DIR, LFS_TYPE_MOVESTATE, LFS_TYPE_REG, Tag},
+    format::{
+        LFS_NULL, LFS_TYPE_DELETE, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT, LFS_TYPE_MOVESTATE,
+        LFS_TYPE_REG, LFS_TYPE_SUPERBLOCK, Tag,
+    },
     types::{Error, Result},
 };
+
+fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
+    a == b || a == [b[1], b[0]]
+}
+
+fn overlaps(a: [u32; 2], b: [u32; 2]) -> bool {
+    a.iter().any(|block| b.contains(block))
+}
+
+pub(super) fn is_supported_move(state: GlobalState) -> bool {
+    let tag = Tag(state.tag);
+    tag.type3() == LFS_TYPE_DELETE
+        && tag.size() <= 0x1ff
+        && tag.id() != 0x3ff
+        && (state.tag & 0x8000_0000 != 0) == (state.orphan_count() != 0)
+}
+
+pub(super) fn is_orphan_only(state: GlobalState) -> bool {
+    state.tag & !0x8000_01ff == 0
+        && state.tag & 0x8000_0000 != 0
+        && state.orphan_count() != 0
+        && state.pair == [0, 0]
+}
+
+// Require every reference to identify exactly one whole directory head.
+fn reference_head<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    reference: [u32; 2],
+    version: u32,
+) -> Result<()> {
+    let mut pair = [0, 1];
+    let mut is_head = false;
+    let mut found = false;
+    for _ in 0..io.device.config().block_count {
+        if pair == [LFS_NULL; 2] {
+            return if found {
+                Ok(())
+            } else {
+                Err(Error::Unsupported)
+            };
+        }
+        let dir = metadata::fetch(io, cache, pair, version, &mut 0)?;
+        if overlaps(dir.pair, reference) {
+            if !same_pair(dir.pair, reference) || !is_head || found {
+                return Err(Error::Unsupported);
+            }
+            found = true;
+        }
+        is_head = !dir.split;
+        pair = dir.tail;
+    }
+    Err(Error::Corrupt)
+}
+
+// Inspect the whole chain before each write. Deliberately refuse half-orphans,
+// overlapping pairs, nonempty or split orphan heads, and ambiguous references.
+fn empty_orphan<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    cache: &mut Cache<'_>,
+    version: u32,
+) -> Result<Option<(Directory, Directory)>> {
+    let mut pair = [0, 1];
+    let mut predecessor: Option<Directory> = None;
+    let mut orphan = None;
+    let blocks = io.device.config().block_count;
+    for _ in 0..blocks {
+        if pair == [LFS_NULL; 2] {
+            return Ok(orphan);
+        }
+        let dir = metadata::fetch(io, cache, pair, version, &mut 0)?;
+        metadata::validate_recovery_compaction(io, cache, &dir)?;
+
+        let mut other = [0, 1];
+        let mut matches = 0;
+        for _ in 0..blocks {
+            if other == [LFS_NULL; 2] {
+                break;
+            }
+            let entry = metadata::fetch(io, cache, other, version, &mut 0)?;
+            if overlaps(entry.pair, dir.pair) {
+                if !same_pair(entry.pair, dir.pair) {
+                    return Err(Error::Unsupported);
+                }
+                matches += 1;
+            }
+            other = entry.tail;
+        }
+        if other != [LFS_NULL; 2] || matches != 1 {
+            return Err(Error::Corrupt);
+        }
+
+        let mut parent_count = 0;
+        let mut scan = [0, 1];
+        for _ in 0..blocks {
+            if scan == [LFS_NULL; 2] {
+                break;
+            }
+            let parent = metadata::fetch(io, cache, scan, version, &mut 0)?;
+            for id in 0..parent.count {
+                if id == 0 {
+                    match metadata::find_tag(
+                        io,
+                        cache,
+                        &parent,
+                        None,
+                        Query {
+                            mask: (0x7ff << 20) | (0x3ff << 10),
+                            tag: Tag::new(LFS_TYPE_SUPERBLOCK, id, 0).0,
+                            offset: 0,
+                        },
+                    ) {
+                        Ok(_) => continue,
+                        Err(Error::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let name = metadata::find_tag(
+                    io,
+                    cache,
+                    &parent,
+                    None,
+                    Query {
+                        mask: (0x780 << 20) | (0x3ff << 10),
+                        tag: Tag::new(0, id, 0).0,
+                        offset: 0,
+                    },
+                )?;
+                match Tag(name.tag).type3() {
+                    LFS_TYPE_REG => continue,
+                    LFS_TYPE_DIR => {}
+                    _ => return Err(Error::Unsupported),
+                }
+                let found = metadata::find_tag(
+                    io,
+                    cache,
+                    &parent,
+                    None,
+                    Query {
+                        mask: (0x7ff << 20) | (0x3ff << 10),
+                        tag: Tag::new(LFS_TYPE_DIRSTRUCT, id, 0).0,
+                        offset: 0,
+                    },
+                )?;
+                if found.size != 8 {
+                    return Err(Error::Corrupt);
+                }
+                let mut bytes = [0; 8];
+                io.read(None, cache, 8, found.block, found.offset, &mut bytes)?;
+                let reference = [
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                ];
+                reference_head(io, cache, reference, version)?;
+                if overlaps(reference, dir.pair) {
+                    if !same_pair(reference, dir.pair) {
+                        return Err(Error::Unsupported);
+                    }
+                    parent_count += 1;
+                }
+            }
+            scan = parent.tail;
+        }
+        if scan != [LFS_NULL; 2] {
+            return Err(Error::Corrupt);
+        }
+        if let Some(pred) = predecessor {
+            if !pred.split {
+                if parent_count > 1 {
+                    return Err(Error::Unsupported);
+                }
+                if parent_count == 0 {
+                    if dir.count != 0 || dir.split {
+                        return Err(Error::Unsupported);
+                    }
+                    if orphan.is_none() {
+                        orphan = Some((pred, dir));
+                    }
+                }
+            } else if parent_count != 0 {
+                return Err(Error::Unsupported);
+            }
+        }
+        predecessor = Some(dir);
+        pair = dir.tail;
+    }
+    Err(Error::Corrupt)
+}
+
+/// Repair unambiguous empty full-orphans using same-pair transactions.
+///
+/// The caller must exclude all writers and handles. The complete v2.1 tail
+/// chain and every directory reference are revalidated before each commit.
+/// Half-orphans, nonempty or split orphan heads, simultaneous moves, metadata
+/// relocation and splitting are rejected. A failure may have committed; discard
+/// caches, remount and rebuild allocation state before retrying.
+pub fn recover_orphans<D: BlockDevice>(
+    device: &mut D,
+    options: Options,
+    read: &mut [u8],
+    prog: &mut [u8],
+) -> Result<()> {
+    loop {
+        let mounted = lifecycle::mount(device, options, read, prog)?;
+        if mounted.needs_superblock_upgrade || mounted.superblock.version != 0x0002_0001 {
+            return Err(Error::Unsupported);
+        }
+        let state = mounted.global_state;
+        if state == GlobalState::default() {
+            return Ok(());
+        }
+        if !is_orphan_only(state) {
+            return Err(Error::Unsupported);
+        }
+        let root = mounted.root;
+        let limits = mounted.limits;
+        let seed = mounted.seed;
+        let device = mounted.unmount();
+        let mut io = BlockIo::new(device, options.geometry)?;
+        let mut rcache = Cache::new(read);
+        let mut pcache = Cache::new(prog);
+        let orphan = empty_orphan(&mut io, &mut rcache, options.disk_version)?;
+        let config = FileConfig {
+            disk_version: options.disk_version,
+            file_max: limits.file_max,
+            name_max: limits.name_max,
+            inline_max: 0,
+            metadata_max: None,
+        };
+        if let Some((pred, orphan)) = orphan {
+            let mut share = GlobalState::default();
+            metadata::xor_global_state(&mut io, &mut rcache, &orphan, &mut share)?;
+            file::commit_tail_and_state(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &pred,
+                Some((orphan.tail, orphan.split)),
+                None,
+                share,
+                config,
+                seed,
+            )?;
+        } else {
+            let delta = GlobalState {
+                tag: state.tag.wrapping_sub(1),
+                pair: state.pair,
+            };
+            file::commit_tail_and_state(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &root,
+                None,
+                None,
+                delta,
+                config,
+                seed,
+            )?;
+        }
+    }
+}
 
 /// Complete a pending move, compacting its source pair when needed.
 ///
 /// The filesystem is remounted and its entire tail chain aggregated before any
 /// writes. Only disk v2.1 is supported: v2.0 has no forward CRC to establish
-/// that an interrupted append left an erased tail. Orphans, superblock
-/// upgrades and relocation are not supported by this operation. Success
-/// does not establish general filesystem consistency
+/// that an interrupted append left an erased tail. Superblock upgrades and
+/// relocation are not supported by this operation. An orphan count may coexist
+/// and is preserved for subsequent orphan recovery. Success does not establish
+/// general filesystem consistency
 /// or authorize mounted writes. On any error, discard caches and remount; a
 /// failed sync may still have committed the transaction.
 pub fn recover_move<D: BlockDevice>(
@@ -43,11 +309,7 @@ pub fn recover_move<D: BlockDevice>(
     }
     let tag = Tag(global.tag);
     let id = tag.id();
-    if tag.type3() != LFS_TYPE_DELETE
-        || tag.size() != 0
-        || id == 0x3ff
-        || global.tag & 0x8000_0000 != 0
-    {
+    if !is_supported_move(global) {
         return Err(Error::Unsupported);
     }
     let disk_version = mounted.superblock.version;
@@ -97,7 +359,10 @@ pub fn recover_move<D: BlockDevice>(
     }
     let mut share = GlobalState::default();
     metadata::xor_global_state(&mut io, &mut rcache, &dir, &mut share)?;
-    share.xor(global);
+    share.xor(GlobalState {
+        tag: global.tag & 0x7fff_fc00,
+        pair: global.pair,
+    });
     if !dir.erased
         || file::metadata_capacity(io.device.config().block_size, dir.offset, disk_version) < 20
     {
