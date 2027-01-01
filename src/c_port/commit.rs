@@ -63,7 +63,7 @@ impl Commit {
             return Err(Error::InvalidConfig);
         }
 
-        io.erase(block)?;
+        io.erase_validate(rcache, block)?;
         let revision_bytes = revision.to_le_bytes();
         io.prog(pcache, rcache, false, block, 0, &revision_bytes)?;
         Ok(Self {

@@ -356,6 +356,33 @@ impl<'a, D: BlockDevice> BlockIo<'a, D> {
         self.check_range(block, 0, self.device.config().block_size)?;
         self.device.erase(block)
     }
+
+    /// Erases a block and verifies that every byte reads back as erased.
+    ///
+    /// This detects devices that report success after a partial or corrupt
+    /// erase. It does not make the block safe to retry or relocate; callers
+    /// must abandon the current mutation after an error.
+    pub fn erase_validate(&mut self, rcache: &mut Cache<'_>, block: u32) -> Result<()> {
+        self.check_cache(rcache)?;
+        self.check_range(block, 0, self.device.config().block_size)?;
+        rcache.drop_contents();
+        self.device.erase(block)?;
+
+        let block_size = self.device.config().block_size;
+        let chunk_size = self.geometry.cache_size;
+        let mut off = 0;
+        while off < block_size {
+            let len = min(chunk_size, block_size - off);
+            self.device.read(block, off, &mut rcache.buffer[..len])?;
+            if rcache.buffer[..len].iter().any(|byte| *byte != 0xff) {
+                rcache.drop_contents();
+                return Err(Error::Corrupt);
+            }
+            off += len;
+        }
+        rcache.drop_contents();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -370,6 +397,7 @@ mod tests {
         writes: Vec<(u32, usize, usize)>,
         fail_read: Cell<bool>,
         corrupt_write: bool,
+        corrupt_erase: bool,
         syncs: usize,
     }
 
@@ -384,6 +412,7 @@ mod tests {
                 writes: Vec::new(),
                 fail_read: Cell::new(false),
                 corrupt_write: false,
+                corrupt_erase: false,
                 syncs: 0,
             }
         }
@@ -412,7 +441,11 @@ mod tests {
         }
 
         fn erase(&mut self, block: u32) -> Result<()> {
-            self.inner.erase(block)
+            self.inner.erase(block)?;
+            if self.corrupt_erase {
+                self.inner.prog(block, 0, &[0])?;
+            }
+            Ok(())
         }
 
         fn sync(&mut self) -> Result<()> {
@@ -522,6 +555,58 @@ mod tests {
         io.read(Some(&pcache), &mut rcache, 1, 0, 0, &mut byte)
             .unwrap();
         assert_eq!(byte, [0x5a]);
+    }
+
+    #[test]
+    fn validated_erase_detects_corruption_and_invalidates_read_cache() {
+        let mut device = Device::new();
+        let mut read_buffer = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+
+        io.erase_validate(&mut rcache, 0).unwrap();
+        assert_eq!(rcache.block, None);
+
+        io.device.corrupt_erase = true;
+        assert_eq!(io.erase_validate(&mut rcache, 1), Err(Error::Corrupt));
+        assert_eq!(rcache.block, None);
+    }
+
+    #[test]
+    fn ctz_write_detects_corrupt_program_without_retrying_the_block() {
+        let mut device = Device::new();
+        device.corrupt_write = true;
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+
+        assert_eq!(
+            ctz::write_new(&mut io, &mut pcache, &mut rcache, &[0x5a; 300], || Ok(1)),
+            Err(Error::Corrupt)
+        );
+    }
+
+    #[test]
+    fn ctz_write_detects_corrupt_erase_without_retrying_the_block() {
+        let mut device = Device::new();
+        device.corrupt_erase = true;
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut allocations = 0;
+
+        assert_eq!(
+            ctz::write_new(&mut io, &mut pcache, &mut rcache, &[0x5a; 300], || {
+                allocations += 1;
+                Ok(1)
+            }),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(allocations, 1);
     }
 
     #[test]

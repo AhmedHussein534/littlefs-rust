@@ -90,7 +90,7 @@ pub fn write_new<D: BlockDevice>(
             io.prog(
                 pcache,
                 rcache,
-                false,
+                true,
                 block,
                 block_off,
                 &data[data_off..data_off + len],
@@ -130,7 +130,7 @@ pub fn write_new_from<D: BlockDevice>(
                 io.prog(
                     pcache,
                     rcache,
-                    false,
+                    true,
                     block,
                     block_off + copied,
                     &scratch[..count],
@@ -182,7 +182,7 @@ fn write_new_inner<D: BlockDevice>(
         if block as usize >= io.device.config().block_count {
             return Err(Error::Corrupt);
         }
-        io.erase(block)?;
+        io.erase_validate(rcache, block)?;
 
         if index > 0 {
             let skips = index.trailing_zeros() as usize + 1;
@@ -197,14 +197,7 @@ fn write_new_inner<D: BlockDevice>(
                     u32::try_from(logical_size).map_err(|_| Error::NoSpace)?,
                     target_pos,
                 )?;
-                io.prog(
-                    pcache,
-                    rcache,
-                    false,
-                    block,
-                    skip * 4,
-                    &target.to_le_bytes(),
-                )?;
+                io.prog(pcache, rcache, true, block, skip * 4, &target.to_le_bytes())?;
             }
         }
 
@@ -214,7 +207,7 @@ fn write_new_inner<D: BlockDevice>(
         write_data(io, pcache, rcache, block, start, data_off, chunk_len)?;
         data_off += chunk_len;
         logical_size = logical_size.checked_add(chunk_len).ok_or(Error::NoSpace)?;
-        io.sync(pcache, rcache, false)?;
+        io.sync(pcache, rcache, true)?;
         head = block;
         index = index.checked_add(1).ok_or(Error::NoSpace)?;
     }
