@@ -1129,8 +1129,8 @@ fn relocate_directory<D: BlockDevice>(
     }
 }
 
-// Only retry before any reference pair has been touched. A corruption reported
-// by another block or by sync has ambiguous provenance and is never retried.
+// Track writes to the selected block separately from all other writes.
+// A fault on another block or during sync has ambiguous provenance.
 pub(super) struct MetadataAttempt<'a, D> {
     device: &'a mut D,
     fresh: [u32; 2],

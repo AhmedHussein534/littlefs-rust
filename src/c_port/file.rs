@@ -1290,9 +1290,9 @@ pub fn drop_empty_segment<D: BlockDevice>(
 /// Only supported v2.1 metadata is accepted. A failed operation may have
 /// committed: discard caches and remount before retrying or reclaiming blocks.
 ///
-/// This is a same-pair primitive: it cannot split, relocate, fix handles, or
-/// retry bad blocks. In particular it must not be used to bypass recovery
-/// guards when those operations are required.
+/// This same-pair primitive retries an active append failure by compaction;
+/// it cannot split, relocate, fix handles, or replace a bad compaction target.
+/// It must not be used to bypass recovery guards when those are required.
 pub fn commit_tail_and_state<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1383,64 +1383,138 @@ pub fn commit_tail_and_state<D: BlockDevice>(
             updated.tail = tail;
             updated.split = split;
         }
-        return compact_directory_inner(
+        return compact_tail_state(
             io,
             pcache,
             rcache,
             &updated,
-            None,
             config,
             seed,
-            Some(RecoveryCompaction {
+            RecoveryCompaction {
                 delete_id,
                 share,
                 superblock: None,
-            }),
+            },
         );
     }
 
-    let mut commit = Commit::append(io, pcache, directory, config.metadata_max)?;
-    if let Some(id) = delete_id {
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_DELETE, id, 0).0,
-            Source::Memory(&[]),
-        )?;
-    }
-    if let Some((tail, split)) = tail {
-        let mut bytes = [0; 8];
-        bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
-        bytes[4..].copy_from_slice(&tail[1].to_le_bytes());
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(
-                if split {
-                    LFS_TYPE_HARDTAIL
-                } else {
-                    LFS_TYPE_SOFTTAIL
+    let mut attempt =
+        super::allocator::MetadataAttempt::new(&mut *io.device, [directory.pair[0]; 2]);
+    let outcome = {
+        let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+        (|| {
+            let mut commit = Commit::append(&traced, pcache, directory, config.metadata_max)?;
+            if let Some(id) = delete_id {
+                commit.attr(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    Tag::new(LFS_TYPE_DELETE, id, 0).0,
+                    Source::Memory(&[]),
+                )?;
+            }
+            if let Some((tail, split)) = tail {
+                let mut bytes = [0; 8];
+                bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
+                bytes[4..].copy_from_slice(&tail[1].to_le_bytes());
+                commit.attr(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    Tag::new(
+                        if split {
+                            LFS_TYPE_HARDTAIL
+                        } else {
+                            LFS_TYPE_SOFTTAIL
+                        },
+                        0x3ff,
+                        8,
+                    )
+                    .0,
+                    Source::Memory(&bytes),
+                )?;
+            }
+            if share_delta != GlobalState::default() {
+                commit.attr(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                    Source::Memory(&share.to_le_bytes()),
+                )?;
+            }
+            commit.finish(&mut traced, pcache, rcache, config.disk_version)
+        })()
+    };
+    match outcome {
+        Ok(_) => {}
+        Err(Error::Corrupt) if attempt.can_retry_active() => {
+            pcache.zero();
+            rcache.drop_contents();
+            let mut updated = *directory;
+            if let Some((tail, split)) = tail {
+                updated.tail = tail;
+                updated.split = split;
+            }
+            return compact_tail_state(
+                io,
+                pcache,
+                rcache,
+                &updated,
+                config,
+                seed,
+                RecoveryCompaction {
+                    delete_id,
+                    share,
+                    superblock: None,
                 },
-                0x3ff,
-                8,
-            )
-            .0,
-            Source::Memory(&bytes),
-        )?;
+            );
+        }
+        Err(error) => return Err(error),
     }
-    if share_delta != GlobalState::default() {
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-            Source::Memory(&share.to_le_bytes()),
-        )?;
-    }
-    commit.finish(io, pcache, rcache, config.disk_version)?;
     refresh_directory(io, rcache, directory, config.disk_version, seed)
+}
+
+fn compact_tail_state<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    config: FileConfig,
+    seed: u32,
+    recovery: RecoveryCompaction,
+) -> Result<Directory> {
+    if directory.pair == [0, 1] || directory.pair == [1, 0] {
+        let mut attempt =
+            super::allocator::MetadataAttempt::new(&mut *io.device, [directory.pair[1]; 2]);
+        let result = {
+            let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+            compact_directory_inner(
+                &mut traced,
+                pcache,
+                rcache,
+                directory,
+                None,
+                config,
+                seed,
+                Some(recovery),
+            )
+        };
+        return match result {
+            Err(Error::Corrupt) if attempt.can_retry() => Err(Error::NoSpace),
+            other => other,
+        };
+    }
+    compact_directory_inner(
+        io,
+        pcache,
+        rcache,
+        directory,
+        None,
+        config,
+        seed,
+        Some(recovery),
+    )
 }
 
 /// Relocate a hard-tail-only successor to one reserved replacement block.
@@ -1452,8 +1526,8 @@ pub fn commit_tail_and_state<D: BlockDevice>(
 /// files satisfying [`super::open_files::Registry::metadata_transaction`]'s
 /// snapshot requirements and operated through the tracked wrapper. `replacement` must
 /// be unreachable and reserved throughout the operation and any remount. This
-/// function does not discover references, fix handles, retry bad blocks, or
-/// relocate a parent or the root.
+/// function does not discover references, fix handles, retry a bad replacement,
+/// or relocate a parent or the root.
 ///
 /// The replacement is committed before the predecessor's pointer is changed.
 /// On any error the pointer update may nevertheless have committed: discard
@@ -1536,6 +1610,73 @@ pub fn relocate_hard_tail<D: BlockDevice>(
     Ok((predecessor, relocated))
 }
 
+fn commit_relocated_child_reference<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    parent: &Directory,
+    child_id: u16,
+    pair: &[u8; 8],
+    share: Option<GlobalState>,
+    global: GlobalState,
+    config: FileConfig,
+    seed: u32,
+) -> Result<Directory> {
+    let mut current = *parent;
+    let mut retried = false;
+    loop {
+        let mut attempt =
+            super::allocator::MetadataAttempt::new(&mut *io.device, [current.pair[0]; 2]);
+        let outcome = {
+            let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+            (|| {
+                let mut commit = Commit::append(&traced, pcache, &current, config.metadata_max)?;
+                commit.attr(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    Tag::new(LFS_TYPE_DIRSTRUCT, child_id, 8).0,
+                    Source::Memory(pair),
+                )?;
+                if let Some(share) = share {
+                    commit.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+                        Source::Memory(&share.to_le_bytes()),
+                    )?;
+                } else {
+                    commit.attr(
+                        &mut traced,
+                        pcache,
+                        rcache,
+                        Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+                        Source::Memory(pair),
+                    )?;
+                }
+                commit.finish(&mut traced, pcache, rcache, config.disk_version)
+            })()
+        };
+        match outcome {
+            Ok(_) => return refresh_directory(io, rcache, &current, config.disk_version, seed),
+            Err(Error::Corrupt) if !retried && attempt.can_retry_active() => {
+                pcache.zero();
+                rcache.drop_contents();
+                current =
+                    compact_directory(io, pcache, rcache, &current, Some(global), config, seed)?;
+                let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+                let needed = if share.is_some() { 28 } else { 24 };
+                if metadata_capacity(limit, current.offset, config.disk_version) < needed {
+                    return Err(Error::Unsupported);
+                }
+                retried = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Relocate a child whose sole parent and soft-tail predecessor are the same pair.
 ///
 /// Both references are replaced in one append commit, so interruption leaves
@@ -1544,7 +1685,7 @@ pub fn relocate_hard_tail<D: BlockDevice>(
 /// clean global state and supported metadata, and all writers and handles are
 /// excluded. `replacement` must be unreachable and remain reserved through
 /// remount. Both directory snapshots must be fresh. This does not discover
-/// references, fix handles, retry bad blocks, or relocate the parent.
+/// references, fix handles, retry a bad replacement, or relocate the parent.
 ///
 /// The parent must have space for a single append; compaction and split of the
 /// parent are not attempted. On any write error, discard caches and remount
@@ -1638,23 +1779,9 @@ pub fn relocate_child_in_parent_tail<D: BlockDevice>(
     let mut pair = [0; 8];
     pair[..4].copy_from_slice(&relocated.pair[0].to_le_bytes());
     pair[4..].copy_from_slice(&relocated.pair[1].to_le_bytes());
-    let mut commit = Commit::append(io, pcache, parent, config.metadata_max)?;
-    commit.attr(
-        io,
-        pcache,
-        rcache,
-        Tag::new(LFS_TYPE_DIRSTRUCT, child_id, 8).0,
-        Source::Memory(&pair),
+    let parent = commit_relocated_child_reference(
+        io, pcache, rcache, parent, child_id, &pair, None, global, config, seed,
     )?;
-    commit.attr(
-        io,
-        pcache,
-        rcache,
-        Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
-        Source::Memory(&pair),
-    )?;
-    commit.finish(io, pcache, rcache, config.disk_version)?;
-    let parent = refresh_directory(io, rcache, parent, config.disk_version, seed)?;
     Ok((parent, relocated))
 }
 
@@ -1665,8 +1792,8 @@ pub fn relocate_child_in_parent_tail<D: BlockDevice>(
 /// belong to a consistent filesystem with complete clean global state, and
 /// that all handles and concurrent writers are excluded. `replacement` must
 /// be unreachable and remain reserved until remount and traversal. This does
-/// not discover references, relocate either referring pair, retry bad blocks,
-/// or update handles.
+/// not discover references, relocate either referring pair, retry a bad
+/// replacement, or update handles.
 ///
 /// The replacement preserves the child's successor tail and raw state share.
 /// The parent entry and a C-compatible orphan marker are committed together,
@@ -1776,23 +1903,18 @@ pub fn relocate_child_with_predecessor<D: BlockDevice>(
     let mut pair = [0; 8];
     pair[..4].copy_from_slice(&relocated.pair[0].to_le_bytes());
     pair[4..].copy_from_slice(&relocated.pair[1].to_le_bytes());
-    let mut commit = Commit::append(io, pcache, parent, config.metadata_max)?;
-    commit.attr(
+    let parent = commit_relocated_child_reference(
         io,
         pcache,
         rcache,
-        Tag::new(LFS_TYPE_DIRSTRUCT, child_id, 8).0,
-        Source::Memory(&pair),
+        parent,
+        child_id,
+        &pair,
+        Some(parent_share),
+        global,
+        config,
+        seed,
     )?;
-    commit.attr(
-        io,
-        pcache,
-        rcache,
-        Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-        Source::Memory(&parent_share.to_le_bytes()),
-    )?;
-    commit.finish(io, pcache, rcache, config.disk_version)?;
-    let parent = refresh_directory(io, rcache, parent, config.disk_version, seed)?;
     let predecessor = commit_tail_and_state(
         io,
         pcache,

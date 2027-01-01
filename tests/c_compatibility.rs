@@ -11753,7 +11753,7 @@ fn root_expansion_retries_only_unpublished_bad_pairs() {
 }
 
 #[test]
-fn discovered_relocation_retries_only_unpublished_bad_metadata_blocks() {
+fn discovered_relocation_retries_bad_metadata_blocks() {
     let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
     let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
     discovering_compaction(&mut prepared, b"dir/record", true).unwrap();
@@ -11786,15 +11786,12 @@ fn discovered_relocation_retries_only_unpublished_bad_metadata_blocks() {
         failed: false,
         erases: Vec::new(),
     };
-    assert_eq!(
-        discovering_compaction(&mut device, b"dir/record", false),
-        Err(Error::Corrupt)
-    );
+    discovering_compaction(&mut device, b"dir/record", false).unwrap();
     assert!(device.failed);
     assert_eq!(
         device.erases.len(),
-        1,
-        "reference failure must not retry relocation"
+        2,
+        "reference failure compacts its own pair"
     );
     let repaired = oracle("mkconsistent", Some("-"), device.inner.as_bytes(), &[]);
     assert_eq!(
@@ -12092,7 +12089,7 @@ fn discovered_compaction_relocates_bad_inactive_half_and_recovers_cuts() {
 }
 
 #[test]
-fn discovered_bad_compaction_does_not_retry_reference_failure() {
+fn discovered_bad_compaction_fails_closed_on_frozen_parent() {
     struct BadReference(BadMetadataDevice<MemoryBlockDevice>);
     impl BlockDevice for BadReference {
         fn config(&self) -> Config {
@@ -12122,8 +12119,8 @@ fn discovered_bad_compaction_does_not_retry_reference_failure() {
         failed: false,
         erases: Vec::new(),
     });
-    assert_eq!(discovering_bad_compaction(&mut device), Err(Error::Corrupt));
-    assert_eq!(device.0.erases.len(), 2);
+    assert_eq!(discovering_bad_compaction(&mut device), Err(Error::NoSpace));
+    assert_eq!(device.0.erases.len(), 3);
     let repaired = oracle("mkconsistent", Some("-"), device.0.inner.as_bytes(), &[]);
     assert_eq!(
         oracle("read", Some("dir/record"), &repaired, &[]),
@@ -12240,6 +12237,278 @@ fn relocation_with_bad_fixed_parent_fails_closed_like_c() {
         b"nested"
     );
     assert_eq!(oracle("root-bad-compact", Some("-"), &image, &[]), b"-28\n");
+}
+
+#[test]
+fn relocation_retries_active_predecessor_and_recovers_cuts() {
+    use littlefs_rust::c_port::allocator::{
+        DiscoveredRelocationTopology, discover_relocation_topology,
+    };
+    let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let image = oracle("mkdir", Some("other"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    discovering_compaction(&mut device, b"dir/record", true).unwrap();
+    let image = device.as_bytes().to_vec();
+    let mut bytes = [0; 128];
+    let mut cache = Cache::new(&mut bytes);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let identity = identity_for_path(&ns, &mut io, &mut cache, b"dir/record");
+    let (_, topology) = discover_relocation_topology(
+        &mut io,
+        &mut cache,
+        identity.pair,
+        GlobalState::default(),
+        FILE_CONFIG.disk_version,
+    )
+    .unwrap();
+    let predecessor = match topology {
+        DiscoveredRelocationTopology::ChildWithPredecessor { predecessor, .. } => predecessor,
+        _ => panic!("expected separate predecessor"),
+    };
+    assert!(predecessor.erased && predecessor.offset + 20 + 28 <= CONFIG.block_size);
+    for mode in [MetadataFailure::Program, MetadataFailure::SilentProgram] {
+        let mut device = BadMetadataDevice {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            mode,
+            bad: Some(predecessor.pair[0]),
+            failed: false,
+            erases: Vec::new(),
+        };
+        discovering_compaction(&mut device, b"dir/record", false).unwrap();
+        assert!(device.failed);
+        assert!(device.erases.contains(&predecessor.pair[1]));
+        assert_eq!(
+            oracle("read", Some("dir/record"), device.inner.as_bytes(), &[]),
+            b"nested"
+        );
+    }
+    let make = |cut, torn| BadMetadataDevice {
+        inner: RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        },
+        mode: MetadataFailure::SilentProgram,
+        bad: Some(predecessor.pair[0]),
+        failed: false,
+        erases: Vec::new(),
+    };
+    let mut complete = make(None, false);
+    discovering_compaction(&mut complete, b"dir/record", false).unwrap();
+    assert!(complete.failed);
+    for torn in [false, true] {
+        for cut in 0..complete.inner.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(discovering_compaction(&mut failed, b"dir/record", false).is_err());
+            let repaired = oracle(
+                "mkconsistent",
+                Some("-"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            assert_eq!(
+                oracle("read", Some("dir/record"), &repaired, &[]),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+            admin::mkconsistent(
+                &mut failed.inner.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some("dir/record"),
+                    failed.inner.device.as_bytes(),
+                    &[]
+                ),
+                b"nested",
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
+#[test]
+fn relocation_retries_active_hard_tail_predecessor_and_recovers_cuts() {
+    let image = oracle("write", Some("alpha"), &c_format(), b"first");
+    let image = oracle("write", Some("zulu"), &image, b"last");
+    let mut baseline = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    split_image(&mut baseline).unwrap();
+    discovering_compaction(&mut baseline, b"zulu", true).unwrap();
+    let image = baseline.as_bytes().to_vec();
+    let mut bytes = [0; 128];
+    let mut cache = Cache::new(&mut bytes);
+    let mut io = BlockIo::new(&mut baseline, GEOMETRY).unwrap();
+    let parent = metadata::fetch(
+        &mut io,
+        &mut cache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    assert!(parent.split && parent.erased && parent.offset + 20 + 12 <= CONFIG.block_size);
+    for mode in [MetadataFailure::Program, MetadataFailure::SilentProgram] {
+        let mut device = BadMetadataDevice {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            mode,
+            bad: Some(parent.pair[0]),
+            failed: false,
+            erases: Vec::new(),
+        };
+        discovering_compaction(&mut device, b"zulu", false).unwrap();
+        assert!(device.failed);
+        assert!(device.erases.contains(&parent.pair[1]));
+        assert_eq!(
+            oracle("read", Some("zulu"), device.inner.as_bytes(), &[]),
+            b"last"
+        );
+    }
+    let make = |cut, torn| BadMetadataDevice {
+        inner: RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        },
+        mode: MetadataFailure::SilentProgram,
+        bad: Some(parent.pair[0]),
+        failed: false,
+        erases: Vec::new(),
+    };
+    let mut complete = make(None, false);
+    discovering_compaction(&mut complete, b"zulu", false).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.inner.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(discovering_compaction(&mut failed, b"zulu", false).is_err());
+            let repaired = oracle(
+                "mkconsistent",
+                Some("-"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            assert_eq!(
+                oracle("read", Some("zulu"), &repaired, &[]),
+                b"last",
+                "cut {cut}, torn {torn}"
+            );
+            admin::mkconsistent(
+                &mut failed.inner.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(
+                oracle("read", Some("zulu"), failed.inner.device.as_bytes(), &[]),
+                b"last",
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
+#[test]
+fn relocation_retries_active_parent_reference_and_recovers_cuts() {
+    for separate in [false, true] {
+        let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+        let image = if separate {
+            oracle("mkdir", Some("other"), &image, &[])
+        } else {
+            image
+        };
+        let mut baseline = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        discovering_compaction(&mut baseline, b"dir/record", true).unwrap();
+        let image = baseline.as_bytes().to_vec();
+        let mut bytes = [0; 128];
+        let mut cache = Cache::new(&mut bytes);
+        let mut io = BlockIo::new(&mut baseline, GEOMETRY).unwrap();
+        let parent = metadata::fetch(
+            &mut io,
+            &mut cache,
+            [0, 1],
+            FILE_CONFIG.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        assert!(parent.erased && parent.offset + 20 + 28 <= CONFIG.block_size);
+        for mode in [MetadataFailure::Program, MetadataFailure::SilentProgram] {
+            let mut device = BadMetadataDevice {
+                inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                mode,
+                bad: Some(parent.pair[0]),
+                failed: false,
+                erases: Vec::new(),
+            };
+            discovering_compaction(&mut device, b"dir/record", false).unwrap();
+            assert!(device.failed);
+            assert!(device.erases.contains(&parent.pair[1]));
+            assert_eq!(
+                oracle("read", Some("dir/record"), device.inner.as_bytes(), &[]),
+                b"nested"
+            );
+        }
+        let make = |cut, torn| BadMetadataDevice {
+            inner: RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                cut,
+                operations: 0,
+                torn,
+            },
+            mode: MetadataFailure::SilentProgram,
+            bad: Some(parent.pair[0]),
+            failed: false,
+            erases: Vec::new(),
+        };
+        let mut complete = make(None, false);
+        discovering_compaction(&mut complete, b"dir/record", false).unwrap();
+        assert!(complete.failed);
+        for torn in [false, true] {
+            for cut in 0..complete.inner.operations {
+                let mut failed = make(Some(cut), torn);
+                assert!(discovering_compaction(&mut failed, b"dir/record", false).is_err());
+                let repaired = oracle(
+                    "mkconsistent",
+                    Some("-"),
+                    failed.inner.device.as_bytes(),
+                    &[],
+                );
+                assert_eq!(
+                    oracle("read", Some("dir/record"), &repaired, &[]),
+                    b"nested",
+                    "cut {cut}, torn {torn}, separate {separate}"
+                );
+                admin::mkconsistent(
+                    &mut failed.inner.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_eq!(
+                    oracle(
+                        "read",
+                        Some("dir/record"),
+                        failed.inner.device.as_bytes(),
+                        &[]
+                    ),
+                    b"nested",
+                    "cut {cut}, torn {torn}, separate {separate}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

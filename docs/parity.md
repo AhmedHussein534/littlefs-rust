@@ -75,14 +75,16 @@ fail-closed. This includes the fixed root when its other half remains writable,
 with C/Rust interruption tests for inline and CTZ data.
 When fixed-root compaction cannot erase/program/verify its target, Rust returns
 `NoSpace` as C does. `root-bad-compact` probes C's result directly.
-Wear-triggered relocation during this fallback, namespace active-append retry,
-and reference-update retry are not yet implemented.
+Wear-triggered relocation during this fallback and namespace active-append
+retry are not yet implemented.
 
 Discovered child relocation prepares a full referring parent by same-pair
 compaction before publishing the replacement, for both co-located and distinct
-predecessors. It still refuses parents requiring a split or wear relocation.
-C and Rust recover each tested interruption; a corrupt fixed-parent compaction
-target returns the same `NoSpace` result as the C oracle.
+predecessors. Active parent-reference and predecessor-tail append corruption
+also retries by same-pair compaction, including orphan-state transfer. C and
+Rust recover tested interrupted retries. It still refuses referring pairs
+requiring a split or wear relocation; a corrupt fixed-parent compaction target
+returns the same `NoSpace` result as the C oracle.
 
 C v2.9 `lfs_dir_relocatingcommit` falls back from an active append returning
 `LFS_ERR_CORRUPT` to `lfs_dir_splittingcompact`; `lfs_dir_compact` retries a
