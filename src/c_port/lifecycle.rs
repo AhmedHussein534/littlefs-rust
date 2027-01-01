@@ -724,6 +724,21 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(self.registry.identities()?.count())
     }
 
+    /// Run a read-only operation while retaining the registry's poison guard.
+    pub fn with_read<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut BlockIo<'_, super::read_only::ReadOnly<'_, D>>,
+            &mut Cache<'_>,
+        ) -> Result<R>,
+    ) -> Result<R> {
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        self.managed.global_state().require_no_pending_state()?;
+        self.managed.with_read(operation)
+    }
+
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub fn stat(&mut self, path: &[u8]) -> Result<super::namespace::Info> {
         if self.registry.is_poisoned() {
@@ -1638,6 +1653,28 @@ impl AppendManagedFile<'_, '_> {
             .get_mut(index)
             .map(|attr| &mut *attr.buffer)
     }
+
+    /// Replace a configured writable attribute and mark it for the next sync.
+    pub fn set_attribute_buffer(&mut self, index: usize, value: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Error::BadFile);
+        }
+        if self.erred || !self.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        let attr = self
+            .attrs
+            .as_deref_mut()
+            .and_then(|attrs| attrs.get_mut(index))
+            .ok_or(Error::Invalid)?;
+        if attr.buffer.len() != value.len() {
+            return Err(Error::Invalid);
+        }
+        attr.buffer.copy_from_slice(value);
+        self.dirty = true;
+        Ok(())
+    }
+
     pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
         use super::file_handle::SeekFrom;
         if self.closed {

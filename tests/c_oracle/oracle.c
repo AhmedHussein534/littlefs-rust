@@ -318,8 +318,9 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[1], "setattr")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin) || lfs_setattr(&lfs, argv[2], 7, data, (lfs_size_t)n) < 0) return 21;
-        } else if (!strcmp(argv[1], "getattr")) {
-            lfs_ssize_t n = lfs_getattr(&lfs, argv[2], 7, data, sizeof(data));
+        } else if (!strcmp(argv[1], "getattr") || !strcmp(argv[1], "getattr-mtime")) {
+            uint8_t kind = !strcmp(argv[1], "getattr-mtime") ? 't' : 7;
+            lfs_ssize_t n = lfs_getattr(&lfs, argv[2], kind, data, sizeof(data));
             if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 21;
         } else if (!strcmp(argv[1], "stat") || !strcmp(argv[1], "exists")) {
             struct lfs_info info;
@@ -358,6 +359,7 @@ int main(int argc, char **argv) {
         if (result < 0) return 14;
     }
     if (strcmp(argv[1], "read") && strcmp(argv[1], "getattr")
+            && strcmp(argv[1], "getattr-mtime")
             && strcmp(argv[1], "stat") && strcmp(argv[1], "exists")
             && strcmp(argv[1], "size") && strcmp(argv[1], "count")
             && strcmp(argv[1], "size-open-duplicate")
