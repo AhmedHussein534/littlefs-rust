@@ -374,6 +374,11 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .ok_or(Error::BadFile)
     }
 
+    /// Validate ownership without making a poisoned registry usable again.
+    pub(super) fn contains_file(&self, id: FileId) -> bool {
+        self.index(id).is_ok()
+    }
+
     fn valid_identity(&self, identity: Identity) -> bool {
         identity.pair[0] < self.block_count
             && identity.pair[1] < self.block_count

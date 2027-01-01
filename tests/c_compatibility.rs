@@ -1594,6 +1594,175 @@ fn mounted_open_flags_match_c() {
     }
 }
 
+#[test]
+fn mounted_unlinked_dirty_file_remains_readable_without_resurrection() {
+    let old = vec![0x31; 400];
+    let image = c_write(&c_format(), &old);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        185,
+    )
+    .unwrap();
+    let mut cache = [0; 128];
+    let mut file = mounted
+        .open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)
+        .unwrap();
+    let mut reserved = [0; 16];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    mounted
+        .write_append_file::<2>(&mut file, b"tail", &mut scratch)
+        .unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut seed = 0;
+    mounted
+        .with_write(|io, rcache, pcache, _, registry| {
+            mutation::remove_tracked(
+                registry,
+                &ns,
+                io,
+                pcache,
+                rcache,
+                b"/record",
+                FILE_CONFIG,
+                &mut seed,
+                || Err(Error::NoSpace),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    mounted.sync_append_file(&mut file).unwrap();
+    file.seek(0, SeekFrom::Start).unwrap();
+    let mut contents = vec![0; 404];
+    assert_eq!(mounted.read_append_file(&mut file, &mut contents), Ok(404));
+    assert_eq!(&contents[..400], old);
+    assert_eq!(&contents[400..], b"tail");
+    mounted.close_append_file(&mut file).unwrap();
+    let device = mounted.try_unmount().ok().unwrap();
+    assert_eq!(
+        oracle("exists", Some("record"), device.as_bytes(), &[]),
+        [0]
+    );
+}
+
+fn erred_append_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 32];
+    let mut mounted = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        183,
+    )?;
+    let mut cache = [0; 128];
+    let mut file =
+        mounted.open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)?;
+    let mut reserved = [0; 32];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    let result = mounted
+        .write_append_file::<2>(&mut file, &[0xc8; 700], &mut scratch)
+        .and_then(|_| mounted.sync_append_file(&mut file));
+    if let Err(error) = result {
+        assert_eq!(mounted.sync_append_file(&mut file), Ok(()));
+        assert_eq!(mounted.close_append_file(&mut file), Ok(()));
+        assert_eq!(mounted.close_append_file(&mut file), Err(Error::BadFile));
+        assert!(mounted.try_unmount().is_err());
+        return Err(error);
+    }
+    mounted.close_append_file(&mut file)?;
+    mounted.try_unmount().ok().expect("handle closed");
+    Ok(())
+}
+
+#[test]
+fn errored_mounted_handle_syncs_and_closes_without_publication() {
+    let old = vec![0x31; 400];
+    let image = c_write(&c_format(), &old);
+    let mut expected = old.clone();
+    expected.extend_from_slice(&[0xc8; 700]);
+    let mut complete = RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    erred_append_transaction(&mut complete).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert!(erred_append_transaction(&mut failed).is_err(), "cut {cut}");
+            let contents = c_read(failed.device.as_bytes());
+            assert!(
+                contents == old || contents == expected,
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
 fn configured_append_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
     let options = littlefs_rust::c_port::config::Options {
         geometry: GEOMETRY,

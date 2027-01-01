@@ -1401,6 +1401,7 @@ pub struct AppendManagedFile<'data, 'attrs> {
     max: u32,
     flags: super::file_handle::OpenFlags,
     dirty: bool,
+    erred: bool,
     closed: bool,
 }
 
@@ -1434,7 +1435,7 @@ impl AppendManagedFile<'_, '_> {
         };
         let next = base + i64::from(offset);
         if next < 0 || next > i64::from(self.max) {
-            return Err(Error::OutOfBounds);
+            return Err(Error::Invalid);
         }
         self.position = next as u32;
         Ok(self.position)
@@ -1573,6 +1574,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             max,
             flags,
             dirty,
+            erred: false,
             closed: false,
         })
     }
@@ -1720,10 +1722,17 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let prefix_size = core::cmp::min(start, old_size);
         let prefix = match (original, prefix_size) {
             (Some(source), n) if n != 0 => {
-                let block = self.managed.with_read(|io, rcache| {
-                    super::ctz::find(io, None, rcache, source.head, source.size, n - 1)
-                        .map(|(block, _)| block)
-                })?;
+                let block = self
+                    .managed
+                    .with_read(|io, rcache| {
+                        super::ctz::find(io, None, rcache, source.head, source.size, n - 1)
+                            .map(|(block, _)| block)
+                    })
+                    .map_err(|error| {
+                        file.erred = true;
+                        self.registry.poison();
+                        error
+                    })?;
                 Some(super::open_files::Chain {
                     head: block,
                     size: n,
@@ -1769,6 +1778,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })();
         if let Err(error) = result {
             self.registry.poison();
+            file.erred = true;
             return Err(error);
         }
         file.position = end;
@@ -1798,10 +1808,17 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.chain = if size == 0 {
                     None
                 } else {
-                    let block = self.managed.with_read(|io, rcache| {
-                        super::ctz::find(io, None, rcache, chain.head, chain.size, size - 1)
-                            .map(|(block, _)| block)
-                    })?;
+                    let block = self
+                        .managed
+                        .with_read(|io, rcache| {
+                            super::ctz::find(io, None, rcache, chain.head, chain.size, size - 1)
+                                .map(|(block, _)| block)
+                        })
+                        .map_err(|error| {
+                            file.erred = true;
+                            self.registry.poison();
+                            error
+                        })?;
                     Some(super::open_files::Chain { head: block, size })
                 };
             } else {
@@ -1834,6 +1851,13 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         if file.closed {
             return Err(Error::BadFile);
         }
+        if file.erred {
+            return if self.registry.contains_file(file.id) {
+                Ok(())
+            } else {
+                Err(Error::BadFile)
+            };
+        }
         let identity = self.registry.identity(file.id)?;
         if !file.dirty {
             return Ok(());
@@ -1843,7 +1867,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let config = self.managed.config.file;
             let global = self.managed.mounted.global_state;
             let seed = self.managed.mounted.seed;
-            self.with_write(|io, rcache, pcache, lookahead, registry| {
+            let result = self.with_write(|io, rcache, pcache, lookahead, registry| {
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                 let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
@@ -1907,10 +1931,20 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         seed,
                     )
                 })
-            })?;
+            });
+            if let Err(error) = result {
+                file.erred = true;
+                self.registry.poison();
+                return Err(error);
+            }
         }
-        self.registry.published(file.id)?;
+        if let Err(error) = self.registry.published(file.id) {
+            file.erred = true;
+            self.registry.poison();
+            return Err(error);
+        }
         if let Err(error) = self.registry.set_chains(file.id, chain, None) {
+            file.erred = true;
             self.registry.poison();
             return Err(error);
         }
@@ -1920,6 +1954,10 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 
     pub fn close_append_file(&mut self, file: &mut AppendManagedFile) -> Result<()> {
         self.sync_append_file(file)?;
+        if file.erred {
+            file.closed = true;
+            return Ok(());
+        }
         self.registry.published(file.id)?;
         self.registry.unregister(file.id)?;
         file.closed = true;
