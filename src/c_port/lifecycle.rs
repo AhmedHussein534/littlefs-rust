@@ -7,7 +7,7 @@
 //!
 //! Managed mounts retain caller-provided caches and lookahead state. Path
 //! reads and serialized read handles are available when allocation is enabled;
-//! mounted writes and recovery are not yet supported.
+//! Mounted reads are available. Writable operations require an explicit consistency gate;`n//! recovery and mutation APIs remain caller-coordinated and fail closed.
 
 use super::{
     BlockIo, Cache, Geometry,
@@ -760,6 +760,184 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })
     }
 
+    /// Run mounted consistency repair before any write operation.
+    pub fn prepare_write(&mut self) -> Result<()> {
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        if self.managed.needs_superblock_upgrade()
+            || self.managed.global_state().has_move()
+            || self.managed.global_state().orphan_count() != 0
+        {
+            let mount_options = Options {
+                geometry: self.managed.config.geometry(),
+                disk_version: self.managed.config.file.disk_version,
+                limits: Limits {
+                    name_max: self.managed.config.file.name_max,
+                    file_max: self.managed.config.file.file_max,
+                    attr_max: self.managed.config.attr_max,
+                },
+            };
+            let result = super::admin::mkconsistent(
+                &mut *self.managed.mounted.device,
+                mount_options,
+                self.managed.read.buffer_mut(),
+                self.managed._program.buffer_mut(),
+            );
+            if let Err(error) = result {
+                self.registry.poison();
+                return Err(error);
+            }
+        }
+        self.managed.read.zero();
+        self.managed._program.zero();
+        let mount_options = Options {
+            geometry: self.managed.config.geometry(),
+            disk_version: self.managed.config.file.disk_version,
+            limits: Limits {
+                name_max: self.managed.config.file.name_max,
+                file_max: self.managed.config.file.file_max,
+                attr_max: self.managed.config.attr_max,
+            },
+        };
+        let remounted = mount_with_block_count(
+            &mut *self.managed.mounted.device,
+            mount_options,
+            self.managed.mounted.validated_block_count,
+            self.managed.read.buffer_mut(),
+            self.managed._program.buffer_mut(),
+        );
+        match remounted {
+            Ok(mounted) => {
+                if mounted.global_state.require_no_pending_state().is_err()
+                    || mounted.needs_superblock_upgrade
+                {
+                    self.registry.poison();
+                    return Err(Error::Unsupported);
+                }
+                self.managed.mounted.validated_block_count = mounted.validated_block_count;
+                self.managed.mounted.superblock = mounted.superblock;
+                self.managed.mounted.limits = mounted.limits;
+                self.managed.mounted.root = mounted.root;
+                self.managed.mounted.global_state = mounted.global_state;
+                self.managed.mounted.seed = mounted.seed;
+                self.managed.mounted.needs_superblock_upgrade = mounted.needs_superblock_upgrade;
+                mounted.unmount();
+                self.managed._lookahead.drop_window();
+                self.managed.read.zero();
+                self.managed._program.zero();
+                Ok(())
+            }
+            Err(error) => {
+                self.registry.poison();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn make_consistent(&mut self) -> Result<()> {
+        self.prepare_write()
+    }
+
+    pub fn is_write_ready(&self) -> bool {
+        !self.registry.is_poisoned()
+            && !self.managed.needs_superblock_upgrade()
+            && self
+                .managed
+                .global_state()
+                .require_no_pending_state()
+                .is_ok()
+    }
+
+    pub fn registry_mut(&mut self) -> &mut super::open_files::Registry<'slots, 'cache> {
+        &mut self.registry
+    }
+
+    pub fn lookahead_mut(&mut self) -> &mut Lookahead<'device> {
+        &mut self.managed._lookahead
+    }
+
+    pub fn with_write<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut BlockIo<'_, crate::block_device::Bounded<'_, D>>,
+            &mut Cache<'_>,
+            &mut Cache<'_>,
+            &mut Lookahead<'_>,
+            &mut super::open_files::Registry<'slots, 'cache>,
+        ) -> Result<R>,
+    ) -> Result<R> {
+        self.prepare_write()?;
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        self.managed.read.zero();
+        self.managed._program.zero();
+        let mut bounded = crate::block_device::Bounded::new(
+            &mut *self.managed.mounted.device,
+            self.managed.mounted.validated_block_count,
+        );
+        let mut io = BlockIo::new(&mut bounded, self.managed.config.geometry())?;
+        let result = operation(
+            &mut io,
+            &mut self.managed.read,
+            &mut self.managed._program,
+            &mut self.managed._lookahead,
+            &mut self.registry,
+        );
+        self.managed.read.zero();
+        self.managed._program.zero();
+        drop(io);
+        drop(bounded);
+        match result {
+            Ok(value) => {
+                let mount_options = Options {
+                    geometry: self.managed.config.geometry(),
+                    disk_version: self.managed.config.file.disk_version,
+                    limits: Limits {
+                        name_max: self.managed.config.file.name_max,
+                        file_max: self.managed.config.file.file_max,
+                        attr_max: self.managed.config.attr_max,
+                    },
+                };
+                let remounted = mount_with_block_count(
+                    &mut *self.managed.mounted.device,
+                    mount_options,
+                    self.managed.mounted.validated_block_count,
+                    self.managed.read.buffer_mut(),
+                    self.managed._program.buffer_mut(),
+                );
+                match remounted {
+                    Ok(mounted) => {
+                        if mounted.global_state.require_no_pending_state().is_err()
+                            || mounted.needs_superblock_upgrade
+                        {
+                            self.registry.poison();
+                            return Err(Error::Unsupported);
+                        }
+                        self.managed.mounted.validated_block_count = mounted.validated_block_count;
+                        self.managed.mounted.superblock = mounted.superblock;
+                        self.managed.mounted.limits = mounted.limits;
+                        self.managed.mounted.root = mounted.root;
+                        self.managed.mounted.global_state = mounted.global_state;
+                        self.managed.mounted.seed = mounted.seed;
+                        self.managed.mounted.needs_superblock_upgrade =
+                            mounted.needs_superblock_upgrade;
+                        mounted.unmount();
+                        self.managed._lookahead.drop_window();
+                        self.managed.read.zero();
+                        self.managed._program.zero();
+                        Ok(value)
+                    }
+                    Err(error) => {
+                        self.registry.poison();
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
     /// Unmount only when all registered read handles have been closed.
     /// An error returns the still-owned mount, including its registry.
     pub fn try_unmount(self) -> core::result::Result<&'device mut D, Self> {
@@ -831,4 +1009,29 @@ pub fn mount_managed_tracked<'device, 'slots, 'cache, D: BlockDevice>(
     let registry = super::open_files::Registry::new(files, reservations, block_count, incarnation)?;
     let managed = mount_managed(device, options, read, program, lookahead)?;
     Ok(TrackedManaged { managed, registry })
+}
+
+/// Mount a caller-tracked writable lifecycle. The mount starts read-only; call
+/// `prepare_write` or `with_write` before mutations. Recovery is performed at
+/// the write gate, never implicitly on mount.
+pub fn mount_managed_writable<'device, 'slots, 'cache, D: BlockDevice>(
+    device: &'device mut D,
+    options: config::Options,
+    read: &'device mut [u8],
+    program: &'device mut [u8],
+    lookahead: &'device mut [u8],
+    files: &'slots mut [super::open_files::FileSlot<'cache>],
+    reservations: &'slots mut [super::open_files::ReservationSlot],
+    incarnation: u64,
+) -> Result<TrackedManaged<'device, 'slots, 'cache, D>> {
+    mount_managed_tracked(
+        device,
+        options,
+        read,
+        program,
+        lookahead,
+        files,
+        reservations,
+        incarnation,
+    )
 }
