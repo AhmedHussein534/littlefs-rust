@@ -29,6 +29,54 @@ const ROOT_ID: u16 = 0x3ff;
 const NAME_MASK: u32 = (0x780 << 20) | (0x3ff << 10);
 const STRUCT_MASK: u32 = (0x700 << 20) | (0x3ff << 10);
 
+pub(super) fn next_path_component(path: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    loop {
+        while *pos < path.len() && path[*pos] == b'/' {
+            *pos += 1;
+        }
+        let start = *pos;
+        while *pos < path.len() && path[*pos] != b'/' {
+            *pos += 1;
+        }
+        let name = &path[start..*pos];
+        if name.is_empty() {
+            return None;
+        }
+        if name == b"." || name == b".." {
+            continue;
+        }
+        // Match lfs_dir_find: even a dot increases suffix depth.
+        let mut suffix = *pos;
+        let mut depth = 1usize;
+        let mut cancelled = false;
+        while suffix < path.len() {
+            while suffix < path.len() && path[suffix] == b'/' {
+                suffix += 1;
+            }
+            let begin = suffix;
+            while suffix < path.len() && path[suffix] != b'/' {
+                suffix += 1;
+            }
+            if begin == suffix {
+                break;
+            }
+            if &path[begin..suffix] == b".." {
+                depth -= 1;
+                if depth == 0 {
+                    *pos = suffix;
+                    cancelled = true;
+                    break;
+                }
+            } else {
+                depth += 1;
+            }
+        }
+        if !cancelled {
+            return Some((start, *pos));
+        }
+    }
+}
+
 /// Mount state required by namespace lookups.
 #[derive(Debug, Clone, Copy)]
 pub struct Namespace {
@@ -217,51 +265,8 @@ impl Namespace {
             kind: EntryKind::Directory,
         };
         let mut pos = 0;
-        loop {
-            while pos < path.len() && path[pos] == b'/' {
-                pos += 1;
-            }
-            let start = pos;
-            while pos < path.len() && path[pos] != b'/' {
-                pos += 1;
-            }
-            let name = &path[start..pos];
-            if name == b"." || name == b".." {
-                continue;
-            }
-            if name.is_empty() {
-                return Ok(entry);
-            }
-
-            // littlefs cancels a component if a later ".." matches it.
-            let mut suffix = pos;
-            let mut depth = 1usize;
-            let mut cancelled = false;
-            while suffix < path.len() {
-                while suffix < path.len() && path[suffix] == b'/' {
-                    suffix += 1;
-                }
-                let begin = suffix;
-                while suffix < path.len() && path[suffix] != b'/' {
-                    suffix += 1;
-                }
-                if begin == suffix {
-                    break;
-                }
-                if &path[begin..suffix] == b".." {
-                    depth -= 1;
-                    if depth == 0 {
-                        pos = suffix;
-                        cancelled = true;
-                        break;
-                    }
-                } else {
-                    depth += 1;
-                }
-            }
-            if cancelled {
-                continue;
-            }
+        while let Some((start, end)) = next_path_component(path, &mut pos) {
+            let name = &path[start..end];
 
             let mut pair = self.entry_pair(io, cache, &entry)?;
             let mut visited = 0usize;
@@ -306,6 +311,7 @@ impl Namespace {
                 pair = dir.tail;
             }
         }
+        Ok(entry)
     }
 
     /// Stat into caller storage. An undersized name buffer returns `NoMemory`.

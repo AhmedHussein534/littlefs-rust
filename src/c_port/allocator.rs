@@ -1137,6 +1137,7 @@ pub(super) struct MetadataAttempt<'a, D> {
     attempted_fresh: bool,
     touched_other: bool,
     other_fault: core::cell::Cell<bool>,
+    fresh_read_fault: core::cell::Cell<bool>,
 }
 
 impl<'a, D> MetadataAttempt<'a, D> {
@@ -1147,11 +1148,16 @@ impl<'a, D> MetadataAttempt<'a, D> {
             attempted_fresh: false,
             touched_other: false,
             other_fault: core::cell::Cell::new(false),
+            fresh_read_fault: core::cell::Cell::new(false),
         }
     }
 
     pub(super) fn can_retry(&self) -> bool {
         self.attempted_fresh && !self.touched_other && !self.other_fault.get()
+    }
+
+    pub(super) fn can_retry_active(&self) -> bool {
+        self.can_retry() && !self.fresh_read_fault.get()
     }
 }
 
@@ -1162,8 +1168,12 @@ impl<D: BlockDevice> BlockDevice for MetadataAttempt<'_, D> {
 
     fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
         let result = self.device.read(block, off, out);
-        if !self.fresh.contains(&block) && result.is_err() {
-            self.other_fault.set(true);
+        if result.is_err() {
+            if self.fresh.contains(&block) {
+                self.fresh_read_fault.set(true);
+            } else {
+                self.other_fault.set(true);
+            }
         }
         result
     }
@@ -1272,8 +1282,10 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// Compact a freshly fetched directory, discovering its topology when wear
 /// relocation is due. Identity fixups are applied to the supplied registry.
 /// A failed discovery performs no writes; a failed commit poisons the registry
-/// and lookahead and requires remount/recovery. Root expansion and bad-block
-/// retry of already referenced metadata remain unsupported.
+/// and lookahead and requires remount/recovery. A corrupt inactive compaction
+/// target may be replaced after topology discovery; errors on active/source,
+/// reference or sync operations still fail closed. Fixed-root retry requires
+/// root expansion and remains unsupported here.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1289,18 +1301,42 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     Directory,
     Option<TrackedMutation<UpdatedRelocationTopology>>,
 )> {
-    if !config.metadata_relocation_due(directory)? {
-        return registry.metadata_transaction(&[], |_| {
-            file::compact_directory(io, pcache, rcache, directory, Some(global), config, seed)
-                .map(|compacted| (compacted, None))
-        });
+    struct Changes(Option<MetadataChange>);
+    impl AsRef<[MetadataChange]> for Changes {
+        fn as_ref(&self) -> &[MetadataChange] {
+            self.0.as_slice()
+        }
     }
-    let (fresh, topology) =
-        discover_relocation_topology(io, rcache, directory.pair, global, config.disk_version)?;
-    if fresh != *directory {
-        return Err(Error::Unsupported);
-    }
+    let due = config.metadata_relocation_due(directory)?;
     let result = registry.metadata_reported_transaction(|registry| {
+        if !due {
+            let mut attempt = MetadataAttempt::new(&mut *io.device, [directory.pair[1]; 2]);
+            let compacted = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                file::compact_directory(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    directory,
+                    Some(global),
+                    config,
+                    seed,
+                )
+            };
+            match compacted {
+                Ok(compacted) => return Ok(((compacted, None), Changes(None))),
+                Err(Error::Corrupt) if attempt.can_retry() => {
+                    pcache.zero();
+                    rcache.drop_contents();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let (fresh, topology) =
+            discover_relocation_topology(io, rcache, directory.pair, global, config.disk_version)?;
+        if fresh != *directory {
+            return Err(Error::Unsupported);
+        }
         loop {
             let replacement = allocate_from_registry_snapshot::<N, D>(
                 io,
@@ -1337,21 +1373,26 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
                         from: fresh.pair,
                         to: [replacement, fresh.pair[0]],
                     };
-                    return Ok((relocated, [change]));
+                    return Ok((
+                        (
+                            relocated.directory,
+                            Some(TrackedMutation {
+                                value: relocated.topology,
+                                change,
+                            }),
+                        ),
+                        Changes(Some(change)),
+                    ));
                 }
             }
         }
     });
     match result {
-        Ok((relocated, [change])) => {
-            commit_lookahead(lookahead);
-            Ok((
-                relocated.directory,
-                Some(TrackedMutation {
-                    value: relocated.topology,
-                    change,
-                }),
-            ))
+        Ok((result, changes)) => {
+            if changes.0.is_some() {
+                commit_lookahead(lookahead);
+            }
+            Ok(result)
         }
         Err(error) => {
             lookahead.failed = true;

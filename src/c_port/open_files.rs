@@ -380,6 +380,28 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.index(id).is_ok()
     }
 
+    // Only identity-preserving mounted recovery paths may call this, after
+    // verifying the remount and all retained identities.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn resume_unchanged_identities(&mut self, id: FileId) -> Result<()> {
+        if !self.poisoned || self.metadata_active {
+            return Err(Error::Unsupported);
+        }
+        let index = self.index(id)?;
+        let revision = self.revision.checked_add(1).ok_or(Error::Unsupported)?;
+        self.files[index].file.as_mut().unwrap().cache.zero();
+        self.revision = revision;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn recovery_identities(&self) -> impl Iterator<Item = Identity> + '_ {
+        self.files
+            .iter()
+            .filter_map(|slot| slot.file.as_ref().and_then(|file| file.identity))
+    }
+
     fn valid_identity(&self, identity: Identity) -> bool {
         identity.pair[0] < self.block_count
             && identity.pair[1] < self.block_count
