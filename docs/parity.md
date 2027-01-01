@@ -141,7 +141,7 @@ data. Callers must use tracked namespace operations through `with_write`,
 provide complete traversal scratch, close every handle, and not mutate through
 untracked APIs. Buffered files must fit their caller-owned buffers. `open_append_file` also
 supports existing CTZ files, bounded inline snapshots and tracked creation without a whole-file buffer;
-Inline files convert to CTZ on the first write. Overwrites preserve a CTZ prefix and copy the suffix with bounded scratch; seeking beyond EOF zero-fills the gap. Truncation preserves the cursor, zero-fills extensions and commits inline or CTZ snapshots on sync. Configured attributes are loaded into caller buffers and atomically published with the snapshot. Full C error semantics remain incomplete. CTZ source snapshots are pinned and unpublished blocks are reserved
+Inline files convert to CTZ on the first write. Overwrites preserve a CTZ prefix and copy the suffix with bounded scratch; seeking beyond EOF zero-fills the gap. Truncation preserves the cursor, zero-fills extensions and commits inline or CTZ snapshots on sync. Configured attributes are loaded into caller buffers and atomically published with the snapshot. Streaming opens follow C create, exclusive, truncate and append flag handling, including read-only combinations. Full C error semantics remain incomplete. CTZ source snapshots are pinned and unpublished blocks are reserved
 until sync or close. Automatic metadata relocation and full C parity remain absent.
 Do not use separate untracked low-level mutation APIs concurrently with a handle.
 
