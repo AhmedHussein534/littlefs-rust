@@ -113,7 +113,9 @@ pub fn remove<D: BlockDevice>(
 }
 
 /// Create a directory in an unsplit parent using a single parent commit.
-/// Split parents, relocation, and recovery are not implemented.
+/// Split parents, relocation, and recovery are not implemented. Corrupt
+/// freshly allocated child blocks are retried only when the allocator
+/// explicitly guarantees they remain reserved for the transaction.
 pub fn mkdir<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -145,8 +147,8 @@ pub fn mkdir<D: BlockDevice>(
         if file::metadata_capacity(limit, dir.offset, config.disk_version) < required {
             return Err(Error::NoSpace);
         }
-        let a = allocator.allocate(io, rcache, &dir)?;
-        let b = allocator.allocate(io, rcache, &dir)?;
+        let mut a = allocator.allocate(io, rcache, &dir)?;
+        let mut b = allocator.allocate(io, rcache, &dir)?;
         if a == b
             || dir.pair.contains(&a)
             || dir.pair.contains(&b)
@@ -158,8 +160,46 @@ pub fn mkdir<D: BlockDevice>(
         let mut old_tail = [0; 8];
         old_tail[..4].copy_from_slice(&dir.tail[0].to_le_bytes());
         old_tail[4..].copy_from_slice(&dir.tail[1].to_le_bytes());
-        io.erase_validate(rcache, b)?;
-        let mut child = Commit::new_block(io, pcache, rcache, a, 1, config.metadata_max)?;
+        let mut retries = 0usize;
+        loop {
+            match io.erase_validate(rcache, b) {
+                Ok(()) => break,
+                Err(Error::Corrupt)
+                    if retries < io.device.config().block_count && allocator.retry_bad_block(b) =>
+                {
+                    retries += 1;
+                    rcache.drop_contents();
+                    b = allocator.allocate(io, rcache, &dir)?;
+                    if a == b
+                        || dir.pair.contains(&b)
+                        || b as usize >= io.device.config().block_count
+                    {
+                        return Err(Error::InvalidConfig);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let mut child = loop {
+            match Commit::new_block(io, pcache, rcache, a, 1, config.metadata_max) {
+                Ok(child) => break child,
+                Err(Error::Corrupt)
+                    if retries < io.device.config().block_count && allocator.retry_bad_block(a) =>
+                {
+                    retries += 1;
+                    pcache.zero();
+                    rcache.drop_contents();
+                    a = allocator.allocate(io, rcache, &dir)?;
+                    if a == b
+                        || dir.pair.contains(&a)
+                        || a as usize >= io.device.config().block_count
+                    {
+                        return Err(Error::InvalidConfig);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        };
         child.attr(
             io,
             pcache,

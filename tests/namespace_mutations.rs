@@ -1,9 +1,11 @@
 #![cfg(any(feature = "std", not(feature = "no-alloc")))]
 
 use littlefs_rust::{
-    Config, Error, MemoryBlockDevice,
+    BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
-        BlockIo, Cache, Geometry, attributes,
+        BlockIo, Cache, Geometry,
+        allocator::{BlockTraversal, FilesystemTraversal, Lookahead, LookaheadAllocator},
+        attributes,
         commit::{Commit, Source},
         file::{File, FileConfig},
         lifecycle::{self, Limits, Options},
@@ -51,6 +53,191 @@ fn setup() -> (MemoryBlockDevice, Namespace) {
             global: Some(GlobalState::default()),
         },
     )
+}
+
+struct BadErase {
+    inner: MemoryBlockDevice,
+    block: u32,
+    error: Error,
+    attempts: usize,
+}
+
+struct BadProgram {
+    inner: MemoryBlockDevice,
+    attempts: usize,
+}
+
+impl BlockDevice for BadProgram {
+    fn config(&self) -> Config {
+        self.inner.config()
+    }
+
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+        self.inner.read(block, off, out)
+    }
+
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+        if block == 2 {
+            self.attempts += 1;
+            return Err(Error::Corrupt);
+        }
+        self.inner.prog(block, off, data)
+    }
+
+    fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+        self.inner.erase(block)
+    }
+
+    fn sync(&mut self) -> littlefs_rust::Result<()> {
+        self.inner.sync()
+    }
+}
+
+impl BlockDevice for BadErase {
+    fn config(&self) -> Config {
+        self.inner.config()
+    }
+
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+        self.inner.read(block, off, out)
+    }
+
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+        self.inner.prog(block, off, data)
+    }
+
+    fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+        if block == self.block {
+            self.attempts += 1;
+            return Err(self.error.clone());
+        }
+        self.inner.erase(block)
+    }
+
+    fn sync(&mut self) -> littlefs_rust::Result<()> {
+        self.inner.sync()
+    }
+}
+
+#[test]
+fn mkdir_retries_corrupt_fresh_pair_blocks_but_not_io_errors() {
+    for (bad, error) in [(2, Error::Corrupt), (3, Error::Corrupt), (2, Error::Io)] {
+        let (inner, ns) = setup();
+        let mut device = BadErase {
+            inner,
+            block: bad,
+            error: error.clone(),
+            attempts: 0,
+        };
+        let mut r = [0; 128];
+        let mut p = [0; 128];
+        let mut rc = Cache::new(&mut r);
+        let mut pc = Cache::new(&mut p);
+        let mut io = BlockIo::new(&mut device, GEO).unwrap();
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(64, 0, &mut bitmap).unwrap();
+        let allocator =
+            LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(FC.disk_version));
+        let mut seed = 0;
+        let result = mutation::mkdir(
+            &ns, &mut io, &mut pc, &mut rc, b"/child", FC, &mut seed, allocator,
+        );
+        if error == Error::Corrupt {
+            result.unwrap();
+            ns.resolve(&mut io, &mut rc, b"/child", &mut seed).unwrap();
+            let root =
+                metadata::fetch(&mut io, &mut rc, [0, 1], FC.disk_version, &mut seed).unwrap();
+            let mut blocks = Vec::new();
+            FilesystemTraversal::new(FC.disk_version)
+                .traverse(&mut io, &mut rc, &root, &mut |block| {
+                    blocks.push(block);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!blocks.contains(&bad));
+            assert!(blocks.contains(&4));
+        } else {
+            assert!(matches!(result, Err(Error::Io)));
+            rc.drop_contents();
+            assert!(matches!(
+                ns.resolve(&mut io, &mut rc, b"/child", &mut seed),
+                Err(Error::NotFound)
+            ));
+        }
+        drop(io);
+        assert_eq!(device.attempts, 1);
+    }
+}
+
+#[test]
+fn mkdir_does_not_retry_an_allocator_without_a_reservation_guarantee() {
+    let (inner, ns) = setup();
+    let mut device = BadErase {
+        inner,
+        block: 3,
+        error: Error::Corrupt,
+        attempts: 0,
+    };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut seed = 0;
+    let mut next = 2;
+    let result = mutation::mkdir(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"/child",
+        FC,
+        &mut seed,
+        || {
+            let block = next;
+            next += 1;
+            Ok(block)
+        },
+    );
+    assert!(matches!(result, Err(Error::Corrupt)));
+    assert_eq!(next, 4);
+    rc.drop_contents();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"/child", &mut seed),
+        Err(Error::NotFound)
+    ));
+    drop(io);
+    assert_eq!(device.attempts, 1);
+}
+
+#[test]
+fn mkdir_child_commit_failure_does_not_publish_or_reuse_transaction() {
+    let (inner, ns) = setup();
+    let mut device = BadProgram { inner, attempts: 0 };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut bitmap = [0; 1];
+    let mut lookahead = Lookahead::new(64, 0, &mut bitmap).unwrap();
+    let allocator =
+        LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(FC.disk_version));
+    let mut seed = 0;
+    assert!(matches!(
+        mutation::mkdir(
+            &ns, &mut io, &mut pc, &mut rc, b"/child", FC, &mut seed, allocator
+        ),
+        Err(Error::Corrupt)
+    ));
+    assert_eq!(lookahead.allocate(|_| Ok(())), Err(Error::Corrupt));
+    rc.drop_contents();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"/child", &mut seed),
+        Err(Error::NotFound)
+    ));
+    drop(io);
+    assert_eq!(device.attempts, 1);
 }
 
 #[test]

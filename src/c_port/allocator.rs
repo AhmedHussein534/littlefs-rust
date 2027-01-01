@@ -344,12 +344,18 @@ where
         rcache: &mut Cache<'_>,
         directory: &Directory,
     ) -> Result<u32> {
+        if io.device.config().block_count != self.lookahead.block_count as usize {
+            self.lookahead.failed = true;
+            return Err(Error::InvalidConfig);
+        }
         self.lookahead
             .allocate(|visit| self.traversal.traverse(io, rcache, directory, visit))
     }
 
     fn committed(&mut self) {
         if !self.lookahead.failed {
+            self.lookahead.start = ((self.lookahead.start as u64 + self.lookahead.next as u64)
+                % self.lookahead.block_count as u64) as u32;
             self.lookahead.drop_window();
         }
     }
@@ -599,6 +605,61 @@ mod tests {
         assert_eq!(lookahead.allocate(|visit| visit(8)), Err(Error::Corrupt));
         lookahead.drop_window();
         assert_eq!(lookahead.allocate(|visit| traverse(&[0], visit)), Ok(1));
+    }
+
+    #[test]
+    fn committed_allocations_advance_the_next_scan() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        write_metadata(&mut io, &mut pcache, &mut rcache, 0, &[]);
+        let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+        let mut allocator =
+            LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(0x0002_0001));
+        assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(2));
+        <LookaheadAllocator<'_, '_, _> as BlockAllocator<MemoryBlockDevice>>::committed(
+            &mut allocator,
+        );
+        assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(3));
+    }
+
+    #[test]
+    fn mismatched_geometry_poisons_allocator() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 16,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        write_metadata(&mut io, &mut pcache, &mut rcache, 0, &[]);
+        let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(15, 0, &mut bitmap).unwrap();
+        let mut allocator =
+            LookaheadAllocator::new(&mut lookahead, FilesystemTraversal::new(0x0002_0001));
+        assert_eq!(
+            allocator.allocate(&mut io, &mut rcache, &dir),
+            Err(Error::InvalidConfig)
+        );
+        assert_eq!(
+            <LookaheadAllocator<'_, '_, _> as BlockAllocator<MemoryBlockDevice>>::begin(
+                &mut allocator,
+            ),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]
