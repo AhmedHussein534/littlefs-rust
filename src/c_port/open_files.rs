@@ -463,6 +463,33 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         Ok(())
     }
 
+    // Guard a second operation after an earlier commit has changed topology.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn after_metadata_commit<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        struct Guard<'a, 'slots, 'cache> {
+            registry: &'a mut Registry<'slots, 'cache>,
+            complete: bool,
+        }
+        impl Drop for Guard<'_, '_, '_> {
+            fn drop(&mut self) {
+                if !self.complete {
+                    self.registry.poison();
+                }
+            }
+        }
+        self.check()?;
+        let mut guard = Guard {
+            registry: self,
+            complete: false,
+        };
+        let value = operation(guard.registry)?;
+        guard.complete = true;
+        Ok(value)
+    }
+
     /// Execute a metadata transaction and atomically apply its identity effects.
     ///
     /// `changes` must describe every splice, split and relocation in commit

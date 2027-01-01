@@ -62,12 +62,22 @@ impl Limits {
     }
 }
 
-/// Configuration shared by format and mount. Version 2.0 and 2.1 are supported.
+/// Configuration shared by format and mount. Zero selects the current version;
+/// explicit disk versions 2.0 and 2.1 are supported.
 #[derive(Clone, Copy)]
 pub struct Options {
     pub geometry: Geometry,
     pub disk_version: u32,
     pub limits: Limits,
+}
+
+impl Options {
+    pub(crate) fn normalized(mut self) -> Self {
+        if self.disk_version == 0 {
+            self.disk_version = DISK_VERSION;
+        }
+        self
+    }
 }
 
 /// Decoded on-disk superblock.
@@ -141,6 +151,7 @@ pub fn format<D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<()> {
+    let options = options.normalized();
     let limits = validate(device, options, read, prog)?;
     let cfg = device.config();
     let superblock = Superblock {
@@ -261,6 +272,7 @@ fn mount_count_inner<'a, D: BlockDevice>(
     prog: &mut [u8],
     expected_count: Option<u32>,
 ) -> Result<Mounted<'a, D>> {
+    let options = options.normalized();
     let mut limits = validate(device, options, read, prog)?;
     let cfg = device.config();
     if expected_count
@@ -1090,9 +1102,46 @@ impl BufferedManagedFile<'_, '_> {
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
+    fn create_empty_automatically(&mut self, path: &[u8]) -> Result<()> {
+        use super::allocator::{RegisteredTraversalScratch, TraversalPair};
+        fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
+            let mut result = alloc::vec::Vec::new();
+            result.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+            result.resize(len, value);
+            Ok(result)
+        }
+        let count = self.registry.block_count() as usize;
+        let mut reserved = scratch(count, 0)?;
+        let mut bitmap = scratch(count.div_ceil(8), 0)?;
+        let mut pairs = scratch(count, TraversalPair::default())?;
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let namespace = self.managed.namespace()?;
+        let config = self.managed.config.file;
+        let mut seed = self.managed.mounted.seed;
+        self.with_write(|io, rcache, pcache, lookahead, registry| {
+            super::mutation::create_automatically::<64, _>(
+                &namespace,
+                io,
+                pcache,
+                rcache,
+                path,
+                config,
+                &mut seed,
+                lookahead,
+                registry,
+                &mut scratch,
+            )?;
+            Ok(())
+        })
+    }
+
     /// Open an existing file into caller-owned storage without borrowing the
     /// mount for the handle's lifetime. Creation uses the tracked namespace
-    /// transaction and retains its existing split/relocation restrictions.
+    /// transaction, automatically splitting or relocating supported metadata.
     pub fn open_buffered_file<'data, 'attrs>(
         &mut self,
         path: &[u8],
@@ -1130,25 +1179,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
                 Ok(_) => {}
                 Err(Error::NotFound) => {
-                    let namespace = self.managed.namespace()?;
-                    let config = self.managed.config.file;
-                    let mut seed = self.managed.mounted.seed;
-                    self.with_write(|io, rcache, pcache, _, registry| {
-                        super::mutation::create_tracked(
-                            registry,
-                            &namespace,
-                            io,
-                            pcache,
-                            rcache,
-                            path,
-                            &[],
-                            &mut [],
-                            config,
-                            &mut seed,
-                            || Err(Error::NoSpace),
-                        )?;
-                        Ok(())
-                    })?;
+                    self.create_empty_automatically(path)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1215,7 +1246,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         &mut self,
         file: &mut BufferedManagedFile<'_, '_>,
         scratch: &mut [u8],
-        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+        mut traversal: super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
         use super::{allocator::RegisteredBlockAllocator, file::File};
         let identity = self.registry.identity(file.id)?;
@@ -1234,31 +1265,64 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         self.with_write(|io, rcache, pcache, lookahead, registry| {
             let directory =
                 metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
-            let current = File::open(io, rcache, &directory, Some(global), identity.id)?;
-            let mut allocator = RegisteredBlockAllocator::<N>::new(
-                lookahead,
-                registry,
-                file.id,
-                config.disk_version,
-                traversal,
-            )?;
-            current.rewrite(
-                io,
-                pcache,
-                rcache,
-                &directory,
-                file.len,
-                scratch,
-                config,
-                seed,
-                file.attrs,
-                |_, _, off, out| {
-                    out.copy_from_slice(&file.buffer[off..off + out.len()]);
-                    Ok(())
-                },
-                &mut allocator,
-            )?;
-            Ok(())
+            let relocate = config.metadata_relocation_due(&directory)?
+                && super::file::rewrite_requires_compaction(
+                    &directory,
+                    file.len,
+                    scratch.len(),
+                    file.attrs,
+                    config,
+                    io.device.config().block_size,
+                )?;
+            if relocate {
+                super::allocator::compact_directory_discovering::<N, _>(
+                    io,
+                    pcache,
+                    rcache,
+                    &directory,
+                    global,
+                    config,
+                    seed,
+                    lookahead,
+                    registry,
+                    &mut traversal,
+                )?;
+            }
+            let finish = |registry: &mut super::open_files::Registry<'_, '_>| {
+                let identity = registry.identity(file.id)?.ok_or(Error::Unsupported)?;
+                let directory =
+                    metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
+                let current = File::open(io, rcache, &directory, Some(global), identity.id)?;
+                let mut allocator = RegisteredBlockAllocator::<N>::new(
+                    lookahead,
+                    registry,
+                    file.id,
+                    config.disk_version,
+                    traversal,
+                )?;
+                current.rewrite(
+                    io,
+                    pcache,
+                    rcache,
+                    &directory,
+                    file.len,
+                    scratch,
+                    config,
+                    seed,
+                    file.attrs,
+                    |_, _, off, out| {
+                        out.copy_from_slice(&file.buffer[off..off + out.len()]);
+                        Ok(())
+                    },
+                    &mut allocator,
+                )?;
+                Ok(())
+            };
+            if relocate {
+                registry.metadata_transaction(&[], finish)
+            } else {
+                finish(registry)
+            }
         })?;
         self.registry.published(file.id)?;
         file.dirty = false;
@@ -1332,7 +1396,7 @@ impl AppendManagedFile {
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
     /// Open or create a CTZ or inline file as an append-only snapshot.
-    /// Creating an entry retains tracked namespace split/relocation restrictions.
+    /// Creation automatically splits or relocates supported metadata.
     pub fn open_append_file(
         &mut self,
         path: &[u8],
@@ -1361,25 +1425,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
                 Ok(_) => {}
                 Err(Error::NotFound) => {
-                    let namespace = self.managed.namespace()?;
-                    let config = self.managed.config.file;
-                    let mut seed = self.managed.mounted.seed;
-                    self.with_write(|io, rcache, pcache, _, registry| {
-                        super::mutation::create_tracked(
-                            registry,
-                            &namespace,
-                            io,
-                            pcache,
-                            rcache,
-                            path,
-                            &[],
-                            &mut [],
-                            config,
-                            &mut seed,
-                            || Err(Error::NoSpace),
-                        )?;
-                        Ok(())
-                    })?;
+                    self.create_empty_automatically(path)?;
                 }
                 Err(error) => return Err(error),
             }
