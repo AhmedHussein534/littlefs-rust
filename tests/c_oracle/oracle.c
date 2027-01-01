@@ -222,6 +222,40 @@ int main(int argc, char **argv) {
             return 0;
         } else if (!strcmp(argv[1], "consistent")) {
             if (lfs_fs_mkconsistent(&lfs) < 0) return 20;
+        } else if (!strcmp(argv[1], "partial-erase-retry") ||
+                !strcmp(argv[1], "partial-inline-erase-retry") ||
+                !strcmp(argv[1], "first-erase-retry")) {
+            int partial = strcmp(argv[1], "first-erase-retry") != 0;
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_APPEND) < 0) return 17;
+            memset(data, 'P', 1200);
+            fault_kind = 'e';
+            fault_at = partial ? 1 : 0;
+            fault_count = 0;
+            fault_tripped = 0;
+            if (lfs_file_write(&lfs, &file, data, 1200) != LFS_ERR_IO ||
+                    !(file.flags & LFS_F_ERRED) ||
+                    lfs_file_tell(&lfs, &file) != (partial ? 512 : 400)) return 18;
+            if (lfs_file_sync(&lfs, &file) < 0 || !(file.flags & LFS_F_ERRED)) return 19;
+            fault_kind = 0;
+            fault_tripped = 0;
+            if (lfs_file_write(&lfs, &file, "tail", 4) != 4 || (file.flags & LFS_F_ERRED)) return 20;
+            if (lfs_file_close(&lfs, &file) < 0) return 21;
+        } else if (!strcmp(argv[1], "sync-retry") ||
+                !strcmp(argv[1], "sync-commit-fail")) {
+            int commit_fail = !strcmp(argv[1], "sync-commit-fail");
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_APPEND) < 0) return 17;
+            if (lfs_file_write(&lfs, &file, "before", 6) != 6) return 18;
+            fault_kind = 's';
+            fault_at = commit_fail ? 1 : 0;
+            fault_count = 0;
+            fault_tripped = 0;
+            if (lfs_file_sync(&lfs, &file) != LFS_ERR_IO ||
+                    !!(file.flags & LFS_F_ERRED) != commit_fail) return 19;
+            fault_kind = 0;
+            fault_tripped = 0;
+            if (lfs_file_sync(&lfs, &file) < 0 ||
+                    !!(file.flags & LFS_F_ERRED) != commit_fail) return 20;
+            if (lfs_file_close(&lfs, &file) < 0) return 21;
         } else if (!strcmp(argv[1], "bad-write")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin)) return 6;

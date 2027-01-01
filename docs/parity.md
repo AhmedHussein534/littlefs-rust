@@ -199,19 +199,64 @@ and append flag handling, including read-only combinations. After a write or com
 failure, sync and close on the errored handle do not publish partial data.
 A streaming write that fails before its first replacement block is completed
 can be retried on the same handle after a bounded remount verifies unchanged
-metadata; existing reservations and other open handles remain registered.
-A snapshot-publication failure can also be retried on a subsequent write when
+metadata; existing reservations and other open handles remain registered. A
+CTZ append, including inline-to-CTZ conversion, that completed blocks before
+the error retains those flushed blocks
+and advances the cursor to their end; later writes can resume after the same
+bounded check. C and Rust match for an injected second-block erase failure;
+torn programs and a previously renamed, dirty handle are also cross-read by C.
+A data-device sync error before any metadata publication can be retried by
+calling sync again, as in C. A snapshot-publication failure can also be retried
+on a subsequent write when
 a bounded remount preserves global state and all registered identities still
 resolve. Reservations and other handles remain pinned; this applies only after
 any preceding relocation or expansion completed successfully. C reads the
 result after tested program, erase, torn-program and sync failures. Failures
-after write progress or during relocation and other identity-changing metadata
-operations remain poisoned; full C-style same-handle retry is not supported.
+during overwrite, gap fill or incomplete inline-prefix conversion, or during
+relocation and other
+identity-changing metadata operations remain poisoned; full C-style same-handle
+retry is not supported.
 CTZ source snapshots are pinned
 and unpublished blocks are reserved until sync or close. Supported metadata
 relocations include the space needed for configured attributes; unsupported
 relocation topologies and full C parity remain fail-closed.
 Do not use separate untracked low-level mutation APIs concurrently with a handle.
+
+### Failed writes and metadata commits: C comparison
+
+The C v2.9.3 source is explicit about several distinct failure paths:
+
+- [`lfs_file_flushedwrite`](../tests/c_oracle/littlefs/lfs.c#L3536-L3617)
+  sets `LFS_F_ERRED` for failed writes; corruption of a destination block
+  triggers relocation and retry. Each completed write chunk advances `pos`. The append
+  cursor is moved to the current file size before writing
+  ([`lfs_file_write_`](../tests/c_oracle/littlefs/lfs.c#L3620-L3661)).
+  A subsequent successful write clears `LFS_F_ERRED`; C does **not** require
+  a remount. Rust now retries completed CTZ append blocks in the tested cases,
+  but its block-at-a-time buffering can expose a different partial cursor from
+  C's chunk and cache progress; retry after partial overwrite, gap fill or an
+  incomplete inline-prefix conversion is still fail-closed.
+- [`lfs_file_sync_`](../tests/c_oracle/littlefs/lfs.c#L3395-L3454) makes sync
+  a successful no-op while `LFS_F_ERRED` is set. Flush and metadata-commit
+  failures set it, but a failure in the data-device sync immediately before
+  the metadata commit returns the error **without** setting it; retrying sync
+  works without a write. C and Rust are directly compared for this case.
+  [`lfs_file_close_`](../tests/c_oracle/littlefs/lfs.c#L3210-L3228) calls
+  sync and removes the handle even if errored. Rust instead retains a poisoned
+  registry when an errored handle is closed, preventing unmount until recovery.
+- For a metadata commit, C updates its open-handle list after the local commit
+  and can return an error during later relocation or handle fixups
+  ([`lfs_dir_relocatingcommit`](../tests/c_oracle/littlefs/lfs.c#L2205-L2379),
+  [`lfs_dir_orphaningcommit`](../tests/c_oracle/littlefs/lfs.c#L2382-L2568)).
+  Rename may return after either of its commits fails
+  ([`lfs_rename_`](../tests/c_oracle/littlefs/lfs.c#L3928-L4057)). C does not
+  install a mount-wide poison flag or universally require a remount. Its
+  consistency operation repairs recorded move/orphan state
+  ([`lfs_fs_forceconsistency`](../tests/c_oracle/littlefs/lfs.c#L5061-L5080)),
+  but these paths do not establish that every still-open identity is safely
+  recoverable after arbitrary I/O failures. Rust's poison/remount rule for
+  uncertain identity-changing transactions is deliberately more restrictive,
+  not claimed as C-equivalent; ordered fixup reconciliation remains missing.
 
 Core littlefs defines user attributes but no mtime or automatic timestamp
 policy. Mtime parity is conditional on the firmware's C VFS configuration and
