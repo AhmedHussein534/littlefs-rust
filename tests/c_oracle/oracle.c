@@ -169,6 +169,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count")) config.block_count = 0;
         if (!strcmp(argv[1], "write-small")) config.block_count = 32;
         if (!strcmp(argv[1], "gc")) config.compact_thresh = (lfs_size_t)-1;
+        if (!strcmp(argv[1], "relocate-cut")) config.block_cycles = 1;
         if (lfs_mount(&lfs, &config) < 0) return 5;
         if (!strcmp(argv[1], "move-setup") || !strcmp(argv[1], "shared-setup")) {
             if (lfs_mkdir(&lfs, "/src") < 0 || lfs_mkdir(&lfs, "/dst") < 0) return 16;
@@ -186,6 +187,21 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[1], "orphan-cut")) {
             cut = atoi(argv[2]);
             (void)lfs_remove(&lfs, "/dst");
+        } else if (!strcmp(argv[1], "relocate-cut")) {
+            const char *path = "/src";
+            lfs_mdir_t parent, dir;
+            lfs_block_t pair[2];
+            lfs_stag_t tag = lfs_dir_find(&lfs, &parent, &path, NULL);
+            if (tag < 0 || lfs_tag_type3(tag) != LFS_TYPE_DIR) return 22;
+            if (lfs_dir_get(&lfs, &parent, LFS_MKTAG(0x700, 0x3ff, 0),
+                    LFS_MKTAG(LFS_TYPE_STRUCT, lfs_tag_id(tag), 8), pair) < 0) return 23;
+            lfs_pair_fromle32(pair);
+            if (lfs_dir_fetch(&lfs, &dir, pair) < 0) return 24;
+            /* Force a wear-level relocation without modifying directory content. */
+            dir.rev += (2 + 3 - dir.rev % 3) % 3;
+            dir.erased = false;
+            cut = atoi(argv[2]);
+            (void)lfs_dir_orphaningcommit(&lfs, &dir, NULL, 0);
         } else if (!strcmp(argv[1], "consistent")) {
             if (lfs_fs_mkconsistent(&lfs) < 0) return 20;
         } else if (!strcmp(argv[1], "bad-write")) {
