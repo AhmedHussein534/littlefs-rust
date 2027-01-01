@@ -30,6 +30,7 @@ pub mod metadata;
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub mod mutation;
 pub mod namespace;
+pub mod open_files;
 pub mod read_only;
 pub mod recovery;
 
