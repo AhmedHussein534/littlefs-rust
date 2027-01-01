@@ -43,6 +43,12 @@ For allocation-enabled builds, `stat`, `open_file`, `live_block_count`, and
 `prepare_lookahead` require clean global state and operate through a
 write-rejecting device view. A file handle exclusively borrows the mount and
 retains its cursor; lookahead scan failures require remount before another scan.
+The optional `mount_managed_tracked` wrapper owns caller-supplied registry slots
+and registers each serialized read-only handle until it closes. It refuses to
+unmount with a leaked handle or poisoned registry. The caller must provide a
+distinct nonzero incarnation for every mount attempt; the wrapper does not
+generate or verify global uniqueness. Its private registry does not expose
+allocation snapshots or permit mutations.
 The count and prepopulated window are diagnostics, not reservations or proof
 that a write is safe. External device modification is forbidden throughout a
 mount. The low-level file mutation APIs are not connected to this handle: complete
