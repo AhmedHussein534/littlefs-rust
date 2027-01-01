@@ -65,6 +65,10 @@ impl<'a> Cache<'a> {
         self.buffer.fill(0xff);
         self.drop_contents();
     }
+
+    pub(crate) fn buffer_mut(&mut self) -> &mut [u8] {
+        &mut *self.buffer
+    }
 }
 
 /// Geometry for the caller-provided littlefs caches.
