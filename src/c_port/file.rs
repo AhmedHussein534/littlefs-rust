@@ -424,6 +424,9 @@ impl File {
         )?;
         let capacity = metadata_capacity(limit, 4, config.disk_version);
         let old_tail = usize::from(current.tail[0] != LFS_NULL) * 12;
+        let mut share = GlobalState::default();
+        metadata::xor_global_state(io, rcache, &current, &mut share)?;
+        let share_size = usize::from(share != GlobalState::default()) * 16;
         let prog_size = io.geometry.prog_size;
         let fits_append = |size: usize| {
             size <= capacity
@@ -435,7 +438,11 @@ impl File {
                         metadata_capacity(limit, offset, config.disk_version) >= needed
                     })
         };
-        if current.count < 0x3ff && total.checked_add(old_tail).is_some_and(fits_append) {
+        if current.count < 0x3ff
+            && total
+                .checked_add(old_tail + share_size)
+                .is_some_and(fits_append)
+        {
             return publish(
                 io,
                 pcache,
@@ -474,7 +481,7 @@ impl File {
                 )?)
                 .ok_or(Error::NoSpace)?;
             let tail = total.checked_sub(head).ok_or(Error::Corrupt)?;
-            let head_size = head.checked_add(12).ok_or(Error::NoSpace)?;
+            let head_size = head.checked_add(12 + share_size).ok_or(Error::NoSpace)?;
             let tail_size = tail.checked_add(old_tail).ok_or(Error::NoSpace)?;
             let score = head_size.max(tail_size);
             if score <= capacity
@@ -1077,7 +1084,8 @@ pub fn commit_tail_and_state<D: BlockDevice>(
 }
 
 /// Splits an existing segment at `split_id`, publishing the new tail before
-/// replacing the old segment. IDs in the tail are rebased to zero.
+/// replacing the old segment. IDs in the tail are rebased to zero; the old
+/// pair's raw global-state share remains in the head.
 ///
 /// `directory` must be freshly fetched. The caller must reserve both distinct,
 /// unreachable blocks in `new_pair` throughout this operation and any
@@ -1137,11 +1145,9 @@ pub fn split_directory<D: BlockDevice>(
     {
         return Err(Error::Corrupt);
     }
-    match find_attribute(io, rcache, directory, None, LFS_TYPE_MOVESTATE, 0x3ff) {
-        Ok(_) => return Err(Error::Unsupported),
-        Err(Error::NotFound) => {}
-        Err(error) => return Err(error),
-    }
+    metadata::validate_recovery_compaction(io, rcache, directory)?;
+    let mut share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, directory, &mut share)?;
     let has_attrs = metadata::has_user_attributes(io, rcache, directory)?;
     let head_size = split_copy_range(io, pcache, rcache, directory, 0, split_id, has_attrs, None)?;
     let tail_size = split_copy_range(
@@ -1155,7 +1161,9 @@ pub fn split_directory<D: BlockDevice>(
         None,
     )?;
     let capacity = metadata_capacity(limit, 4, config.disk_version);
-    if head_size.checked_add(12).is_none_or(|size| size > capacity)
+    if head_size
+        .checked_add(12 + usize::from(share != GlobalState::default()) * 16)
+        .is_none_or(|size| size > capacity)
         || tail_size
             .checked_add(if directory.tail[0] == LFS_NULL { 0 } else { 12 })
             .is_none_or(|size| size > capacity)
@@ -1214,6 +1222,15 @@ pub fn split_directory<D: BlockDevice>(
         Some(&mut head_commit),
     )?;
     split_write_tail(io, pcache, rcache, &mut head_commit, tail.pair, true)?;
+    if share != GlobalState::default() {
+        head_commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+            Source::Memory(&share.to_le_bytes()),
+        )?;
+    }
     head_commit.finish(io, pcache, rcache, config.disk_version)?;
     let head = refresh_directory(io, rcache, directory, config.disk_version, seed)?;
     Ok((head, tail))
@@ -2264,8 +2281,8 @@ mod tests {
                 &mut io,
                 &mut pcache,
                 &mut rcache,
-                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
-                Source::Memory(&[0; 12]),
+                Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 11).0,
+                Source::Memory(&[0; 11]),
             )
             .unwrap();
         commit
@@ -2291,7 +2308,7 @@ mod tests {
                 file_config(),
                 seed,
             ),
-            Err(Error::Unsupported)
+            Err(Error::Corrupt)
         );
         assert_eq!(io.device.as_bytes(), before);
     }
