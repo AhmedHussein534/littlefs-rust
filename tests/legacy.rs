@@ -263,6 +263,123 @@ mod migration_tests {
         );
         assert_eq!(corrupt, original);
     }
+    fn verify_shared_v2(image: &mut [u8], large: bool) {
+        let mut dev = SliceBlockDevice::new(CFG, image).unwrap();
+        let mut read = [0; 64];
+        let mut prog = [0; 64];
+        let mut look = [0; 8];
+        let mut fs =
+            lifecycle::mount_managed(&mut dev, managed_options(), &mut read, &mut prog, &mut look)
+                .unwrap();
+        let mut file = fs.open_file(b"dir/nested").unwrap();
+        let mut data = [0; 2001];
+        let n = file.read(&mut data).unwrap();
+        if large {
+            assert_eq!(n, 2000);
+            for (i, &byte) in data[..n].iter().enumerate() {
+                assert_eq!(byte, (i as u8).wrapping_mul(37).wrapping_add(11));
+            }
+        } else {
+            assert_eq!(&data[..n], b"v1-data");
+        }
+    }
+
+    #[test]
+    fn shared_ctz_chains_match_c_and_survive_interruption() {
+        for large in [false, true] {
+            let mut input = *include_bytes!("c_v1_7_2.img");
+            set_nested_duplicate(&mut input);
+            if large {
+                input[5 * 512 + 20..5 * 512 + 24].copy_from_slice(&11u32.to_le_bytes());
+                input[5 * 512 + 24..5 * 512 + 28].copy_from_slice(&2000u32.to_le_bytes());
+                rewrite_crc(&mut input, 5);
+            }
+            let mut image = input;
+            let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+            verify_shared_v2(&mut image, large);
+            let command = if large {
+                "check-shared-large"
+            } else {
+                "check-shared"
+            };
+            if oracle(&image, command).is_some() {
+                let mut c_image = oracle(&input, "migrate").unwrap();
+                verify_shared_v2(&mut c_image, large);
+                oracle(&c_image, command).unwrap();
+            }
+            let mut baseline = input;
+            let mut complete = Fault {
+                image: &mut baseline,
+                call: 0,
+                fail: usize::MAX,
+                mode: 0,
+            };
+            migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+            let calls = complete.call;
+            for mode in 0..3 {
+                for cut in 0..calls {
+                    let mut image = input;
+                    let mut fault = Fault {
+                        image: &mut image,
+                        call: 0,
+                        fail: cut,
+                        mode,
+                    };
+                    assert!(
+                        migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64])
+                            .is_err()
+                    );
+                    let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+                    if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
+                        with_io(&mut image, |io, cache| {
+                            let sb = legacy::mount(io, cache).unwrap();
+                            let root = legacy::fetch(io, cache, sb.root).unwrap();
+                            let entry = legacy::entry(io, cache, &root, 16).unwrap().unwrap();
+                            let dir = legacy::fetch(io, cache, entry.words).unwrap();
+                            let file = legacy::entry(io, cache, &dir, 16).unwrap().unwrap();
+                            let mut data = [0; 2000];
+                            let n = legacy::read_file(io, cache, &sb, &file, 0, &mut data).unwrap();
+                            assert_eq!(n, if large { 2000 } else { 7 });
+                            if large {
+                                for (i, &byte) in data[..n].iter().enumerate() {
+                                    assert_eq!(byte, (i as u8).wrapping_mul(37).wrapping_add(11));
+                                }
+                            } else {
+                                assert_eq!(&data[..n], b"v1-data");
+                            }
+                        });
+                        let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+                        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64])
+                            .unwrap();
+                    }
+                    verify_shared_v2(&mut image, large);
+                    oracle(&image, command);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_blocks_cannot_alias_metadata_or_cycle() {
+        for bad in [2u32, 10] {
+            let mut image = *include_bytes!("c_v1_7_2.img");
+            if bad == 2 {
+                image[5 * 512 + 20..5 * 512 + 24].copy_from_slice(&bad.to_le_bytes());
+                rewrite_crc(&mut image, 5);
+            } else {
+                image[10 * 512..10 * 512 + 4].copy_from_slice(&bad.to_le_bytes());
+            }
+            let original = image;
+            let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+            assert_eq!(
+                migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+                Err(Error::Corrupt)
+            );
+            assert_eq!(image, original);
+        }
+    }
+
     #[test]
     fn no_space_and_split_fail_before_writing() {
         let mut no_space = *include_bytes!("c_v1_7_2.img");

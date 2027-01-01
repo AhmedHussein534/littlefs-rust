@@ -2,7 +2,7 @@
 //!
 //! Every v1 metadata and CTZ block is reserved before allocating replacement
 //! directories. The inactive v1 superblock half is the final publication point.
-//! Split directories, orphan directories, shared blocks and
+//! Split directories, orphan directories and
 //! directories that require multiple v2 metadata blocks are not supported.
 
 use alloc::vec::Vec;
@@ -69,6 +69,8 @@ fn reserve_file<D: BlockDevice>(
     used: &mut [bool],
     head: u32,
     size: u32,
+    metadata_used: &[bool],
+    visited: &mut [bool],
 ) -> Result<()> {
     if size == 0 {
         return Ok(());
@@ -77,11 +79,17 @@ fn reserve_file<D: BlockDevice>(
     if last >= used.len() {
         return Err(Error::Corrupt);
     }
+    visited.fill(false);
     let mut blocks = new_vec(last + 1)?;
     blocks.resize(last + 1, 0);
     let mut current = head;
     for i in (0..=last).rev() {
-        reserve(used, current)?;
+        let block = current as usize;
+        if block >= used.len() || metadata_used[block] || visited[block] {
+            return Err(Error::Corrupt);
+        }
+        used[block] = true;
+        visited[block] = true;
         blocks[i] = current;
         if i > 0 {
             let mut pointer = [0; 4];
@@ -278,7 +286,7 @@ fn write_directory<D: BlockDevice>(
 /// stale v1 view after v2 publication.
 ///
 /// This restricted implementation rejects splits, orphaned or multiply
-/// referenced directories, overlapping blocks and oversized metadata. It
+/// referenced directories, metadata/data overlap and oversized metadata. It
 /// requires two free blocks per non-root directory. The caller must exclusively
 /// own the filesystem and discard all old handles and caches on error.
 pub fn migrate<D: BlockDevice>(
@@ -363,6 +371,10 @@ pub fn migrate<D: BlockDevice>(
     if dirs.is_empty() {
         return Err(Error::Corrupt);
     }
+    let mut metadata_used = new_vec(used.len())?;
+    metadata_used.extend_from_slice(&used);
+    let mut visited = new_vec(used.len())?;
+    visited.resize(used.len(), false);
     for dir in &dirs {
         for item in &dir.entries {
             if item.kind == 0x11 {
@@ -372,6 +384,8 @@ pub fn migrate<D: BlockDevice>(
                     &mut used,
                     item.words[0],
                     item.words[1],
+                    &metadata_used,
+                    &mut visited,
                 )?;
             }
         }
