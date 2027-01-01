@@ -464,8 +464,9 @@ pub fn attribute_automatically<const N: usize, D: BlockDevice>(
         }
         let mut write = |registry: &mut Registry<'_, '_>| {
             let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
-            registry.metadata_transaction(&[], |_| match data {
-                Some(value) => super::attributes::set(
+            let (attempt, _) = registry.metadata_reported_transaction(|_| {
+                let mut needs_relocation = false;
+                let result = super::attributes::mutate_signalling(
                     io,
                     pcache,
                     rcache,
@@ -473,22 +474,33 @@ pub fn attribute_automatically<const N: usize, D: BlockDevice>(
                     Some(global),
                     id,
                     kind,
-                    value,
-                    attr_max,
+                    data,
                     config,
                     *seed,
-                ),
-                None => super::attributes::remove(
-                    io,
-                    pcache,
-                    rcache,
-                    &dir,
-                    Some(global),
-                    id,
-                    kind,
-                    config,
-                    *seed,
-                ),
+                    &mut needs_relocation,
+                );
+                if needs_relocation {
+                    Ok((None, [] as [MetadataChange; 0]))
+                } else {
+                    Ok((Some(result?), [] as [MetadataChange; 0]))
+                }
+            })?;
+            if let Some(directory) = attempt {
+                return Ok(directory);
+            }
+            registry.after_metadata_commit(|registry| {
+                let (fresh, _) = attribute_location(&active_ns, io, rcache, path, seed)?;
+                let (_, _, root) = super::allocator::compact_directory_discovering_with_root::<N, D>(
+                    io, pcache, rcache, &fresh, global, config, *seed, lookahead, registry, scratch,
+                )?;
+                active_ns.root = root.pair;
+                let (dir, id) = attribute_location(&active_ns, io, rcache, path, seed)?;
+                registry.metadata_transaction(&[], |_| match data {
+                    Some(value) => super::attributes::set(io, pcache, rcache, &dir, Some(global), id,
+                        kind, value, attr_max, config, *seed),
+                    None => super::attributes::remove(io, pcache, rcache, &dir, Some(global), id,
+                        kind, config, *seed),
+                })
             })
         };
         if split.is_some() {

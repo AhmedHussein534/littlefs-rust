@@ -2735,6 +2735,22 @@ pub(super) fn commit_metadata_attrs<D: BlockDevice>(
     seed: u32,
     attrs: &[(u32, Source<'_>)],
 ) -> Result<Directory> {
+    commit_metadata_attrs_signalling(
+        io, pcache, rcache, directory, global, config, seed, attrs, &mut false,
+    )
+}
+
+pub(super) fn commit_metadata_attrs_signalling<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: Option<GlobalState>,
+    config: FileConfig,
+    seed: u32,
+    attrs: &[(u32, Source<'_>)],
+    needs_relocation: &mut bool,
+) -> Result<Directory> {
     let mut current = *directory;
     let mut retried = false;
     loop {
@@ -2762,6 +2778,10 @@ pub(super) fn commit_metadata_attrs<D: BlockDevice>(
             Err(Error::Corrupt) if !retried && attempt.can_retry_active() => {
                 pcache.zero();
                 rcache.drop_contents();
+                if config.metadata_relocation_due(&current)? {
+                    *needs_relocation = true;
+                    return Err(Error::Unsupported);
+                }
                 current = compact_directory(io, pcache, rcache, &current, global, config, seed)?;
                 retried = true;
             }

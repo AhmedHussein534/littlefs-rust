@@ -79,10 +79,13 @@ Namespace attribute updates, file removal, mkdir publication, and same- and
 cross-pair rename destination/source commits now retry qualifying active-half
 program or verification corruption through same-pair compaction. C reads the
 result and both C and Rust recover erase/program/torn-program/sync cuts. This
-includes copying renamed disk-backed attributes. Relocation during these
-fallbacks is still guarded: the low-level retry has no registry, allocation
-scratch or discovered topology with which to relocate safely and then rebind
-the in-flight path, copied sources, move state and open handles.
+includes copying renamed disk-backed attributes. Attribute set/remove now also
+relocate a wear-due pair after qualifying active-append corruption: the mounted
+transaction refetches the uncertain tail, relocates with registry fixups and a
+fresh root, and retries the attribute. C and Rust recovery are exercised across
+cuts and direct/silent bad programs with open handles. Other namespace fallback
+relocations remain guarded: their in-flight splices, copied sources, move state
+and allocations must be rebound before replay.
 
 Discovered child relocation prepares a full referring parent by same-pair
 compaction before publishing the replacement, for both co-located and distinct
