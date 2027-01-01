@@ -314,6 +314,40 @@ fn mounted_c_image_supports_namespace_reads_and_live_traversal() {
 }
 
 #[test]
+fn writable_mount_gate_binds_registry_allocator_and_remounts_clean() {
+    use littlefs_rust::c_port::open_files::{FileSlot, ReservationSlot};
+
+    let mut device = MemoryBlockDevice::new_erased(CFG).unwrap();
+    lifecycle::format(&mut device, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut files = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        77,
+    )
+    .unwrap();
+
+    assert!(mounted.is_write_ready());
+    assert_eq!(mounted.prepare_write(), Ok(()));
+    assert_eq!(
+        mounted.with_write(|_io, _read, _prog, _lookahead, registry| {
+            assert_eq!(registry.identities()?.count(), 0);
+            Ok(42)
+        }),
+        Ok(42)
+    );
+}
+
+#[test]
 fn managed_reads_keep_cursor_and_count_live_blocks_without_writes() {
     use littlefs_rust::c_port::{file_handle::SeekFrom, namespace::EntryKind};
 
