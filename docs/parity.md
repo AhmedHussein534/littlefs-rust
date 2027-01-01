@@ -70,8 +70,12 @@ without resetting the allocation checkpoint whenever the registry changes.
 allows reservation scratch to be reused between allocation and registration.
 Snapshots must be dropped before mutating the registry. Reservation failure,
 revision exhaustion, or an uncertain write requires poisoning and recovery.
-Publication and remount acknowledgments are caller obligations, not verified
-by the registry. Identity fixups are supplied by the metadata layer, which
+The guarded `ctz::append_registered` primitive appends at most one block,
+retains each allocation in the registry, and retries corrupt destination erase
+or program operations with a reserving allocator. It flushes and validates the
+block but does not sync or publish metadata. It is not connected to file
+handles or mounted writes. Publication and remount acknowledgments are caller
+obligations, not verified by the registry. Identity fixups are supplied by the metadata layer, which
 must account for every affected handle. The registry does not implement these
 fixups, manage directory handles, authorize mounted writes, or replace C's
 mlist and concurrent mutation semantics.
