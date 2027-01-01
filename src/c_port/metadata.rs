@@ -480,6 +480,7 @@ pub fn fetch<D: BlockDevice>(
         let mut may_be_erased = false;
         let mut forward_crc = None;
         let mut committed = None;
+        let mut invalid_tail = false;
         let revision = revisions[index];
         let mut crc = crc32(u32::MAX, &revision.to_le_bytes());
 
@@ -515,6 +516,9 @@ pub fn fetch<D: BlockDevice>(
                 }
                 if crc != u32::from_le_bytes(stored) {
                     break;
+                }
+                if invalid_tail {
+                    return Err(Error::Corrupt);
                 }
                 previous.0 ^= ((tag.type3() as u32) & 1) << 31;
                 *seed = crc32(*seed, &crc.to_le_bytes());
@@ -557,7 +561,8 @@ pub fn fetch<D: BlockDevice>(
                 }
                 0x600 => {
                     if tag.size() != 8 {
-                        return Err(Error::Corrupt);
+                        invalid_tail = true;
+                        continue;
                     }
                     split = tag.type3() & 1 != 0;
                     let mut raw_tail = [0; 8];
@@ -763,6 +768,13 @@ mod tests {
             fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0),
             Err(Error::Corrupt)
         );
+        drop(io);
+        let mut torn = device.as_bytes().to_vec();
+        torn[first.offset + 8..cfg.block_size].fill(0xff);
+        let mut torn = MemoryBlockDevice::from_bytes(cfg, &torn).unwrap();
+        let recovered = fetch_test(&mut torn, [0, 1]).unwrap();
+        assert_eq!(recovered.pair, first.pair);
+        assert_eq!(recovered.offset, first.offset);
     }
 
     #[test]
