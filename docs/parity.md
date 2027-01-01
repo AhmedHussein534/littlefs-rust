@@ -83,9 +83,13 @@ includes copying renamed disk-backed attributes. Attribute set/remove now also
 relocate a wear-due pair after qualifying active-append corruption: the mounted
 transaction refetches the uncertain tail, relocates with registry fixups and a
 fresh root, and retries the attribute. C and Rust recovery are exercised across
-cuts and direct/silent bad programs with open handles. Other namespace fallback
-relocations remain guarded: their in-flight splices, copied sources, move state
-and allocations must be rebound before replay.
+cuts and direct/silent bad programs with open handles. Regular-file removal
+also handles wear-due fallback when deletion does not unlink an empty non-head
+segment: it recognizes an already-durable deletion, applies the handle fixup,
+or relocates and retries if the old entry remains. C/Rust cut and bad-block
+tests cover both outcomes. Directory removal, empty non-head removal, mkdir and
+rename fallback relocations remain guarded: their in-flight splices, copied
+sources, move state and allocations must be rebound before replay.
 
 Discovered child relocation prepares a full referring parent by same-pair
 compaction before publishing the replacement, for both co-located and distinct
