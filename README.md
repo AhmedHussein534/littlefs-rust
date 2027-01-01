@@ -83,6 +83,14 @@ MOVESTATE share atomically; disk v2.0 rejects local shares. It does not discover
 references; the caller must establish these prerequisites and remount after any
 failure before reclaiming blocks.
 
+`file::relocate_hard_tail` can replace one block of a metadata pair referenced
+only by a predecessor's hard tail. The caller must verify that the successor
+is not a directory head and has no other references, reserve a fresh block,
+provide clean global state, and exclude all handles and concurrent writers.
+The new half is committed before the predecessor is changed; after any error
+discard caches and remount before reclaiming blocks. It does not update parent
+references, track handles, retry bad blocks, or perform wear leveling.
+
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
