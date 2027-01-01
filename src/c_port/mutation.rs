@@ -359,9 +359,10 @@ fn attributes<D: BlockDevice>(
 }
 
 /// Rename entries using littlefs move state for cross-pair moves.
-/// Directory replacement remains unsupported. A cross-pair directory move
-/// rejects paths whose intermediate prefixes cannot be resolved or intersect
-/// the moved directory; this conservatively prevents moving into a descendant.
+/// Directory replacement is limited to an atomic same-pair predecessor update.
+/// A cross-pair directory move rejects paths whose intermediate prefixes cannot
+/// be resolved or intersect the moved directory; this conservatively prevents
+/// moving into a descendant.
 pub fn rename<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -394,6 +395,7 @@ pub fn rename<D: BlockDevice>(
     if !same && dir.pair.iter().any(|b| target.pair.contains(b)) {
         return Err(Error::Unsupported);
     }
+    let mut replacement_tail = None;
     if let Some(dest_kind) = destination.entry_type {
         if same && destination.id == found.id {
             return Ok(dir);
@@ -412,7 +414,23 @@ pub fn rename<D: BlockDevice>(
             if child.count != 0 || child.split {
                 return Err(Error::NotEmpty);
             }
-            return Err(Error::Unsupported);
+            let source = ns.resolve(io, cache, old, seed)?;
+            let source_pair = ns.entry_pair(io, cache, &source)?;
+            let mut share = GlobalState::default();
+            metadata::xor_global_state(io, cache, &child, &mut share)?;
+            if !same
+                || target.split
+                || !same_pair(target.tail, child.pair)
+                || share != GlobalState::default()
+                || child.pair.iter().any(|block| source_pair.contains(block))
+                || child.pair.iter().any(|block| target.pair.contains(block))
+                || source_pair.iter().any(|block| target.pair.contains(block))
+                || child.tail.iter().any(|block| child.pair.contains(block))
+                || child.tail.iter().any(|block| target.pair.contains(block))
+            {
+                return Err(Error::Unsupported);
+            }
+            replacement_tail = Some(child.tail);
         }
     }
     if !same && kind == LFS_TYPE_DIR {
@@ -457,7 +475,8 @@ pub fn rename<D: BlockDevice>(
             } else {
                 0
             }
-            + if same { 4 } else { 16 };
+            + if same { 4 } else { 16 }
+            + if replacement_tail.is_some() { 12 } else { 0 };
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
         let source_required = if same { required } else { 20 };
         if !dir.erased
@@ -537,6 +556,18 @@ pub fn rename<D: BlockDevice>(
                 Tag::new(LFS_TYPE_DELETE, old_id, 0).0,
                 Source::Memory(&[]),
             )?;
+            if let Some(tail) = replacement_tail {
+                let mut bytes = [0; 8];
+                bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
+                bytes[4..].copy_from_slice(&tail[1].to_le_bytes());
+                commit.attr(
+                    io,
+                    pcache,
+                    cache,
+                    Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+                    Source::Memory(&bytes),
+                )?;
+            }
         } else {
             commit.attr(
                 io,

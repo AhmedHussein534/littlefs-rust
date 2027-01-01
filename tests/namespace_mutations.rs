@@ -1397,6 +1397,52 @@ fn directory_removal_requires_direct_predecessor() {
 }
 
 #[test]
+fn replaces_empty_directory_when_parent_is_predecessor() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    let mut next = 2;
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    for path in [b"src", b"dst"] {
+        mutation::mkdir(&ns, &mut io, &mut pc, &mut rc, path, FC, &mut 0, &mut alloc).unwrap();
+    }
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"src/file",
+        b"data",
+        &mut [0; 128],
+        FC,
+        &mut 0,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::rename(
+        &ns, &mut io, &mut pc, &mut rc, b"src", b"dst", FC, &mut 0, &mut alloc,
+    )
+    .unwrap();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"src", &mut 0),
+        Err(Error::NotFound)
+    ));
+    let entry = ns.resolve(&mut io, &mut rc, b"dst/file", &mut 0).unwrap();
+    let dir = entry.parent.unwrap();
+    let file = File::open(&mut io, &mut rc, &dir, ns.global, entry.id).unwrap();
+    let mut data = [0; 4];
+    file.read_at(&mut io, &mut rc, &dir, 0, &mut data).unwrap();
+    assert_eq!(&data, b"data");
+}
+
+#[test]
 fn removes_empty_directory_from_last_split_parent_segment_atomically() {
     let (mut device, ns) = setup();
     let mut r = [0; 128];

@@ -1164,6 +1164,120 @@ fn c_reads_interrupted_atomic_directory_removal_in_split_parent() {
     }
 }
 
+fn rust_replace_directory(
+    device: &mut RecoveryCut,
+    source: &[u8],
+    destination: &[u8],
+) -> littlefs_rust::Result<()> {
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    mutation::rename(
+        &ns,
+        &mut io,
+        &mut Cache::new(&mut prog),
+        &mut Cache::new(&mut read),
+        source,
+        destination,
+        FILE_CONFIG,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn c_reads_atomic_directory_replacement_at_each_write_boundary() {
+    for (source, destination) in [("src", "dst"), ("a", "z")] {
+        let mut fixture = oracle("mkdir", Some(source), &c_format(), &[]);
+        fixture = oracle("mkdir", Some(destination), &fixture, &[]);
+        fixture = oracle("write", Some(&format!("{source}/file")), &fixture, b"data");
+        fixture = oracle("setattr", Some(source), &fixture, b"source attribute");
+        fixture = oracle("setattr", Some(destination), &fixture, b"target attribute");
+        let before_size = u32::from_le_bytes(
+            oracle("size", Some("-1"), &fixture, &[])
+                .try_into()
+                .unwrap(),
+        );
+        let make = |cut, torn| RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &fixture).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        };
+        let mut complete = make(None, false);
+        rust_replace_directory(&mut complete, source.as_bytes(), destination.as_bytes()).unwrap();
+        let after_size = u32::from_le_bytes(
+            oracle("size", Some("-1"), complete.device.as_bytes(), &[])
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(after_size + 2, before_size);
+        assert_eq!(
+            oracle(
+                "read",
+                Some(&format!("{destination}/file")),
+                complete.device.as_bytes(),
+                &[]
+            ),
+            b"data"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = make(Some(cut), torn);
+                assert_eq!(
+                    rust_replace_directory(&mut failed, source.as_bytes(), destination.as_bytes()),
+                    Err(Error::Io)
+                );
+                let mut rust_image =
+                    MemoryBlockDevice::from_bytes(CONFIG, failed.device.as_bytes()).unwrap();
+                assert_eq!(mounted_state(&mut rust_image), GlobalState::default());
+                let c_image = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+                for image in [rust_image.as_bytes(), c_image.as_slice()] {
+                    let old_path = format!("{source}/file");
+                    let new_path = format!("{destination}/file");
+                    let old = oracle("exists", Some(&old_path), image, &[]) != [0];
+                    let new = oracle("exists", Some(&new_path), image, &[]) != [0];
+                    assert_ne!(old, new, "cut {cut} torn {torn}");
+                    let size = u32::from_le_bytes(
+                        oracle("size", Some("-1"), image, &[]).try_into().unwrap(),
+                    );
+                    assert_eq!(size, if old { before_size } else { after_size });
+                    assert_eq!(
+                        oracle(
+                            "read",
+                            Some(if old { &old_path } else { &new_path }),
+                            image,
+                            &[]
+                        ),
+                        b"data"
+                    );
+                    assert_eq!(
+                        oracle(
+                            "getattr",
+                            Some(if old { source } else { destination }),
+                            image,
+                            &[]
+                        ),
+                        b"source attribute"
+                    );
+                    if old {
+                        assert_eq!(
+                            oracle("getattr", Some(destination), image, &[]),
+                            b"target attribute"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn c_reads_rust_replacement_and_atomic_directory_removal() {
     let image = oracle("write", Some("a"), &c_format(), b"first");
