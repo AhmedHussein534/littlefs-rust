@@ -1230,3 +1230,101 @@ fn respects_device_alignment_and_unmount_does_not_sync() {
     .unwrap();
     assert_eq!(mounted.unmount().syncs, before);
 }
+
+#[test]
+fn autodetected_allocation_traversal_and_growth_stay_within_old_geometry() {
+    use littlefs_rust::c_port::allocator::BlockTraversal;
+    struct Tracked {
+        inner: MemoryBlockDevice,
+        writes: Vec<u32>,
+    }
+    impl BlockDevice for Tracked {
+        fn config(&self) -> Config {
+            self.inner.config()
+        }
+        fn read(&self, b: u32, o: usize, out: &mut [u8]) -> Result<(), Error> {
+            self.inner.read(b, o, out)
+        }
+        fn prog(&mut self, b: u32, o: usize, data: &[u8]) -> Result<(), Error> {
+            self.writes.push(b);
+            self.inner.prog(b, o, data)
+        }
+        fn erase(&mut self, b: u32) -> Result<(), Error> {
+            self.writes.push(b);
+            self.inner.erase(b)
+        }
+        fn sync(&mut self) -> Result<(), Error> {
+            self.inner.sync()
+        }
+    }
+    let mut image = include_bytes!("c_v2_9_3.img").to_vec();
+    image.extend_from_slice(&[0xa5; 512 * 16]);
+    let mut device = Tracked {
+        inner: MemoryBlockDevice::from_bytes(
+            Config {
+                block_count: 32,
+                ..CFG
+            },
+            &image,
+        )
+        .unwrap(),
+        writes: Vec::new(),
+    };
+    let mut read = [0; 64];
+    let mut prog = [0; 64];
+    {
+        let mut mounted =
+            lifecycle::mount_with_block_count(&mut device, options(), 0, &mut read, &mut prog)
+                .unwrap();
+        let root = mounted.root;
+        // Public superblock metadata must not change the validated boundary.
+        mounted.superblock.block_count = 32;
+        let mut bounded = mounted.unmount_bounded();
+        assert_eq!(bounded.config().block_count, 16);
+        assert_eq!(bounded.erase(16), Err(Error::OutOfBounds));
+        let mut io = BlockIo::new(&mut bounded, options().geometry).unwrap();
+        let mut cache = Cache::new(&mut read);
+        let mut traversal = FilesystemTraversal::new(DISK_VERSION);
+        let mut seen = Vec::new();
+        traversal
+            .traverse(&mut io, &mut cache, &root, &mut |block| {
+                assert!(block < 16);
+                seen.push(block);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!seen.is_empty());
+        let mut bitmap = [0; 2];
+        let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+        let mut allocator = LookaheadAllocator::new(&mut lookahead, traversal);
+        let mut allocated = Vec::new();
+        loop {
+            match allocator.allocate(&mut io, &mut cache, &root) {
+                Ok(block) => {
+                    assert!(block < 16);
+                    allocated.push(block);
+                }
+                Err(Error::NoSpace) => break,
+                other => panic!("unexpected allocation result: {other:?}"),
+            }
+        }
+        assert!(!allocated.is_empty());
+        drop(io);
+        for block in allocated {
+            bounded.erase(block).unwrap();
+        }
+    }
+    assert!(device.writes.iter().all(|&b| b < 16));
+    device.writes.clear();
+    admin::grow(&mut device, options(), &mut read, &mut prog, 32).unwrap();
+    assert!(!device.writes.is_empty());
+    assert!(device.writes.iter().all(|&b| b < 16));
+    assert_eq!(&device.inner.as_bytes()[16 * 512..], &image[16 * 512..]);
+    assert_eq!(
+        lifecycle::mount(&mut device, options(), &mut read, &mut prog)
+            .unwrap()
+            .superblock
+            .block_count,
+        32
+    );
+}

@@ -188,6 +188,7 @@ pub fn format<D: BlockDevice>(
 /// A read-only lifecycle handle. It does not own caches or perform recovery.
 pub struct Mounted<'a, D: BlockDevice> {
     device: &'a mut D,
+    validated_block_count: u32,
     pub superblock: Superblock,
     /// Effective limits after applying nonzero on-disk values.
     pub limits: Limits,
@@ -199,6 +200,12 @@ pub struct Mounted<'a, D: BlockDevice> {
 }
 
 impl<'a, D: BlockDevice> Mounted<'a, D> {
+    /// Release into an exclusive view bounded to the validated disk geometry.
+    /// Low-level mutation still requires all other safety invariants and recovery.
+    pub fn unmount_bounded(self) -> crate::block_device::Bounded<'a, D> {
+        crate::block_device::Bounded::new(self.device, self.validated_block_count)
+    }
+
     /// Release the device. As in littlefs, unmount itself does not sync.
     pub fn unmount(self) -> &'a mut D {
         self.device
@@ -219,8 +226,8 @@ pub fn mount<'a, D: BlockDevice>(
 /// Mount with a filesystem block count separate from physical capacity.
 /// A count of zero detects the count from the superblock, as in C.
 /// The underlying device must report its actual physical capacity.
-/// Callers of independent low-level operations must enforce the discovered
-/// filesystem count themselves after unmounting this handle.
+/// Use `Mounted::unmount_bounded` for low-level operations on the discovered
+/// filesystem; plain `unmount` returns the unrestricted physical device.
 pub fn mount_with_block_count<'a, D: BlockDevice>(
     device: &'a mut D,
     options: Options,
@@ -376,6 +383,7 @@ fn mount_count_inner<'a, D: BlockDevice>(
     let needs_superblock_upgrade = superblock.version < options.disk_version;
     Ok(Mounted {
         device,
+        validated_block_count: superblock.block_count,
         superblock,
         limits,
         root,

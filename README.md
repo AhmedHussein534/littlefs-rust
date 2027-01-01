@@ -117,8 +117,10 @@ filesystem count; zero detects it from the superblock. The device must report
 its actual physical capacity, which bounds the detected count. Managed reads
 and traversal are bounded by the filesystem count even on a larger device.
 The original mount functions still require the filesystem and device counts to
-match. When using the low-level mount, callers must likewise limit subsequent
-independent device operations to the discovered filesystem count.
+match. `Mounted::unmount_bounded` returns an exclusive device view enforcing
+the discovered count for low-level reads and writes; plain `unmount` returns the
+unrestricted device. Drop the bounded view and remount after growing. Other
+low-level mutation safety requirements still apply.
 
 The `c_port::mutation` operations are low-level building blocks, not a writable
 mount. They require a complete normalized **zero** global state, a current
