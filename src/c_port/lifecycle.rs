@@ -1215,7 +1215,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         &mut self,
         file: &mut BufferedManagedFile<'_, '_>,
         scratch: &mut [u8],
-        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+        mut traversal: super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
         use super::{allocator::RegisteredBlockAllocator, file::File};
         let identity = self.registry.identity(file.id)?;
@@ -1234,31 +1234,64 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         self.with_write(|io, rcache, pcache, lookahead, registry| {
             let directory =
                 metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
-            let current = File::open(io, rcache, &directory, Some(global), identity.id)?;
-            let mut allocator = RegisteredBlockAllocator::<N>::new(
-                lookahead,
-                registry,
-                file.id,
-                config.disk_version,
-                traversal,
-            )?;
-            current.rewrite(
-                io,
-                pcache,
-                rcache,
-                &directory,
-                file.len,
-                scratch,
-                config,
-                seed,
-                file.attrs,
-                |_, _, off, out| {
-                    out.copy_from_slice(&file.buffer[off..off + out.len()]);
-                    Ok(())
-                },
-                &mut allocator,
-            )?;
-            Ok(())
+            let relocate = config.metadata_relocation_due(&directory)?
+                && super::file::rewrite_requires_compaction(
+                    &directory,
+                    file.len,
+                    scratch.len(),
+                    file.attrs,
+                    config,
+                    io.device.config().block_size,
+                )?;
+            if relocate {
+                super::allocator::compact_directory_discovering::<N, _>(
+                    io,
+                    pcache,
+                    rcache,
+                    &directory,
+                    global,
+                    config,
+                    seed,
+                    lookahead,
+                    registry,
+                    &mut traversal,
+                )?;
+            }
+            let finish = |registry: &mut super::open_files::Registry<'_, '_>| {
+                let identity = registry.identity(file.id)?.ok_or(Error::Unsupported)?;
+                let directory =
+                    metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
+                let current = File::open(io, rcache, &directory, Some(global), identity.id)?;
+                let mut allocator = RegisteredBlockAllocator::<N>::new(
+                    lookahead,
+                    registry,
+                    file.id,
+                    config.disk_version,
+                    traversal,
+                )?;
+                current.rewrite(
+                    io,
+                    pcache,
+                    rcache,
+                    &directory,
+                    file.len,
+                    scratch,
+                    config,
+                    seed,
+                    file.attrs,
+                    |_, _, off, out| {
+                        out.copy_from_slice(&file.buffer[off..off + out.len()]);
+                        Ok(())
+                    },
+                    &mut allocator,
+                )?;
+                Ok(())
+            };
+            if relocate {
+                registry.metadata_transaction(&[], finish)
+            } else {
+                finish(registry)
+            }
         })?;
         self.registry.published(file.id)?;
         file.dirty = false;

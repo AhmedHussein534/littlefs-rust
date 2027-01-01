@@ -2107,6 +2107,37 @@ fn publish<D: BlockDevice>(
     result
 }
 
+// Match the compaction decision in publish_inner before allocating file data.
+pub(super) fn rewrite_requires_compaction(
+    directory: &Directory,
+    size: usize,
+    scratch_len: usize,
+    attrs: &[OpenAttribute<'_>],
+    config: FileConfig,
+    block_size: usize,
+) -> Result<bool> {
+    if size > config.file_max as usize {
+        return Err(Error::FileTooLarge);
+    }
+    let attrs = attrs
+        .iter()
+        .try_fold(0usize, |total, attr| {
+            total.checked_add(4)?.checked_add(attr.buffer.len())
+        })
+        .ok_or(Error::NoSpace)?;
+    let inline =
+        size == 0 || (size <= config.inline_max.min(MAX_TAG_PAYLOAD) && size <= scratch_len);
+    let needed = if inline {
+        attrs.checked_add(4).and_then(|n| n.checked_add(size))
+    } else {
+        attrs.checked_add(12)
+    }
+    .ok_or(Error::NoSpace)?;
+    let limit = config.metadata_max.unwrap_or(block_size);
+    Ok(!directory.erased
+        || needed > metadata_capacity(limit, directory.offset, config.disk_version))
+}
+
 fn publish_inner<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
