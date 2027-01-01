@@ -811,7 +811,9 @@ impl File {
 /// The caller must guarantee a consistent filesystem, supported metadata,
 /// no other references to the successor, and no active handles or cursors.
 /// A failed commit requires cache discard and remount before reclaiming blocks.
-/// State-share transfer, relocation and orphan repair are not implemented.
+/// On disk v2.1 the successor's raw global-state share is transferred
+/// atomically with the tail update. Disk v2.0 still rejects local shares.
+/// Relocation and orphan repair are not implemented.
 pub fn drop_empty_segment<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -855,43 +857,223 @@ pub fn drop_empty_segment<D: BlockDevice>(
     {
         return Err(Error::Corrupt);
     }
-    for dir in [predecessor, &successor] {
-        match find_attribute(io, rcache, dir, None, LFS_TYPE_MOVESTATE, 0x3ff) {
-            Ok(_) => return Err(Error::Unsupported),
-            Err(Error::NotFound) => {}
-            Err(error) => return Err(error),
+    if config.disk_version == 0x0002_0000 {
+        for dir in [predecessor, &successor] {
+            match find_attribute(io, rcache, dir, None, LFS_TYPE_MOVESTATE, 0x3ff) {
+                Ok(_) => return Err(Error::Unsupported),
+                Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
+            }
         }
+        let mut current = *predecessor;
+        let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+        if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+            current = compact_directory(io, pcache, rcache, &current, Some(global), config, seed)?;
+        }
+        if metadata_capacity(limit, current.offset, config.disk_version) < 12 {
+            return Err(Error::NoSpace);
+        }
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&successor.tail[0].to_le_bytes());
+        bytes[4..].copy_from_slice(&successor.tail[1].to_le_bytes());
+        let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(
+                if successor.split {
+                    LFS_TYPE_HARDTAIL
+                } else {
+                    LFS_TYPE_SOFTTAIL
+                },
+                0x3ff,
+                8,
+            )
+            .0,
+            Source::Memory(&bytes),
+        )?;
+        commit.finish(io, pcache, rcache, config.disk_version)?;
+        return refresh_directory(io, rcache, &current, config.disk_version, seed);
     }
-    let mut current = *predecessor;
-    let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-    if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < 12 {
-        current = compact_directory(io, pcache, rcache, &current, Some(global), config, seed)?;
-    }
-    if metadata_capacity(limit, current.offset, config.disk_version) < 12 {
-        return Err(Error::NoSpace);
-    }
-    let mut bytes = [0; 8];
-    bytes[..4].copy_from_slice(&successor.tail[0].to_le_bytes());
-    bytes[4..].copy_from_slice(&successor.tail[1].to_le_bytes());
-    let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
-    commit.attr(
+    metadata::validate_recovery_compaction(io, rcache, &successor)?;
+    let mut share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, &successor, &mut share)?;
+    commit_tail_and_state(
         io,
         pcache,
         rcache,
-        Tag::new(
-            if successor.split {
-                LFS_TYPE_HARDTAIL
-            } else {
-                LFS_TYPE_SOFTTAIL
-            },
-            0x3ff,
-            8,
-        )
-        .0,
-        Source::Memory(&bytes),
+        predecessor,
+        Some((successor.tail, successor.split)),
+        None,
+        share,
+        config,
+        seed,
+    )
+}
+
+/// Atomically update a tail, delete an entry, and XOR an on-disk state share.
+///
+/// The caller must provide a freshly fetched pair, exclude all other writers
+/// and handles, and establish that any tail, deletion and state delta preserve
+/// the filesystem's invariants. The deletion ID must name a regular file or
+/// directory, not the superblock. `share_delta` is the exact XOR applied to this
+/// pair's *unnormalized* share; this function does not derive orphan counts or
+/// repair references. The caller must reserve any newly referenced blocks.
+/// Only supported v2.1 metadata is accepted. A failed operation may have
+/// committed: discard caches and remount before retrying or reclaiming blocks.
+///
+/// This is a same-pair primitive: it cannot split, relocate, fix handles, or
+/// retry bad blocks. In particular it must not be used to bypass recovery
+/// guards when those operations are required.
+pub fn commit_tail_and_state<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    tail: Option<([u32; 2], bool)>,
+    delete_id: Option<u16>,
+    share_delta: GlobalState,
+    config: FileConfig,
+    seed: u32,
+) -> Result<Directory> {
+    let block_size = io.device.config().block_size;
+    let limit = config.metadata_max.unwrap_or(block_size);
+    io.check_cache(pcache)?;
+    io.check_cache(rcache)?;
+    if pcache.block.is_some()
+        || config.disk_version != 0x0002_0001
+        || block_size < 128
+        || limit < 128
+        || limit > block_size
+        || limit % io.geometry.prog_size != 0
+    {
+        return Err(Error::InvalidConfig);
+    }
+    if directory.pair[0] == directory.pair[1] {
+        return Err(Error::InvalidConfig);
+    }
+    if let Some((tail, split)) = tail {
+        if (tail[0] == LFS_NULL) != (tail[1] == LFS_NULL)
+            || (split && tail[0] == LFS_NULL)
+            || (tail[0] != LFS_NULL
+                && (tail[0] == tail[1]
+                    || tail.iter().any(|b| {
+                        *b as usize >= io.device.config().block_count || directory.pair.contains(b)
+                    })))
+        {
+            return Err(Error::InvalidConfig);
+        }
+    }
+    let mut fetch_seed = seed;
+    let current = metadata::fetch(
+        io,
+        rcache,
+        directory.pair,
+        config.disk_version,
+        &mut fetch_seed,
     )?;
+    if current != *directory {
+        return Err(Error::InvalidConfig);
+    }
+    if (directory.tail[0] == LFS_NULL) != (directory.tail[1] == LFS_NULL)
+        || (directory.split && directory.tail[0] == LFS_NULL)
+        || (directory.tail[0] != LFS_NULL
+            && (directory.tail[0] == directory.tail[1]
+                || directory.tail.iter().any(|b| {
+                    *b as usize >= io.device.config().block_count || directory.pair.contains(b)
+                })))
+    {
+        return Err(Error::Corrupt);
+    }
+    metadata::validate_recovery_compaction(io, rcache, directory)?;
+    if let Some(id) = delete_id {
+        if id >= directory.count {
+            return Err(Error::InvalidConfig);
+        }
+        match find_attribute(io, rcache, directory, None, LFS_TYPE_REG, id) {
+            Ok(_) => {}
+            Err(Error::NotFound) => {
+                find_attribute(io, rcache, directory, None, LFS_TYPE_DIR, id)?;
+            }
+            Err(error) => return Err(error),
+        }
+        find_struct(io, rcache, directory, None, id)?;
+    }
+    let mut share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, directory, &mut share)?;
+    share.xor(share_delta);
+    let needed = usize::from(tail.is_some()) * 12
+        + usize::from(delete_id.is_some()) * 4
+        + usize::from(share_delta != GlobalState::default()) * 16;
+    if needed == 0 {
+        return Ok(current);
+    }
+    if !directory.erased || metadata_capacity(limit, directory.offset, config.disk_version) < needed
+    {
+        let mut updated = *directory;
+        if let Some((tail, split)) = tail {
+            updated.tail = tail;
+            updated.split = split;
+        }
+        return compact_directory_inner(
+            io,
+            pcache,
+            rcache,
+            &updated,
+            None,
+            config,
+            seed,
+            Some(RecoveryCompaction {
+                delete_id,
+                share,
+                superblock: None,
+            }),
+        );
+    }
+
+    let mut commit = Commit::append(io, pcache, directory, config.metadata_max)?;
+    if let Some(id) = delete_id {
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_DELETE, id, 0).0,
+            Source::Memory(&[]),
+        )?;
+    }
+    if let Some((tail, split)) = tail {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&tail[0].to_le_bytes());
+        bytes[4..].copy_from_slice(&tail[1].to_le_bytes());
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(
+                if split {
+                    LFS_TYPE_HARDTAIL
+                } else {
+                    LFS_TYPE_SOFTTAIL
+                },
+                0x3ff,
+                8,
+            )
+            .0,
+            Source::Memory(&bytes),
+        )?;
+    }
+    if share_delta != GlobalState::default() {
+        commit.attr(
+            io,
+            pcache,
+            rcache,
+            Tag::new(LFS_TYPE_MOVESTATE, 0x3ff, 12).0,
+            Source::Memory(&share.to_le_bytes()),
+        )?;
+    }
     commit.finish(io, pcache, rcache, config.disk_version)?;
-    refresh_directory(io, rcache, &current, config.disk_version, seed)
+    refresh_directory(io, rcache, directory, config.disk_version, seed)
 }
 
 /// Splits an existing segment at `split_id`, publishing the new tail before
