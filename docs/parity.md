@@ -61,9 +61,13 @@ discovery and the existing registry-backed wear-relocation transaction when
 the revision trigger is due. C and Rust recovery are exercised after every
 observed erase, program and sync cut, including torn writes, for all three
 topologies. The scan is potentially expensive. It requires a serialized clean
-filesystem, complete global state, fresh metadata, and does not automatically
-route ordinary mounted/path commits, retry bad metadata blocks, or expand the
-root. Unsupported and ambiguous topology remains fail-closed.
+filesystem, complete global state and fresh metadata. Unpublished relocation
+targets that fail erase, program or verification with `Corrupt` are retried on
+a fresh allocation while retaining prior attempts in the lookahead checkpoint;
+once another reference pair is touched, or a different block or sync fails, the
+operation fails closed. C and Rust recovery are tested across interrupted retry.
+Not all mounted/path commits are routed here, and root expansion remains absent.
+Unsupported and ambiguous topology remains fail-closed.
 
 `TrackedManaged::sync_buffered_file` automatically discovers and relocates a
 due non-root metadata pair when the buffered write needs compaction, then
