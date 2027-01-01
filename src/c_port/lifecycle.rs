@@ -506,6 +506,39 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
         })
     }
 
+    /// Open a read-only file and load configured attributes into caller buffers.
+    /// Missing attributes leave their buffers unchanged; present attributes are
+    /// truncated or zero-padded. The buffers are not retained after opening.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_file_with_attributes<'m>(
+        &'m mut self,
+        path: &[u8],
+        attrs: &mut [super::attributes::OpenAttribute<'_>],
+    ) -> Result<ManagedFile<'m, 'a, D>> {
+        let file = self.open_file(path)?;
+        let directory = file.directory;
+        let id = file.id;
+        let global = file.mounted.mounted.global_state;
+        file.mounted.with_read(|io, cache| {
+            for attr in attrs {
+                match super::attributes::read_attribute(
+                    io,
+                    cache,
+                    &directory,
+                    Some(global),
+                    id,
+                    attr.kind,
+                    attr.buffer,
+                ) {
+                    Ok(_) | Err(Error::NoAttribute) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        })?;
+        Ok(file)
+    }
+
     /// Count reachable blocks on a stable, clean mount. This diagnostic is not
     /// an allocator reservation and does not authorize writable operations.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
@@ -694,13 +727,25 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         path: &[u8],
         cache: &'cache mut [u8],
     ) -> Result<TrackedManagedFile<'handle, 'device, 'slots, 'cache, D>> {
+        self.open_file_with_attributes(path, cache, &mut [])
+    }
+
+    /// Open a tracked read-only file and load configured attributes. The
+    /// attribute buffers are not retained, and this does not authorize writes.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn open_file_with_attributes<'handle>(
+        &'handle mut self,
+        path: &[u8],
+        cache: &'cache mut [u8],
+        attrs: &mut [super::attributes::OpenAttribute<'_>],
+    ) -> Result<TrackedManagedFile<'handle, 'device, 'slots, 'cache, D>> {
         if self.registry.is_poisoned() {
             return Err(Error::Unsupported);
         }
         if cache.len() != self.managed.config.geometry().cache_size {
             return Err(Error::InvalidConfig);
         }
-        let file = self.managed.open_file(path)?;
+        let file = self.managed.open_file_with_attributes(path, attrs)?;
         let id = self.registry.register(
             super::open_files::Identity {
                 pair: file.directory.pair,
