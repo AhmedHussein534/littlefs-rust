@@ -154,8 +154,8 @@ block and one entry per reachable metadata pair. Insufficient scratch returns
 `Namespace::stat_into` and `DirCursor::read_into` similarly use caller-owned
 name buffers, reporting `NoMemory` when too short; a directory read may be
 retried without consuming that entry. Cyclic tails, malformed references, and overlapping
-nonidentical metadata pairs fail closed. Half-orphan relocation states that
-share a block between pairs therefore require external recovery.
+nonidentical metadata pairs fail closed. Supported half-orphan relocation states
+can be repaired by `recovery::recover_orphans` before traversal.
 
 Pass the traversal to `LookaheadAllocator` for file mutations. Set its
 `in_flight` slice to every externally held dirty or writing `InFlightChain`,
@@ -252,14 +252,15 @@ repair that state. It rejects unknown extension tags. Interrupted upgrades
 may be retried after remount. It does not relocate bad blocks or repair
 orphans.
 
-`recovery::recover_orphans` handles unambiguous unreferenced full-orphan heads,
-including nonempty and split heads. It repeatedly scans and validates the tail chain and every
-directory reference, unlinks one orphan per same-pair commit while transferring
-its raw MOVESTATE share, then clears the orphan count in a separate commit.
-Half-orphans, overlapping pairs, ambiguous references, simultaneous moves,
-relocation and new metadata splitting remain guarded. The repeated scans
-are bounded but may be expensive. Serialize access and discard caches and
-rebuild allocation state after errors. Interrupted repairs can be retried.
+`recovery::recover_orphans` fixes unambiguous half-orphans before full-orphans,
+including nonempty and split full-orphan heads. A half-orphan must have the same
+successor tail and raw global-state share in both overlapping pairs. It scans
+and validates the chain before and after the proposed repair, then atomically
+updates the predecessor. Full-orphan commits transfer the removed share. The
+orphan count is cleared separately. Ambiguous references, other half-orphans,
+simultaneous moves, relocation and new splitting remain guarded. The repeated
+scans may be expensive. Serialize access, and discard caches and rebuild
+allocation state after errors. Interrupted repairs can be retried.
 
 `require_no_pending_state`
 only rejects nonzero aggregated state, and does not prove filesystem

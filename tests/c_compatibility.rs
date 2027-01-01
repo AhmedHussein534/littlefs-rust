@@ -1257,8 +1257,275 @@ fn move_and_real_orphan_repair_preserves_state_between_commits() {
     }
 }
 
+fn src_half_orphan(device: &mut MemoryBlockDevice) -> Option<([u32; 2], [u32; 2])> {
+    let mut io = BlockIo::new(device, GEOMETRY).unwrap();
+    let mut rb = [0; 128];
+    let mut rc = Cache::new(&mut rb);
+    let namespace = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: None,
+    };
+    let entry = namespace
+        .resolve(&mut io, &mut rc, b"/src", &mut 0)
+        .unwrap();
+    let parent = entry.parent.unwrap();
+    let tag = metadata::find_tag(
+        &mut io,
+        &mut rc,
+        &parent,
+        None,
+        metadata::Query {
+            mask: (0x7ff << 20) | (0x3ff << 10),
+            tag: (0x200 << 20) | ((entry.id as u32) << 10),
+            offset: 0,
+        },
+    )
+    .unwrap();
+    let mut data = [0; 8];
+    io.read(None, &mut rc, 8, tag.block, tag.offset, &mut data)
+        .unwrap();
+    let target = [
+        u32::from_le_bytes(data[..4].try_into().unwrap()),
+        u32::from_le_bytes(data[4..].try_into().unwrap()),
+    ];
+    let mut pair = [0, 1];
+    for _ in 0..CONFIG.block_count {
+        if pair == [u32::MAX; 2] {
+            return None;
+        }
+        if pair.iter().any(|b| target.contains(b)) {
+            return if pair != target && pair != [target[1], target[0]] {
+                Some((pair, target))
+            } else {
+                None
+            };
+        }
+        pair = metadata::fetch(&mut io, &mut rc, pair, FILE_CONFIG.disk_version, &mut 0)
+            .unwrap()
+            .tail;
+    }
+    panic!("cycle in fixture")
+}
+
 #[test]
-fn half_orphan_remains_guarded_without_writes() {
+fn c_half_orphans_match_reference_at_every_recovery_cut() {
+    let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let mut fixtures = 0;
+    for source_cut in 0..40 {
+        let image = oracle("relocate-cut", Some(&source_cut.to_string()), &setup, &[]);
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        if mounted_state(&mut device).orphan_count() == 0 || src_half_orphan(&mut device).is_none()
+        {
+            continue;
+        }
+        fixtures += 1;
+        let c = oracle("consistent", Some("-1"), &image, &[]);
+        let expected_size = oracle("size", Some("-"), &c, &[]);
+        let mut complete = RecoveryCut {
+            device,
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        recovery::recover_orphans(
+            &mut complete,
+            recovery_options(),
+            &mut [0; 128],
+            &mut [0; 128],
+        )
+        .unwrap();
+        assert_eq!(mounted_state(&mut complete.device), GlobalState::default());
+        assert!(src_half_orphan(&mut complete.device).is_none());
+        assert_eq!(
+            oracle("size", Some("-"), complete.device.as_bytes(), &[]),
+            expected_size
+        );
+        assert_eq!(
+            oracle("read", Some("/src/file"), complete.device.as_bytes(), &[]),
+            b"move data"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert_eq!(
+                    recovery::recover_orphans(
+                        &mut failed,
+                        recovery_options(),
+                        &mut [0; 128],
+                        &mut [0; 128]
+                    ),
+                    Err(Error::Io),
+                    "source {source_cut}, cut {cut}, torn {torn}"
+                );
+                let c = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+                assert_eq!(oracle("read", Some("/src/file"), &c, &[]), b"move data");
+                recovery::recover_orphans(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_eq!(mounted_state(&mut failed.device), GlobalState::default());
+                assert!(src_half_orphan(&mut failed.device).is_none());
+                assert_eq!(
+                    oracle("size", Some("-"), failed.device.as_bytes(), &[]),
+                    expected_size
+                );
+                assert_eq!(
+                    oracle("read", Some("/src/file"), failed.device.as_bytes(), &[]),
+                    b"move data"
+                );
+            }
+        }
+    }
+    assert!(fixtures > 0, "C relocation did not produce a half-orphan");
+}
+
+#[test]
+fn half_orphan_predecessor_compaction_survives_every_cut() {
+    let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let (mut device, old) = (0..40)
+        .find_map(|cut| {
+            let image = oracle("relocate-cut", Some(&cut.to_string()), &setup, &[]);
+            let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+            if mounted_state(&mut device).orphan_count() == 0 {
+                return None;
+            }
+            let (old, _) = src_half_orphan(&mut device)?;
+            Some((device, old))
+        })
+        .expect("C relocation did not produce a half-orphan");
+    let predecessor = {
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let mut buf = [0; 128];
+        let mut rc = Cache::new(&mut buf);
+        let mut pair = [0, 1];
+        loop {
+            let dir =
+                metadata::fetch(&mut io, &mut rc, pair, FILE_CONFIG.disk_version, &mut 0).unwrap();
+            if dir.tail == old || dir.tail == [old[1], old[0]] {
+                break dir.pair;
+            }
+            assert_ne!(dir.tail, [u32::MAX; 2]);
+            pair = dir.tail;
+        }
+    };
+    fill_pair_tail(&mut device, predecessor, 480);
+    let image = device.as_bytes().to_vec();
+    let mut complete = RecoveryCut {
+        device,
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    admin::mkconsistent(
+        &mut complete,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    assert!(src_half_orphan(&mut complete.device).is_none());
+    assert_eq!(mounted_state(&mut complete.device), GlobalState::default());
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert_eq!(
+                admin::mkconsistent(
+                    &mut failed,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128]
+                ),
+                Err(Error::Io)
+            );
+            let c = oracle("consistent", Some("-1"), failed.device.as_bytes(), &[]);
+            assert_eq!(oracle("read", Some("/src/file"), &c, &[]), b"move data");
+            admin::mkconsistent(
+                &mut failed.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(mounted_state(&mut failed.device), GlobalState::default());
+            assert!(src_half_orphan(&mut failed.device).is_none());
+            assert_eq!(
+                oracle("read", Some("/src/file"), failed.device.as_bytes(), &[]),
+                b"move data"
+            );
+        }
+    }
+}
+
+#[test]
+fn half_orphan_with_different_global_shares_is_guarded() {
+    let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let (mut device, old, new) = (0..40)
+        .find_map(|cut| {
+            let image = oracle("relocate-cut", Some(&cut.to_string()), &setup, &[]);
+            let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+            if mounted_state(&mut device).orphan_count() == 0 {
+                return None;
+            }
+            let (old, new) = src_half_orphan(&mut device)?;
+            Some((device, old, new))
+        })
+        .expect("C relocation did not produce a half-orphan");
+    {
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rc = Cache::new(&mut rb);
+        let mut pc = Cache::new(&mut pb);
+        let old_dir =
+            metadata::fetch(&mut io, &mut rc, old, FILE_CONFIG.disk_version, &mut 0).unwrap();
+        let new_dir =
+            metadata::fetch(&mut io, &mut rc, new, FILE_CONFIG.disk_version, &mut 0).unwrap();
+        assert_ne!(old_dir.pair[0], new_dir.pair[0]);
+        commit_tail_and_state(
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &new_dir,
+            None,
+            None,
+            GlobalState {
+                tag: 0x0010_0000,
+                pair: [15, 17],
+            },
+            FILE_CONFIG,
+            0,
+        )
+        .unwrap();
+    }
+    let before = device.as_bytes().to_vec();
+    assert_eq!(
+        recovery::recover_orphans(
+            &mut device,
+            recovery_options(),
+            &mut [0; 128],
+            &mut [0; 128]
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(device.as_bytes(), before);
+}
+
+#[test]
+fn half_orphan_is_repaired_before_an_earlier_full_orphan() {
     let image = unlinked_orphan_fixture();
     let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
     {
@@ -1291,17 +1558,23 @@ fn half_orphan_remains_guarded_without_writes() {
         )
         .unwrap();
     }
-    let before = device.as_bytes().to_vec();
+    let expected = oracle("consistent", Some("-1"), device.as_bytes(), &[]);
+    recovery::recover_orphans(
+        &mut device,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+    )
+    .unwrap();
+    assert_eq!(mounted_state(&mut device), GlobalState::default());
     assert_eq!(
-        recovery::recover_orphans(
-            &mut device,
-            recovery_options(),
-            &mut [0; 128],
-            &mut [0; 128]
-        ),
-        Err(Error::Unsupported)
+        oracle("size", Some("-"), device.as_bytes(), &[]),
+        oracle("size", Some("-"), &expected, &[])
     );
-    assert_eq!(device.as_bytes(), before);
+    assert_eq!(
+        oracle("read", Some("/src/file"), device.as_bytes(), &[]),
+        b"move data"
+    );
 }
 
 #[test]
