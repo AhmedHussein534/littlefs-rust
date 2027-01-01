@@ -18,7 +18,14 @@ default `std` feature also provides a file-backed block device.
 
 Directory splitting, relocation/bad-block recovery, filesystem-wide live-block
 traversal, path namespace support, and firmware integration are not yet part of
-this crate.
+this crate. CTZ writes validate programmed bytes, and fresh metadata/data block
+erases can be verified; detected corruption is returned to the caller without
+retrying or relocating the block. Safe retry/relocation is blocked by the
+caller-supplied allocator having no bad-block quarantine/transaction rollback
+contract, unsupported directory splitting, and the lack of mounted
+filesystem-wide recovery to republish metadata after a failed mutation.
+Lookahead allocation only provides rotating allocation windows, not a complete
+wear-leveling policy or a record of erase counts.
 
 ## Use
 
