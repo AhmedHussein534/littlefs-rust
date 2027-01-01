@@ -1625,6 +1625,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 pub struct AppendManagedFile<'data, 'attrs> {
     id: super::open_files::FileId,
     chain: Option<super::open_files::Chain>,
+    pending_suffix: Option<super::open_files::Chain>,
     inline: alloc::vec::Vec<u8>,
     attrs: Option<&'data mut [super::attributes::OpenAttribute<'attrs>]>,
     position: u32,
@@ -1640,8 +1641,11 @@ pub struct AppendManagedFile<'data, 'attrs> {
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl AppendManagedFile<'_, '_> {
     pub fn size(&self) -> u32 {
-        self.chain
-            .map_or(self.inline.len() as u32, |chain| chain.size)
+        let size = self
+            .chain
+            .map_or(self.inline.len() as u32, |chain| chain.size);
+        self.pending_suffix
+            .map_or(size, |chain| size.max(chain.size))
     }
     pub fn tell(&self) -> u32 {
         self.position
@@ -1822,6 +1826,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(AppendManagedFile {
             id,
             chain,
+            pending_suffix: None,
             inline,
             attrs,
             position: 0,
@@ -1845,7 +1850,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::BadFile);
         }
         self.registry.identity(file.id)?;
-        if !file.flags.readable() {
+        if !file.flags.readable() || file.pending_suffix.is_some() {
             return Err(Error::Unsupported);
         }
         let Some(chain) = file.chain else {
@@ -2019,6 +2024,30 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             self.recover_append_failure(file)?;
         }
         self.registry.identity(file.id)?;
+        if let Some(source) = file.pending_suffix {
+            let block_size = self.managed.mounted.device.config().block_size;
+            let mut chunk = alloc::vec::Vec::new();
+            chunk
+                .try_reserve_exact(block_size)
+                .map_err(|_| Error::NoMemory)?;
+            chunk.resize(block_size, 0);
+            let restored = (|| {
+                let mut offset = file.chain.map_or(0, |chain| chain.size);
+                while offset < source.size {
+                    let count = core::cmp::min((source.size - offset) as usize, chunk.len());
+                    self.read_chain_exact(source, offset, &mut chunk[..count])?;
+                    self.append_bytes::<N>(file, &chunk[..count], scratch)?;
+                    offset = file.chain.unwrap().size;
+                }
+                Ok(())
+            })();
+            if let Err(error) = restored {
+                file.retry_data = true;
+                self.registry.poison();
+                return Err(error);
+            }
+            file.pending_suffix = None;
+        }
         if !file.flags.writable() {
             return Err(Error::Unsupported);
         }
@@ -2109,9 +2138,16 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let partial_append = file
                 .chain
                 .filter(|chain| start >= old_size && chain.size > old_size);
-            file.retry_data = file.chain == prefix || partial_append.is_some();
+            let partial_overwrite = file
+                .chain
+                .filter(|chain| original.is_some() && start < old_size && chain.size > start);
+            file.retry_data =
+                file.chain == prefix || partial_append.is_some() || partial_overwrite.is_some();
             if let Some(chain) = partial_append {
                 file.position = chain.size;
+            } else if let Some(chain) = partial_overwrite {
+                file.position = core::cmp::min(chain.size, end);
+                file.pending_suffix = original.filter(|source| source.size > chain.size);
             } else if file.retry_data {
                 file.chain = original;
                 file.inline = inline;
