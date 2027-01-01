@@ -73,7 +73,8 @@ int main(int argc, char **argv) {
         memset(image, 0xff, sizeof(image));
         if (lfs_format(&lfs, &cfg) < 0) return 3;
     } else {
-        if (argc != 3 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
+        if ((argc != 3 && !(argc == 4 && !strcmp(argv[1], "rename")))
+                || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
         if (lfs_mount(&lfs, &cfg) < 0) return 5;
         if (!strcmp(argv[1], "move-setup") || !strcmp(argv[1], "shared-setup")) {
             if (lfs_mkdir(&lfs, "/src") < 0 || lfs_mkdir(&lfs, "/dst") < 0) return 16;
@@ -115,12 +116,28 @@ int main(int argc, char **argv) {
             lfs_ssize_t n = lfs_file_read(&lfs, &file, data, sizeof(data));
             if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 11;
             if (lfs_file_close(&lfs, &file) < 0) return 12;
+        } else if (!strcmp(argv[1], "mkdir")) {
+            if (lfs_mkdir(&lfs, argv[2]) < 0) return 16;
+        } else if (!strcmp(argv[1], "remove")) {
+            if (lfs_remove(&lfs, argv[2]) < 0) return 17;
+        } else if (!strcmp(argv[1], "rename")) {
+            if (lfs_rename(&lfs, argv[2], argv[3]) < 0) return 18;
+        } else if (!strcmp(argv[1], "getattr")) {
+            lfs_ssize_t n = lfs_getattr(&lfs, argv[2], 7, data, sizeof(data));
+            if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 21;
+        } else if (!strcmp(argv[1], "stat") || !strcmp(argv[1], "exists")) {
+            struct lfs_info info;
+            int err = lfs_stat(&lfs, argv[2], &info);
+            if (err < 0 && (strcmp(argv[1], "exists") || err != LFS_ERR_NOENT)) return 19;
+            if (fputc(err < 0 ? 0 : info.type, stdout) == EOF) return 20;
         } else {
             return 13;
         }
         result = lfs_unmount(&lfs);
         if (result < 0) return 14;
     }
-    if (strcmp(argv[1], "read") && fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
+    if (strcmp(argv[1], "read") && strcmp(argv[1], "getattr")
+            && strcmp(argv[1], "stat") && strcmp(argv[1], "exists")
+            && fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
     return 0;
 }

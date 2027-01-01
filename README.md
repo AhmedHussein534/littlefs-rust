@@ -2,7 +2,7 @@
 
 This is a standalone Rust crate containing the low-level littlefs C-port
 prototype previously kept inside the Muezzin filesystem prototype. It provides
-caller-buffered metadata, CTZ, allocation, file-operation and read-only
+caller-buffered metadata, CTZ, allocation, file-operation and restricted
 namespace primitives, plus formatting and read-only lifecycle mounting; it
 does not yet provide a mounted path-based filesystem.
 
@@ -34,6 +34,8 @@ over `no-alloc`.
   and lookahead storage, with C-style configuration and disk limit resolution.
 - Read-only path resolution, stat, and directory iteration/seek over a
   caller-supplied mounted root and recovered global move state.
+- Restricted path-based file creation/removal, directory creation, and
+  same-pair rename to an absent name in unsplit parents.
 - User-attribute get, set, remove, and limited writable file-open transactions
   by metadata entry ID.
 
@@ -56,8 +58,8 @@ state before reusing reserved blocks. The split rejects local MOVESTATE shares,
 including zero shares, and does not process global-state deltas.
 
 Automatic splitting during a mutation, C's split-size policy, dropping empty
-segments, directory creation, relocation/bad-block recovery, path-based
-mutations, and firmware integration are not yet part of this crate. Mount does not perform
+segments, directory removal, replacement or cross-pair rename, metadata
+relocation, and firmware integration are not yet part of this crate. Mount does not perform
 orphan or move recovery or upgrade older superblocks. A separate bounded
 move-recovery primitive is described below. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
@@ -70,6 +72,18 @@ cache between calls; it does not expose the program cache or allocator. It
 reports pending global state and older superblocks rather than repairing them.
 External aliases and interior mutability must not change the underlying device
 while mounted. Unmount releases resources without a device sync, matching C.
+
+The `c_port::mutation` operations are low-level building blocks, not a writable
+mount. They require a complete normalized **zero** global state, a current
+v2.1 superblock, matching limits, serialized access, and a complete allocator
+live set including in-flight blocks. They reject split parents (including
+their final segment), pending or unknown state, and final empty, `.` or `..`
+components. Capacity exhaustion returns `NoSpace`; splitting is not attempted.
+`mkdir` publishes the child and its tail link together in the parent commit;
+interrupted writes still require cache discard and remount/recovery. Invalidate
+open file descriptors and directory cursors after every mutation. Rename
+preserves file/directory structure and user attributes but does not replace an
+existing destination. This restricted surface is not C flag or error parity.
 
 ## Traversal and allocation
 

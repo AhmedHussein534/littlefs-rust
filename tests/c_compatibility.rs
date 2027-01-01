@@ -6,12 +6,13 @@ use std::process::{Command, Stdio};
 use littlefs_rust::{
     BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
-        BlockIo, Cache, Geometry,
+        BlockIo, Cache, Geometry, attributes,
         allocator::{FilesystemTraversal, Lookahead, LookaheadAllocator},
         file::{File, FileConfig, split_directory},
         file_handle::{FileHandle, HandleTracker, OpenFlags, SeekFrom},
         lifecycle::{self, Limits, Options},
         metadata::{self, GlobalState},
+        mutation,
         namespace::Namespace,
         recovery,
     },
@@ -35,13 +36,20 @@ const FILE_CONFIG: FileConfig = FileConfig {
 };
 
 fn oracle(command: &str, name: Option<&str>, image: &[u8], data: &[u8]) -> Vec<u8> {
+    oracle_args(
+        command,
+        name.into_iter().collect::<Vec<_>>().as_slice(),
+        image,
+        data,
+    )
+}
+
+fn oracle_args(command: &str, args: &[&str], image: &[u8], data: &[u8]) -> Vec<u8> {
     let exe = std::env::var_os("LFS_C_ORACLE")
         .expect("set LFS_C_ORACLE to the compiled tests/c_oracle executable");
     let mut cmd = Command::new(exe);
     cmd.arg(command);
-    if let Some(name) = name {
-        cmd.arg(name);
-    }
+    cmd.args(args);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -317,6 +325,122 @@ fn move_recovery_preserves_existing_source_global_share() {
         oracle("read", Some("/dst/tmp"), device.as_bytes(), &[]),
         b""
     );
+}
+
+#[test]
+fn c_and_rust_exchange_path_mutations() {
+    let c_image = oracle("mkdir", Some("cdir"), &c_format(), &[]);
+    let c_image = oracle("write", Some("cdir/from-c"), &c_image, b"C data");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &c_image).unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let mut next = 32;
+    let rust_data: Vec<_> = (0..1300).map(|i| (i * 13) as u8).collect();
+    let mut alloc = || {
+        let n = next;
+        next += 1;
+        Ok(n)
+    };
+    mutation::mkdir(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"rust",
+        FILE_CONFIG,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::create(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"rust/z",
+        &rust_data,
+        &mut scratch,
+        FILE_CONFIG,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    let entry = ns.resolve(&mut io, &mut rc, b"rust/z", &mut seed).unwrap();
+    attributes::set(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &entry.parent.unwrap(),
+        ns.global,
+        entry.id,
+        7,
+        b"attribute",
+        1022,
+        FILE_CONFIG,
+        seed,
+    )
+    .unwrap();
+    mutation::rename(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"rust/z",
+        b"rust/a",
+        FILE_CONFIG,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    mutation::remove(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"cdir/from-c",
+        FILE_CONFIG,
+        &mut seed,
+        &mut alloc,
+    )
+    .unwrap();
+    drop(io);
+    assert_eq!(oracle("stat", Some("rust"), device.as_bytes(), &[]), [2]);
+    assert_eq!(
+        oracle("read", Some("rust/a"), device.as_bytes(), &[]),
+        rust_data
+    );
+    assert_eq!(
+        oracle("getattr", Some("rust/a"), device.as_bytes(), &[]),
+        b"attribute"
+    );
+    let image = oracle_args("rename", &["rust/a", "rust/from-c"], device.as_bytes(), &[]);
+    let image = oracle("write", Some("cdir/new"), &image, b"new C data");
+    let image = oracle("remove", Some("rust/from-c"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    rc.drop_contents();
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"rust/from-c", &mut seed),
+        Err(Error::NotFound)
+    ));
+    let entry = ns
+        .resolve(&mut io, &mut rc, b"cdir/new", &mut seed)
+        .unwrap();
+    let dir = entry.parent.unwrap();
+    let file = File::open(&mut io, &mut rc, &dir, ns.global, entry.id).unwrap();
+    let mut output = [0; 10];
+    assert_eq!(file.read_at(&mut io, &mut rc, &dir, 0, &mut output), Ok(10));
+    assert_eq!(&output, b"new C data");
 }
 
 fn rust_read<D: BlockDevice>(device: &mut D) -> Vec<u8> {
@@ -871,6 +995,66 @@ fn interrupted_rust_replacement_recovers_in_c_and_rust() {
     let image = c_write(&c_format(), old);
     let new: Vec<_> = (0..1200).map(|i| (i * 11) as u8).collect();
     exercise_cuts(&image, old, &new, false);
+}
+
+fn rust_mkdir<D: BlockDevice>(device: &mut D) -> Result<(), Error> {
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let mut next = 32;
+    mutation::mkdir(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"newdir",
+        FILE_CONFIG,
+        &mut 0,
+        || {
+            let n = next;
+            next += 1;
+            Ok(n)
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_mkdir_has_consistent_parent_and_tail_in_c_and_rust() {
+    let image = c_write(&c_format(), b"stable");
+    let mut complete = CutDevice::new(&image, None, false);
+    rust_mkdir(&mut complete).unwrap();
+    assert!(complete.operations > 1);
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = CutDevice::new(&image, Some(cut), torn);
+            assert_eq!(rust_mkdir(&mut device), Err(Error::Io));
+            let image = device.inner.as_bytes();
+            let exists = oracle("exists", Some("newdir"), image, &[]);
+            assert!(exists == [0] || exists == [2]);
+            assert_eq!(c_read(image), b"stable");
+            let mut remounted = MemoryBlockDevice::from_bytes(CONFIG, image).unwrap();
+            let mounted = littlefs_rust::c_port::lifecycle::mount(
+                &mut remounted,
+                littlefs_rust::c_port::lifecycle::Options {
+                    geometry: GEOMETRY,
+                    disk_version: FILE_CONFIG.disk_version,
+                    limits: Default::default(),
+                },
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(mounted.global_state, GlobalState::default());
+        }
+    }
 }
 
 fn exercise_cuts(image: &[u8], old: &[u8], new: &[u8], require_compaction: bool) {
