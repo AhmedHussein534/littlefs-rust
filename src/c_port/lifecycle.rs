@@ -863,9 +863,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     }
 
     /// Run a caller-coordinated mutation on the mounted filesystem.
-    /// All mutations while buffered handles are open must use tracked metadata
-    /// operations. Do not retain directory cursors or unregistered handles,
-    /// use external writers, or mutate registered file caches and chains.
+    /// All mutations while managed file handles are open must use tracked
+    /// metadata operations. Do not retain directory cursors or unregistered
+    /// handles, use external writers, or mutate registered caches and chains.
     pub fn with_write<R>(
         &mut self,
         operation: impl FnOnce(
@@ -967,8 +967,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 /// Multiple handles may coexist. Data is buffered until sync; the buffer must
 /// hold the entire file. Reads use that independent snapshot, and sync fetches
 /// the current directory using its registry identity. When metadata changes,
-/// every open handle must use this buffering model and every change must use
-/// the tracked transaction; unregistered files and directory cursors are not
+/// every open handle must satisfy [`super::open_files::Registry::metadata_transaction`]'s snapshot
+/// requirements; unregistered files and directory cursors are not
 /// supported. Drop does not sync or unregister: a dropped handle keeps the
 /// mount from unmounting, so close every handle explicitly.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
@@ -1215,7 +1215,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         &mut self,
         file: &mut BufferedManagedFile<'_, '_>,
         scratch: &mut [u8],
-        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+        mut traversal: super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
         use super::{allocator::RegisteredBlockAllocator, file::File};
         let identity = self.registry.identity(file.id)?;
@@ -1234,31 +1234,64 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         self.with_write(|io, rcache, pcache, lookahead, registry| {
             let directory =
                 metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
-            let current = File::open(io, rcache, &directory, Some(global), identity.id)?;
-            let mut allocator = RegisteredBlockAllocator::<N>::new(
-                lookahead,
-                registry,
-                file.id,
-                config.disk_version,
-                traversal,
-            )?;
-            current.rewrite(
-                io,
-                pcache,
-                rcache,
-                &directory,
-                file.len,
-                scratch,
-                config,
-                seed,
-                file.attrs,
-                |_, _, off, out| {
-                    out.copy_from_slice(&file.buffer[off..off + out.len()]);
-                    Ok(())
-                },
-                &mut allocator,
-            )?;
-            Ok(())
+            let relocate = config.metadata_relocation_due(&directory)?
+                && super::file::rewrite_requires_compaction(
+                    &directory,
+                    file.len,
+                    scratch.len(),
+                    file.attrs,
+                    config,
+                    io.device.config().block_size,
+                )?;
+            if relocate {
+                super::allocator::compact_directory_discovering::<N, _>(
+                    io,
+                    pcache,
+                    rcache,
+                    &directory,
+                    global,
+                    config,
+                    seed,
+                    lookahead,
+                    registry,
+                    &mut traversal,
+                )?;
+            }
+            let finish = |registry: &mut super::open_files::Registry<'_, '_>| {
+                let identity = registry.identity(file.id)?.ok_or(Error::Unsupported)?;
+                let directory =
+                    metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
+                let current = File::open(io, rcache, &directory, Some(global), identity.id)?;
+                let mut allocator = RegisteredBlockAllocator::<N>::new(
+                    lookahead,
+                    registry,
+                    file.id,
+                    config.disk_version,
+                    traversal,
+                )?;
+                current.rewrite(
+                    io,
+                    pcache,
+                    rcache,
+                    &directory,
+                    file.len,
+                    scratch,
+                    config,
+                    seed,
+                    file.attrs,
+                    |_, _, off, out| {
+                        out.copy_from_slice(&file.buffer[off..off + out.len()]);
+                        Ok(())
+                    },
+                    &mut allocator,
+                )?;
+                Ok(())
+            };
+            if relocate {
+                registry.metadata_transaction(&[], finish)
+            } else {
+                finish(registry)
+            }
         })?;
         self.registry.published(file.id)?;
         file.dirty = false;
@@ -1274,6 +1307,268 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         traversal: super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
         self.sync_buffered_file::<N>(file, scratch, traversal)?;
+        self.registry.unregister(file.id)?;
+        file.closed = true;
+        Ok(())
+    }
+}
+
+/// A registered CTZ snapshot with append-only writes and no whole-file buffer.
+///
+/// Operations use the mount explicitly. New blocks remain reserved until sync,
+/// and the source chain remains pinned while the handle is open. The caller
+/// must close every handle and use only tracked metadata mutations. Nonempty
+/// inline files, in-place writes, truncate and configured attributes
+/// are not supported by this restricted handle.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+#[must_use = "close the handle through its mount"]
+pub struct AppendManagedFile {
+    id: super::open_files::FileId,
+    chain: Option<super::open_files::Chain>,
+    position: u32,
+    max: u32,
+    flags: super::file_handle::OpenFlags,
+    dirty: bool,
+    closed: bool,
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl AppendManagedFile {
+    pub fn size(&self) -> u32 {
+        self.chain.map_or(0, |chain| chain.size)
+    }
+    pub fn tell(&self) -> u32 {
+        self.position
+    }
+    pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
+        use super::file_handle::SeekFrom;
+        if self.closed {
+            return Err(Error::BadFile);
+        }
+        let base = match whence {
+            SeekFrom::Start => 0,
+            SeekFrom::Current => i64::from(self.position),
+            SeekFrom::End => i64::from(self.size()),
+        };
+        let next = base + i64::from(offset);
+        if next < 0 || next > i64::from(self.max) {
+            return Err(Error::OutOfBounds);
+        }
+        self.position = next as u32;
+        Ok(self.position)
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
+    /// Open or create a CTZ or empty inline file as an append-only snapshot.
+    /// Creating an entry retains tracked namespace split/relocation restrictions.
+    pub fn open_append_file(
+        &mut self,
+        path: &[u8],
+        flags: super::file_handle::OpenFlags,
+        cache: &'cache mut [u8],
+    ) -> Result<AppendManagedFile> {
+        use super::file_handle::OpenFlags;
+        if self.registry.is_poisoned() {
+            return Err(Error::Unsupported);
+        }
+        if flags.0 & 3 == 0
+            || flags.0 & !0xb03 != 0
+            || (flags.writable() && !flags.contains(OpenFlags::APPEND))
+            || (!flags.writable() && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::APPEND.0) != 0)
+        {
+            return Err(Error::Unsupported);
+        }
+        if cache.len() != self.managed.config.geometry().cache_size {
+            return Err(Error::InvalidConfig);
+        }
+        if flags.writable() {
+            self.prepare_write()?;
+        }
+        if flags.contains(OpenFlags::CREATE) {
+            match self.managed.stat(path) {
+                Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
+                Ok(_) => {}
+                Err(Error::NotFound) => {
+                    let namespace = self.managed.namespace()?;
+                    let config = self.managed.config.file;
+                    let mut seed = self.managed.mounted.seed;
+                    self.with_write(|io, rcache, pcache, _, registry| {
+                        super::mutation::create_tracked(
+                            registry,
+                            &namespace,
+                            io,
+                            pcache,
+                            rcache,
+                            path,
+                            &[],
+                            &mut [],
+                            config,
+                            &mut seed,
+                            || Err(Error::NoSpace),
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let max = self.managed.config.file.file_max;
+        let file = self.managed.open_file(path)?;
+        let chain = file.file.ctz_chain();
+        if chain.is_none() && file.size() != 0 {
+            return Err(Error::Unsupported);
+        }
+        let identity = super::open_files::Identity {
+            pair: file.directory.pair,
+            id: file.id,
+        };
+        let id = self.registry.register(identity, Cache::new(cache))?;
+        if let Some(chain) = chain {
+            if let Err(error) = self.registry.set_chains(id, Some(chain), None) {
+                self.registry.poison();
+                return Err(error);
+            }
+        }
+        Ok(AppendManagedFile {
+            id,
+            chain,
+            position: 0,
+            max,
+            flags,
+            dirty: false,
+            closed: false,
+        })
+    }
+
+    /// Read from the handle's pinned CTZ snapshot.
+    pub fn read_append_file(
+        &mut self,
+        file: &mut AppendManagedFile,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        if file.closed {
+            return Err(Error::BadFile);
+        }
+        self.registry.identity(file.id)?;
+        if !file.flags.readable() {
+            return Err(Error::Unsupported);
+        }
+        let Some(chain) = file.chain else {
+            return Ok(0);
+        };
+        let wanted = core::cmp::min(out.len(), chain.size.saturating_sub(file.position) as usize);
+        let mut copied = 0;
+        self.managed.with_read(|io, rcache| {
+            while copied < wanted {
+                let position = file.position + copied as u32;
+                let (block, off) =
+                    super::ctz::find(io, None, rcache, chain.head, chain.size, position)?;
+                let count = core::cmp::min(wanted - copied, io.device.config().block_size - off);
+                io.read(
+                    None,
+                    rcache,
+                    count,
+                    block,
+                    off,
+                    &mut out[copied..copied + count],
+                )?;
+                copied += count;
+            }
+            Ok(())
+        })?;
+        file.position += copied as u32;
+        Ok(copied)
+    }
+
+    /// Append without buffering the whole file. Each replacement block is
+    /// flushed and retained in the registry until verified publication.
+    pub fn write_append_file<const N: usize>(
+        &mut self,
+        file: &mut AppendManagedFile,
+        data: &[u8],
+        scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<usize> {
+        if file.closed {
+            return Err(Error::BadFile);
+        }
+        self.registry.identity(file.id)?;
+        if !file.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        let len = u32::try_from(data.len()).map_err(|_| Error::FileTooLarge)?;
+        if file
+            .size()
+            .checked_add(len)
+            .is_none_or(|size| size > file.max)
+        {
+            return Err(Error::FileTooLarge);
+        }
+        let mut written = 0;
+        while written < data.len() {
+            let root = self.managed.root();
+            let version = self.managed.config.file.disk_version;
+            let chain = file.chain;
+            let (head, size, count) = self.with_write(|io, rcache, _, lookahead, registry| {
+                super::ctz::append_registered_with_lookahead::<N, _>(
+                    io,
+                    rcache,
+                    registry,
+                    file.id,
+                    chain.map_or(LFS_NULL, |c| c.head),
+                    chain.map_or(0, |c| c.size),
+                    &data[written..],
+                    &root,
+                    version,
+                    lookahead,
+                    scratch,
+                )
+            })?;
+            file.chain = Some(super::open_files::Chain { head, size });
+            file.position = size;
+            file.dirty = true;
+            written += count;
+        }
+        Ok(written)
+    }
+
+    /// Sync data before publishing metadata, then keep the new chain pinned.
+    pub fn sync_append_file(&mut self, file: &mut AppendManagedFile) -> Result<()> {
+        if file.closed {
+            return Err(Error::BadFile);
+        }
+        let identity = self.registry.identity(file.id)?;
+        if !file.dirty {
+            return Ok(());
+        }
+        let chain = file.chain.ok_or(Error::Corrupt)?;
+        if let Some(identity) = identity {
+            let config = self.managed.config.file;
+            let global = self.managed.mounted.global_state;
+            let seed = self.managed.mounted.seed;
+            self.with_write(|io, rcache, pcache, _, registry| {
+                let directory =
+                    metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
+                let current =
+                    super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
+                registry.metadata_transaction(&[], |_| {
+                    current.publish_ctz(io, pcache, rcache, &directory, chain, config, seed)
+                })
+            })?;
+        }
+        self.registry.published(file.id)?;
+        if let Err(error) = self.registry.set_chains(file.id, Some(chain), None) {
+            self.registry.poison();
+            return Err(error);
+        }
+        file.dirty = false;
+        Ok(())
+    }
+
+    pub fn close_append_file(&mut self, file: &mut AppendManagedFile) -> Result<()> {
+        self.sync_append_file(file)?;
+        self.registry.published(file.id)?;
         self.registry.unregister(file.id)?;
         file.closed = true;
         Ok(())
