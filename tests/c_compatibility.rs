@@ -1193,6 +1193,25 @@ fn mounted_incremental_append_starts_empty_and_follows_rename() {
             },
         )
         .unwrap();
+    file.seek(1150, SeekFrom::Start).unwrap();
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    assert_eq!(
+        mounted.write_append_file::<2>(&mut file, &[], &mut scratch),
+        Ok(0)
+    );
+    assert_eq!(file.size(), 1150);
+    file.seek(0, SeekFrom::Start).unwrap();
+    assert_eq!(
+        mounted.write_append_file::<2>(&mut file, b"tail", &mut scratch),
+        Ok(4)
+    );
+    let mut expected = data.to_vec();
+    expected.resize(1150, 0);
+    expected.extend_from_slice(b"tail");
     let ns = Namespace {
         root: [0, 1],
         disk_version: FILE_CONFIG.disk_version,
@@ -1220,7 +1239,7 @@ fn mounted_incremental_append_starts_empty_and_follows_rename() {
     let device = mounted.try_unmount().ok().unwrap();
     assert_eq!(
         oracle("read", Some("renamed"), device.as_bytes(), &[]),
-        data
+        expected
     );
 }
 
@@ -1230,6 +1249,115 @@ fn c_write(image: &[u8], data: &[u8]) -> Vec<u8> {
 
 fn c_read(image: &[u8]) -> Vec<u8> {
     oracle("read", Some("record"), image, &[])
+}
+
+fn overwrite_transaction(
+    device: &mut RecoveryCut,
+    old: &[u8],
+    offset: usize,
+) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 48];
+    let mut mounted = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        180,
+    )?;
+    let mut cache = [0; 128];
+    let mut old_cache = [0; 128];
+    let mut file = mounted.open_append_file(b"/record", OpenFlags::RDWR, &mut cache)?;
+    let mut reader = mounted.open_append_file(b"/record", OpenFlags::RDONLY, &mut old_cache)?;
+    let mut reserved = [0; 48];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    file.seek(offset as i32, SeekFrom::Start)?;
+    assert_eq!(
+        mounted.write_append_file::<4>(&mut file, &[0xa3; 230], &mut scratch)?,
+        230
+    );
+    let gap_end = core::cmp::max(old.len(), offset + 230) + 300;
+    file.seek(gap_end as i32, SeekFrom::Start)?;
+    assert_eq!(
+        mounted.write_append_file::<4>(&mut file, &[0x59; 70], &mut scratch)?,
+        70
+    );
+    assert_eq!(file.tell(), (gap_end + 70) as u32);
+    assert_eq!(mounted.stat(b"/record")?.size, old.len() as u32);
+    let mut old_read = vec![0; old.len()];
+    assert_eq!(
+        mounted.read_append_file(&mut reader, &mut old_read)?,
+        old.len()
+    );
+    assert_eq!(old_read, old);
+    mounted.close_append_file(&mut file)?;
+    mounted.close_append_file(&mut reader)?;
+    mounted.try_unmount().ok().expect("handles closed");
+    Ok(())
+}
+
+#[test]
+fn mounted_overwrites_and_holes_survive_interruptions() {
+    for (length, offset) in [(30, 7), (1400, 477)] {
+        let old: Vec<u8> = (0..length).map(|i| (i * 17 + 3) as u8).collect();
+        let image = c_write(&c_format(), &old);
+        let mut expected = old.clone();
+        expected.resize(core::cmp::max(length, offset + 230), 0);
+        expected[offset..offset + 230].fill(0xa3);
+        expected.resize(expected.len() + 300, 0);
+        expected.extend_from_slice(&[0x59; 70]);
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        overwrite_transaction(&mut complete, &old, offset).unwrap();
+        assert_eq!(c_read(complete.device.as_bytes()), expected);
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(
+                    overwrite_transaction(&mut failed, &old, offset).is_err(),
+                    "cut {cut}"
+                );
+                let recovered = c_read(failed.device.as_bytes());
+                assert!(
+                    recovered == old || recovered == expected,
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
 }
 
 fn recovery_options() -> Options {
