@@ -165,15 +165,29 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
     let needs_compaction = !directory.erased
         || directory.count >= 0x3ff
         || needed > file::metadata_capacity(limit, directory.offset, config.disk_version);
+    let expand = needs_compaction
+        && same_pair(directory.pair, ns.root)
+        && super::allocator::root_expansion_due::<N, D>(
+            io, rcache, &directory, config, registry, scratch,
+        )?;
     let relocate = needs_compaction && config.metadata_relocation_due(&directory)?;
-    if relocate {
-        super::allocator::compact_directory_discovering::<N, D>(
+    let mut active_ns = *ns;
+    if expand {
+        let expanded = super::allocator::expand_root_registered::<N, D>(
             io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
         )?;
+        active_ns.root = expanded.value.1.pair;
+    } else if relocate {
+        let (relocated, _) = super::allocator::compact_directory_discovering::<N, D>(
+            io, pcache, rcache, &directory, global, config, *seed, lookahead, registry, scratch,
+        )?;
+        if same_pair(directory.pair, ns.root) {
+            active_ns.root = relocated.pair;
+        }
     }
     let mut finish = |registry: &mut Registry<'_, '_>| {
-        let (head, name) = if relocate {
-            parent(ns, io, rcache, path, seed)?
+        let (head, name) = if relocate || expand {
+            parent(&active_ns, io, rcache, path, seed)?
         } else {
             (head, name)
         };
@@ -182,7 +196,7 @@ pub fn create_automatically<const N: usize, D: BlockDevice>(
         )
         .map(|result| result.value)
     };
-    if relocate {
+    if relocate || expand {
         registry.after_metadata_commit(finish)
     } else {
         finish(registry)

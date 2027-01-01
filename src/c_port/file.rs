@@ -1926,9 +1926,63 @@ pub fn split_directory<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
 ) -> Result<(Directory, Directory)> {
+    split_directory_inner(
+        io, pcache, rcache, directory, global, split_id, new_pair, config, seed, false,
+    )
+}
+
+/// Expand the fixed superblock pair by copying its entire directory to a fresh
+/// tail while preserving the original superblock entry in the fixed head.
+/// The pair must be unreachable and reserved, and all open identities fixed up.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn expand_root<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: GlobalState,
+    new_pair: [u32; 2],
+    config: FileConfig,
+    seed: u32,
+) -> Result<(Directory, Directory)> {
+    split_directory_inner(
+        io, pcache, rcache, directory, global, 0, new_pair, config, seed, true,
+    )
+}
+
+fn split_directory_inner<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: GlobalState,
+    split_id: u16,
+    new_pair: [u32; 2],
+    config: FileConfig,
+    seed: u32,
+    expand_root: bool,
+) -> Result<(Directory, Directory)> {
     global.require_no_pending_state()?;
     if config.metadata_relocation_due(directory)? {
         return Err(Error::Unsupported);
+    }
+    if expand_root {
+        let name = find_attribute(io, rcache, directory, None, LFS_TYPE_SUPERBLOCK, 0)?;
+        let mut magic = [0; 8];
+        if name.size != magic.len() {
+            return Err(Error::Corrupt);
+        }
+        io.read(
+            None,
+            rcache,
+            magic.len(),
+            name.block,
+            name.offset,
+            &mut magic,
+        )?;
+        if &magic != b"littlefs" {
+            return Err(Error::Corrupt);
+        }
     }
     let block_size = io.device.config().block_size;
     let limit = config.metadata_max.unwrap_or(block_size);
@@ -1941,8 +1995,11 @@ pub fn split_directory<D: BlockDevice>(
         || limit % io.geometry.prog_size != 0
         || u32::try_from(io.geometry.prog_size).is_err()
         || directory.count > 0x3ff
-        || split_id == 0
-        || split_id >= directory.count
+        || (expand_root
+            && (!directory.pair.contains(&0)
+                || !directory.pair.contains(&1)
+                || directory.count == 0))
+        || (!expand_root && (split_id == 0 || split_id >= directory.count))
         || new_pair[0] == new_pair[1]
         || new_pair.iter().any(|&b| {
             b as usize >= io.device.config().block_count
@@ -1972,7 +2029,8 @@ pub fn split_directory<D: BlockDevice>(
     let mut share = GlobalState::default();
     metadata::xor_global_state(io, rcache, directory, &mut share)?;
     let has_attrs = metadata::has_user_attributes(io, rcache, directory)?;
-    let head_size = split_copy_range(io, pcache, rcache, directory, 0, split_id, has_attrs, None)?;
+    let head_end = if expand_root { 1 } else { split_id };
+    let head_size = split_copy_range(io, pcache, rcache, directory, 0, head_end, has_attrs, None)?;
     let tail_size = split_copy_range(
         io,
         pcache,
@@ -2040,7 +2098,7 @@ pub fn split_directory<D: BlockDevice>(
         rcache,
         directory,
         0,
-        split_id,
+        head_end,
         has_attrs,
         Some(&mut head_commit),
     )?;
