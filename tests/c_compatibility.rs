@@ -6,8 +6,12 @@ use std::process::{Command, Stdio};
 use littlefs_rust::{
     BlockDevice, Config, Error, MemoryBlockDevice,
     c_port::{
-        BlockIo, Cache, Geometry,
+        BlockIo, Cache, Geometry, admin,
+        allocator::{FilesystemTraversal, Lookahead},
+        commit::{Commit, Source},
+        config::DISABLED,
         file::{File, FileConfig},
+        lifecycle::{Limits, Options},
         metadata,
     },
 };
@@ -69,6 +73,137 @@ fn c_write(image: &[u8], data: &[u8]) -> Vec<u8> {
 
 fn c_read(image: &[u8]) -> Vec<u8> {
     oracle("read", Some("record"), image, &[])
+}
+
+fn admin_options() -> Options {
+    Options {
+        geometry: GEOMETRY,
+        disk_version: FILE_CONFIG.disk_version,
+        limits: Limits::default(),
+    }
+}
+
+#[test]
+fn c_filesystem_size_and_growth_agree() {
+    for data in [&b"inline"[..], &vec![0x5a; 1300][..]] {
+        let image = c_write(&c_format(), data);
+        let c_size = oracle("size", Some("-"), &image, &[]);
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let rust_size =
+            admin::size(&mut device, admin_options(), &mut [0; 128], &mut [0; 128]).unwrap();
+        assert_eq!(rust_size, u32::from_le_bytes(c_size.try_into().unwrap()));
+    }
+
+    let nested = oracle(
+        "write-nested",
+        Some("dir/record"),
+        &c_format(),
+        &[0x5a; 1300],
+    );
+    let c_size = oracle("size", Some("-"), &nested, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &nested).unwrap();
+    assert_eq!(
+        admin::size(&mut device, admin_options(), &mut [0; 128], &mut [0; 128]),
+        Ok(u32::from_le_bytes(c_size.try_into().unwrap()))
+    );
+    assert_eq!(oracle("gc", Some("-"), &nested, &[]), nested);
+    assert_eq!(oracle("mkconsistent", Some("-"), &nested, &[]), nested);
+    assert_eq!(
+        admin::mkconsistent(&mut device, admin_options(), &mut [0; 128], &mut [0; 128]),
+        Ok(())
+    );
+    let mut lookahead_buffer = [0; 16];
+    let mut lookahead = Lookahead::new(64, 0, &mut lookahead_buffer).unwrap();
+    admin::gc(
+        &mut device,
+        admin_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        DISABLED,
+        &mut lookahead,
+        &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
+    )
+    .unwrap();
+    assert_eq!(device.as_bytes(), nested);
+
+    let image = oracle("format-small", None, &[], &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    admin::grow(
+        &mut device,
+        admin_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        64,
+    )
+    .unwrap();
+    assert_eq!(
+        oracle("size", Some("-"), device.as_bytes(), &[]),
+        2u32.to_le_bytes()
+    );
+    let c_grown = oracle("grow", Some("-"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &c_grown).unwrap();
+    assert_eq!(
+        admin::size(&mut device, admin_options(), &mut [0; 128], &mut [0; 128]),
+        Ok(2)
+    );
+}
+
+#[test]
+fn c_size_counts_repeated_ctz_references() {
+    let image = c_write(&c_format(), &[0x5a; 1300]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rcache = Cache::new(&mut read);
+    let mut pcache = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let dir = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    let found = metadata::find_tag(
+        &mut io,
+        &mut rcache,
+        &dir,
+        None,
+        metadata::Query {
+            mask: 0x7fff_fc00,
+            tag: (0x202 << 20) | (1 << 10),
+            offset: 0,
+        },
+    )
+    .unwrap();
+    let mut payload = [0; 8];
+    io.read(
+        None,
+        &mut rcache,
+        8,
+        found.block,
+        found.offset,
+        &mut payload,
+    )
+    .unwrap();
+    let mut commit = Commit::append(&io, &pcache, &dir, None).unwrap();
+    for (tag, data) in [
+        ((0x401 << 20) | (2 << 10), &b""[..]),
+        ((0x001 << 20) | (2 << 10) | 1, &b"z"[..]),
+        ((0x202 << 20) | (2 << 10) | 8, &payload[..]),
+    ] {
+        commit
+            .attr(&mut io, &mut pcache, &mut rcache, tag, Source::Memory(data))
+            .unwrap();
+    }
+    commit
+        .finish(&mut io, &mut pcache, &mut rcache, FILE_CONFIG.disk_version)
+        .unwrap();
+    let c_size = oracle("size", Some("-"), device.as_bytes(), &[]);
+    let size = admin::size(&mut device, admin_options(), &mut [0; 128], &mut [0; 128]).unwrap();
+    assert_eq!(size, u32::from_le_bytes(c_size.try_into().unwrap()));
+    assert!(size > 5);
 }
 
 fn rust_read<D: BlockDevice>(device: &mut D) -> Vec<u8> {
@@ -244,6 +379,64 @@ impl BlockDevice for CutDevice {
             return Err(Error::Io);
         }
         self.inner.erase(block)
+    }
+}
+
+#[test]
+fn grow_preserves_data_and_interrupted_commits() {
+    let data = vec![0x6a; 1300];
+    let image = oracle(
+        "write-small",
+        Some("record"),
+        &oracle("format-small", None, &[], &[]),
+        &data,
+    );
+    let mut complete = CutDevice::new(&image, None, false);
+    admin::grow(
+        &mut complete,
+        admin_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        64,
+    )
+    .unwrap();
+    assert_eq!(c_read(complete.inner.as_bytes()), data);
+    assert!(complete.operations > 0);
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut device = CutDevice::new(&image, Some(cut), torn);
+            assert_eq!(
+                admin::grow(
+                    &mut device,
+                    admin_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                    64
+                ),
+                Err(Error::Io)
+            );
+            let image = device.inner.as_bytes();
+            let c_count = oracle("count", Some("-"), image, &[]);
+            let count = u32::from_le_bytes(c_count.try_into().unwrap());
+            assert!(count == 32 || count == 64);
+            let cfg = Config {
+                block_count: count as usize,
+                ..CONFIG
+            };
+            let mut remounted =
+                MemoryBlockDevice::from_bytes(cfg, &image[..cfg.block_size * cfg.block_count])
+                    .unwrap();
+            assert_eq!(rust_read(&mut remounted), data);
+            assert!(
+                admin::size(
+                    &mut remounted,
+                    admin_options(),
+                    &mut [0; 128],
+                    &mut [0; 128]
+                )
+                .is_ok()
+            );
+        }
     }
 }
 

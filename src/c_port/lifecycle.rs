@@ -75,7 +75,7 @@ pub struct Superblock {
 }
 
 impl Superblock {
-    fn encode(self) -> [u8; 24] {
+    pub(super) fn encode(self) -> [u8; 24] {
         let values = [
             self.version,
             self.block_size,
@@ -209,6 +209,16 @@ pub fn mount<'a, D: BlockDevice>(
     read: &mut [u8],
     prog: &mut [u8],
 ) -> Result<Mounted<'a, D>> {
+    mount_inner(device, options, read, prog, false)
+}
+
+pub(super) fn mount_inner<'a, D: BlockDevice>(
+    device: &'a mut D,
+    options: Options,
+    read: &mut [u8],
+    prog: &mut [u8],
+    allow_larger_device: bool,
+) -> Result<Mounted<'a, D>> {
     let mut limits = validate(device, options, read, prog)?;
     let cfg = device.config();
     let mut rcache = Cache::new(read);
@@ -287,7 +297,12 @@ pub fn mount<'a, D: BlockDevice>(
                     if sb.version >> 16 != options.disk_version >> 16
                         || sb.version > options.disk_version
                         || sb.block_size as usize != cfg.block_size
-                        || sb.block_count as usize != cfg.block_count
+                        || sb.block_count < 2
+                        || if allow_larger_device {
+                            sb.block_count as usize > cfg.block_count
+                        } else {
+                            sb.block_count as usize != cfg.block_count
+                        }
                     {
                         return Err(Error::InvalidConfig);
                     }

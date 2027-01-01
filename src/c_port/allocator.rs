@@ -390,6 +390,22 @@ impl<'a> Lookahead<'a> {
         self.failed = false;
     }
 
+    pub(super) fn populate<F>(&mut self, block_count: u32, mut traverse: F) -> Result<()>
+    where
+        F: FnMut(&mut dyn FnMut(u32) -> Result<()>) -> Result<()>,
+    {
+        if self.block_count != block_count {
+            return Err(Error::InvalidConfig);
+        }
+        if self.failed {
+            return Err(Error::Corrupt);
+        }
+        if self.size < (self.bitmap.len() * 8) as u32 {
+            self.scan(&mut traverse)?;
+        }
+        Ok(())
+    }
+
     /// Allocates a block using a traversal of all currently reachable blocks.
     ///
     /// `traverse` must call its visitor for every block that is in use, including

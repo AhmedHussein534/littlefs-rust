@@ -17,6 +17,7 @@ use crate::{
     types::{Error, Result},
 };
 
+pub mod admin;
 pub mod allocator;
 pub mod attributes;
 pub mod commit;

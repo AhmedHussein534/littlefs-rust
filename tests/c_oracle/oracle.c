@@ -46,6 +46,7 @@ static const struct lfs_config cfg = {
 int main(int argc, char **argv) {
     lfs_t lfs;
     lfs_file_t file;
+    struct lfs_config config = cfg;
     unsigned char data[8192];
     int result = 0;
 #ifdef _WIN32
@@ -53,15 +54,21 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     if (argc < 2) return 2;
-    if (!strcmp(argv[1], "format")) {
+    if (!strcmp(argv[1], "format") || !strcmp(argv[1], "format-small")) {
         memset(image, 0xff, sizeof(image));
-        if (lfs_format(&lfs, &cfg) < 0) return 3;
+        if (!strcmp(argv[1], "format-small")) config.block_count = 32;
+        if (lfs_format(&lfs, &config) < 0) return 3;
     } else {
         if (argc != 3 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
-        if (lfs_mount(&lfs, &cfg) < 0) return 5;
-        if (!strcmp(argv[1], "write")) {
+        if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count")) config.block_count = 0;
+        if (!strcmp(argv[1], "write-small")) config.block_count = 32;
+        if (!strcmp(argv[1], "gc")) config.compact_thresh = (lfs_size_t)-1;
+        if (lfs_mount(&lfs, &config) < 0) return 5;
+        if (!strcmp(argv[1], "write") || !strcmp(argv[1], "write-small") ||
+                !strcmp(argv[1], "write-nested")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin)) return 6;
+            if (!strcmp(argv[1], "write-nested") && lfs_mkdir(&lfs, "dir") < 0) return 19;
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;
             if (lfs_file_write(&lfs, &file, data, (lfs_size_t)n) != (lfs_ssize_t)n) return 8;
             if (lfs_file_close(&lfs, &file) < 0) return 9;
@@ -70,12 +77,25 @@ int main(int argc, char **argv) {
             lfs_ssize_t n = lfs_file_read(&lfs, &file, data, sizeof(data));
             if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 11;
             if (lfs_file_close(&lfs, &file) < 0) return 12;
+        } else if (!strcmp(argv[1], "size") || !strcmp(argv[1], "count")) {
+            lfs_ssize_t n = !strcmp(argv[1], "size") ? lfs_fs_size(&lfs) : (lfs_ssize_t)lfs.block_count;
+            if (n < 0) return 16;
+            unsigned char encoded[4] = {(unsigned char)n, (unsigned char)(n >> 8),
+                (unsigned char)(n >> 16), (unsigned char)(n >> 24)};
+            if (fwrite(encoded, 1, sizeof(encoded), stdout) != sizeof(encoded)) return 17;
+        } else if (!strcmp(argv[1], "grow")) {
+            if (lfs_fs_grow(&lfs, BLOCK_COUNT) < 0) return 18;
+        } else if (!strcmp(argv[1], "gc")) {
+            if (lfs_fs_gc(&lfs) < 0) return 20;
+        } else if (!strcmp(argv[1], "mkconsistent")) {
+            if (lfs_fs_mkconsistent(&lfs) < 0) return 21;
         } else {
             return 13;
         }
         result = lfs_unmount(&lfs);
         if (result < 0) return 14;
     }
-    if (strcmp(argv[1], "read") && fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
+    if (strcmp(argv[1], "read") && strcmp(argv[1], "size") && strcmp(argv[1], "count") &&
+            fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
     return 0;
 }
