@@ -65,6 +65,17 @@ int main(int argc, char **argv) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) < 0) return 7;
             if (lfs_file_write(&lfs, &file, data, (lfs_size_t)n) != (lfs_ssize_t)n) return 8;
             if (lfs_file_close(&lfs, &file) < 0) return 9;
+        } else if (!strcmp(argv[1], "handles")) {
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_CREAT) < 0) return 16;
+            if (lfs_file_write(&lfs, &file, "abc", 3) != 3) return 17;
+            if (lfs_file_seek(&lfs, &file, 5, LFS_SEEK_SET) != 5) return 18;
+            if (lfs_file_write(&lfs, &file, "z", 1) != 1) return 19;
+            if (lfs_file_size(&lfs, &file) != 6 || lfs_file_sync(&lfs, &file) < 0) return 20;
+            if (lfs_file_truncate(&lfs, &file, 3) < 0 || lfs_file_tell(&lfs, &file) != 6) return 21;
+            if (lfs_file_close(&lfs, &file) < 0) return 22;
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR | LFS_O_APPEND) < 0) return 23;
+            if (lfs_file_write(&lfs, &file, "d", 1) != 1) return 24;
+            if (lfs_file_close(&lfs, &file) < 0) return 25;
         } else if (!strcmp(argv[1], "read")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDONLY) < 0) return 10;
             lfs_ssize_t n = lfs_file_read(&lfs, &file, data, sizeof(data));

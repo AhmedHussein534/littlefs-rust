@@ -994,7 +994,7 @@ fn get_tag_with_mask<D: BlockDevice>(
     )
 }
 
-fn validate_name(name: &[u8], name_max: u32) -> Result<()> {
+pub(super) fn validate_name(name: &[u8], name_max: u32) -> Result<()> {
     if name.len() > name_max as usize || name.len() > MAX_TAG_PAYLOAD {
         return Err(Error::NameTooLong);
     }
@@ -1008,6 +1008,7 @@ fn validate_name(name: &[u8], name_max: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::c_port::file_handle::{FileHandle, HandleTracker, OpenFlags, SeekFrom};
     use crate::{
         MemoryBlockDevice,
         c_port::allocator::{BlockTraversal, FilesystemTraversal, Lookahead, LookaheadAllocator},
@@ -1047,6 +1048,378 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stateful_handle_buffers_syncs_and_reopens() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 64,
+        };
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &empty_root_image(cfg)).unwrap();
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut contents = [0; 256];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut seed = 0;
+        let mut directory =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let mut next = 2;
+        let mut tracker = HandleTracker::new();
+        let mut handle = FileHandle::open(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut directory,
+            GlobalState::default(),
+            b"file",
+            OpenFlags::RDWR | OpenFlags::CREATE,
+            &mut contents,
+            &mut scratch,
+            file_config(),
+            seed,
+            || {
+                let n = next;
+                next += 1;
+                Ok(n)
+            },
+        )
+        .unwrap();
+        assert_eq!(handle.write(b"abc"), Ok(3));
+        assert_eq!(handle.seek(5, SeekFrom::Start), Ok(5));
+        assert_eq!(handle.write(b"z"), Ok(1));
+        assert_eq!(handle.size(), 6);
+        assert_eq!(handle.seek(-2, SeekFrom::End), Ok(4));
+        let mut read = [0; 8];
+        assert_eq!(handle.read(&mut read), Ok(2));
+        assert_eq!(&read[..2], b"\0z");
+        assert_eq!(handle.seek(-7, SeekFrom::Current), Err(Error::OutOfBounds));
+        assert_eq!(handle.tell(), 6);
+        handle
+            .sync(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || {
+                    let n = next;
+                    next += 1;
+                    Ok(n)
+                },
+            )
+            .unwrap();
+        let persisted =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let saved = File::open(&mut io, &mut rcache, &persisted, None, 0).unwrap();
+        assert_eq!(
+            saved.read_at(&mut io, &mut rcache, &persisted, 0, &mut read),
+            Ok(6)
+        );
+        assert_eq!(&read[..6], b"abc\0\0z");
+        handle.truncate(3).unwrap();
+        assert_eq!(handle.tell(), 6);
+        handle
+            .close(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || {
+                    let n = next;
+                    next += 1;
+                    Ok(n)
+                },
+            )
+            .unwrap();
+        assert!(!tracker.is_poisoned());
+
+        let mut handle = FileHandle::open(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut directory,
+            GlobalState::default(),
+            b"file",
+            OpenFlags::RDWR | OpenFlags::APPEND,
+            &mut contents,
+            &mut scratch,
+            file_config(),
+            seed,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+        assert_eq!(handle.write(b"d"), Ok(1));
+        handle.rewind();
+        assert_eq!(handle.read(&mut read), Ok(4));
+        assert_eq!(&read[..4], b"abcd");
+        handle
+            .close(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || {
+                    let n = next;
+                    next += 1;
+                    Ok(n)
+                },
+            )
+            .unwrap();
+
+        let mut handle = FileHandle::open(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut directory,
+            GlobalState::default(),
+            b"file",
+            OpenFlags::RDONLY,
+            &mut contents,
+            &mut scratch,
+            file_config(),
+            seed,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+        assert_eq!(handle.read(&mut read), Ok(4));
+        assert_eq!(&read[..4], b"abcd");
+        assert_eq!(handle.write(b"x"), Err(Error::Unsupported));
+        handle
+            .close(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+        let mut handle = FileHandle::open(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut directory,
+            GlobalState::default(),
+            b"file",
+            OpenFlags::RDWR | OpenFlags::TRUNC,
+            &mut contents,
+            &mut scratch,
+            file_config(),
+            seed,
+            || Ok(2),
+        )
+        .unwrap();
+        assert_eq!(handle.size(), 0);
+        let persisted =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let saved = File::open(&mut io, &mut rcache, &persisted, None, 0).unwrap();
+        assert_eq!(
+            saved.read_at(&mut io, &mut rcache, &persisted, 0, &mut read),
+            Ok(4)
+        );
+        assert_eq!(&read[..4], b"abcd");
+        let large = [0x5a; 130];
+        assert_eq!(handle.write(&large), Ok(large.len()));
+        handle
+            .close(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || {
+                    let n = next;
+                    next += 1;
+                    Ok(n)
+                },
+            )
+            .unwrap();
+        let saved = File::open(&mut io, &mut rcache, &directory, None, 0).unwrap();
+        assert!(!saved.is_inline());
+        let mut short = [0; 8];
+        assert!(matches!(
+            FileHandle::open(
+                &mut tracker,
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut directory,
+                GlobalState::default(),
+                b"file",
+                OpenFlags::RDONLY,
+                &mut short,
+                &mut scratch,
+                file_config(),
+                seed,
+                || Ok(2),
+            ),
+            Err(Error::NoSpace)
+        ));
+        let mut handle = FileHandle::open(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut directory,
+            GlobalState::default(),
+            b"file",
+            OpenFlags::RDONLY,
+            &mut contents,
+            &mut scratch,
+            file_config(),
+            seed,
+            || Ok(2),
+        )
+        .unwrap();
+        let mut large_read = [0; 130];
+        assert_eq!(handle.read(&mut large_read), Ok(130));
+        assert_eq!(large_read, large);
+        handle
+            .close(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut scratch,
+                seed,
+                || Ok(2),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn stateful_handle_guards_limits_flags_and_failed_publication() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 64,
+        };
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &empty_root_image(cfg)).unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut scratch = [0; 128];
+        let mut contents = [0; 8];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut seed = 0;
+        let mut directory =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut seed).unwrap();
+        let mut tracker = HandleTracker::new();
+        let mut handle = FileHandle::open(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut directory,
+            GlobalState::default(),
+            b"file",
+            OpenFlags::WRONLY | OpenFlags::CREATE,
+            &mut contents,
+            &mut scratch,
+            file_config(),
+            seed,
+            || Ok(2),
+        )
+        .unwrap();
+        assert_eq!(handle.read(&mut [0; 1]), Err(Error::Unsupported));
+        assert_eq!(handle.write(b"123456789"), Err(Error::NoSpace));
+        assert_eq!(handle.tell(), 0);
+        handle.write(b"abc").unwrap();
+        drop(handle);
+        assert!(tracker.is_poisoned());
+        assert!(matches!(
+            FileHandle::open(
+                &mut tracker,
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut directory,
+                GlobalState::default(),
+                b"file",
+                OpenFlags::RDONLY,
+                &mut contents,
+                &mut scratch,
+                file_config(),
+                seed,
+                || Ok(2),
+            ),
+            Err(Error::Unsupported)
+        ));
+
+        let mut tracker = HandleTracker::new();
+        assert!(matches!(
+            FileHandle::open(
+                &mut tracker,
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut directory,
+                GlobalState::default(),
+                b"file",
+                OpenFlags::WRONLY | OpenFlags::CREATE | OpenFlags::EXCL,
+                &mut contents,
+                &mut scratch,
+                file_config(),
+                seed,
+                || Ok(2),
+            ),
+            Err(Error::AlreadyExists)
+        ));
+        assert!(matches!(
+            FileHandle::open(
+                &mut tracker,
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut directory,
+                GlobalState {
+                    tag: 1,
+                    pair: [0; 2]
+                },
+                b"file",
+                OpenFlags::RDONLY,
+                &mut contents,
+                &mut scratch,
+                file_config(),
+                seed,
+                || Ok(2),
+            ),
+            Err(Error::Unsupported)
+        ));
+        let mut handle = FileHandle::open(
+            &mut tracker,
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &mut directory,
+            GlobalState::default(),
+            b"file",
+            OpenFlags::WRONLY | OpenFlags::TRUNC,
+            &mut contents,
+            &mut scratch,
+            file_config(),
+            seed,
+            || Ok(2),
+        )
+        .unwrap();
+        handle.write(b"abc").unwrap();
+        assert!(
+            handle
+                .sync(&mut io, &mut pcache, &mut rcache, &mut [], seed, || Err(
+                    Error::NoSpace
+                ))
+                .is_err()
+        );
+        drop(handle);
+        assert!(tracker.is_poisoned());
+    }
     #[test]
     fn sorted_creates_splice_ids_and_survive_compaction_and_removal() {
         let cfg = DeviceConfig {

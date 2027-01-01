@@ -23,6 +23,7 @@ over `no-alloc`.
 - Read-only decoding and XOR aggregation of committed littlefs global-state
   shares, with conservative pending-state detection.
 - File open, read, create, replace, append, write-at, truncate, and remove.
+- Serialized, caller-buffered stateful file handles for one unsplit directory.
 - Regular-file stat into caller-owned name storage, and live-block counting
   when supplied a complete filesystem traversal.
 - Same-pair metadata compaction for supported file mutations.
@@ -78,10 +79,26 @@ same safety guarantees. Full C v2.9 parity for open-file tracking, relocation,
 orphan recovery, and bad-block retries is not implemented.
 
 Sparse writes and truncate extensions fill new bytes with zero, as in littlefs
-C. Mutations publish and sync individually; callers must retain the returned
-file descriptor and directory for subsequent operations. The descriptor is not
-a stateful C file handle: open modes, file position/seek, buffered writes,
-per-handle sync/close, and coordination of concurrent handles are not provided.
+C. Low-level `File` mutations publish individually; callers must retain the
+returned descriptor and directory.
+
+`file_handle::FileHandle` adds flags, cursor, buffered writes, truncate,
+sync and explicit close for a single name in an unsplit directory. Supply a
+buffer large enough for the **entire** file, a separate mutation scratch
+buffer, a complete normalized global state, and a safe allocator. Opening a
+new file publishes its empty entry immediately; truncation and writes publish
+on sync or close. A dirty drop does not sync. It poisons the tracker, as does a
+failed publication; discard caches and allocator state and remount/recover
+before constructing a new tracker. Successful sync updates the borrowed
+directory.
+
+Use one `HandleTracker` for the whole filesystem and do not mutate it through
+other APIs or directory snapshots while a handle is open. The tracker allows
+only one handle at a time; it does not track arbitrary low-level operations,
+other trackers or external writers. The caller must guarantee the pair is not
+any segment of a split directory, including its final segment. Full C
+concurrent-handle tracking, path opens, incremental CTZ caching, automatic
+close on drop, writable open attributes, and mounted recovery remain missing.
 
 The namespace cursor requires stable metadata: callers must not mutate the
 filesystem while it is in use. Directory seek follows the littlefs v2.9 offset
@@ -218,8 +235,8 @@ buffer and configured limit, and zero-pad the copied region.
 
 `open_read` loads attributes for an existing file, leaving buffers for missing
 attributes unchanged. Writable file-open attributes are **not implemented**:
-this prototype has no open-handle sync/close lifecycle to atomically commit
-attributes with file data. Separate `set` calls do not provide that guarantee.
+the handle sync/close lifecycle cannot atomically commit attributes with file
+data. Separate `set` calls do not provide that guarantee.
 Callers must coordinate open handles and refresh IDs after namespace changes.
 Compaction preserves existing attributes but cannot split or relocate metadata
 pairs, and may return `NoSpace` even when a replacement would fit after
