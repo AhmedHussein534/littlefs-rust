@@ -14,7 +14,9 @@ use super::{
 use super::{
     ctz,
     metadata::{self, Query},
-    open_files::{FileId, MetadataChange, Registry},
+    open_files::{
+        AutomaticChanges, FileId, MetadataChange, Registry, TrackedMutation, TrackedMutations,
+    },
 };
 use crate::format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag};
 use crate::{
@@ -436,11 +438,10 @@ impl<D: BlockDevice, const N: usize> BlockAllocator<D>
 
 /// Allocate and perform a triggered hard-tail relocation transactionally.
 ///
-/// This supports only a hard-tail successor that satisfies
-/// [`file::relocate_hard_tail`]'s reference-safety preconditions. Other due
-/// metadata relocations, including compaction and split paths, remain
-/// fail-closed until their parent-reference fixups are implemented.
-/// Allocator-driven hard-tail relocation without registry identity fixups. Use `relocate_directory_if_due` or the relocation-aware compaction/split wrappers when registered handles must be updated.
+/// This low-level helper only relocates a hard-tail successor with verified
+/// references; it does not apply registered handle identity fixups. Use the
+/// relocation-aware compaction/split wrappers when tracked identities must
+/// be updated.
 pub fn relocate_hard_tail_if_due<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -654,7 +655,7 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
     lookahead: &mut Lookahead<'_>,
     registry: &mut Registry<'_, '_>,
     scratch: &mut RegisteredTraversalScratch<'_>,
-) -> Result<Option<RelocatedDirectory>> {
+) -> Result<Option<TrackedMutation<RelocatedDirectory>>> {
     if !config.metadata_relocation_due(directory)? {
         return Ok(None);
     }
@@ -675,7 +676,7 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
             return Err(error);
         }
     };
-    let target = [directory.pair[0], replacement];
+    let target = [replacement, directory.pair[0]];
     let change = MetadataChange::Relocate {
         from: directory.pair,
         to: target,
@@ -696,7 +697,10 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
     match result {
         Ok(relocated) => {
             commit_lookahead(lookahead);
-            Ok(Some(relocated))
+            Ok(Some(TrackedMutation {
+                value: relocated,
+                change,
+            }))
         }
         Err(error) => {
             lookahead.failed = true;
@@ -708,7 +712,8 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 
 /// Compact a directory, relocating it first when its configured revision
 /// trigger is due. Identity fixups and the metadata commits share one registry
-/// transaction; unsupported reference topologies remain fail-closed.
+/// transaction; unsupported reference topologies remain fail-closed. When due,
+/// relocation itself publishes the compact metadata copy.
 pub fn compact_directory_with_relocation<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -721,7 +726,10 @@ pub fn compact_directory_with_relocation<const N: usize, D: BlockDevice>(
     lookahead: &mut Lookahead<'_>,
     registry: &mut Registry<'_, '_>,
     scratch: &mut RegisteredTraversalScratch<'_>,
-) -> Result<(Directory, Option<UpdatedRelocationTopology>)> {
+) -> Result<(
+    Directory,
+    Option<TrackedMutation<UpdatedRelocationTopology>>,
+)> {
     let due = config.metadata_relocation_due(directory)?;
     if !due {
         return registry.metadata_transaction(&[], |_| {
@@ -749,7 +757,7 @@ pub fn compact_directory_with_relocation<const N: usize, D: BlockDevice>(
     };
     let change = MetadataChange::Relocate {
         from: directory.pair,
-        to: [directory.pair[0], replacement],
+        to: [replacement, directory.pair[0]],
     };
     let result = registry.metadata_transaction(&[change], |_| {
         let relocated = relocate_directory(
@@ -763,16 +771,13 @@ pub fn compact_directory_with_relocation<const N: usize, D: BlockDevice>(
             config,
             seed,
         )?;
-        let compacted = file::compact_directory(
-            io,
-            pcache,
-            rcache,
-            &relocated.directory,
-            Some(global),
-            config,
-            seed,
-        )?;
-        Ok((compacted, Some(relocated.topology)))
+        Ok((
+            relocated.directory,
+            Some(TrackedMutation {
+                value: relocated.topology,
+                change,
+            }),
+        ))
     });
     match result {
         Ok(result) => {
@@ -804,7 +809,7 @@ pub fn split_directory_with_relocation<const N: usize, D: BlockDevice>(
     lookahead: &mut Lookahead<'_>,
     registry: &mut Registry<'_, '_>,
     scratch: &mut RegisteredTraversalScratch<'_>,
-) -> Result<(Directory, Directory, Option<UpdatedRelocationTopology>)> {
+) -> Result<TrackedMutations<(Directory, Directory, Option<UpdatedRelocationTopology>)>> {
     let due = config.metadata_relocation_due(directory)?;
     let replacement = if due {
         match allocate_from_registry_snapshot::<N, D>(
@@ -863,7 +868,7 @@ pub fn split_directory_with_relocation<const N: usize, D: BlockDevice>(
     };
     let new_pair = [first, second];
     let split_pair = replacement
-        .map(|block| [directory.pair[0], block])
+        .map(|block| [block, directory.pair[0]])
         .unwrap_or(directory.pair);
     let split_change = MetadataChange::Split {
         pair: split_pair,
@@ -888,7 +893,7 @@ pub fn split_directory_with_relocation<const N: usize, D: BlockDevice>(
         let changes = [
             MetadataChange::Relocate {
                 from: directory.pair,
-                to: [directory.pair[0], block],
+                to: [block, directory.pair[0]],
             },
             split_change,
         ];
@@ -897,9 +902,23 @@ pub fn split_directory_with_relocation<const N: usize, D: BlockDevice>(
         registry.metadata_transaction(&[split_change], operation)
     };
     match result {
-        Ok(result) => {
+        Ok((head, tail, updated_topology)) => {
             commit_lookahead(lookahead);
-            Ok(result)
+            let changes = if let Some(block) = replacement {
+                AutomaticChanges::Two([
+                    MetadataChange::Relocate {
+                        from: directory.pair,
+                        to: [block, directory.pair[0]],
+                    },
+                    split_change,
+                ])
+            } else {
+                AutomaticChanges::One([split_change])
+            };
+            Ok(TrackedMutations {
+                value: (head, tail, updated_topology),
+                changes,
+            })
         }
         Err(error) => {
             lookahead.failed = true;
@@ -1948,7 +1967,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.metadata_relocation_due(&compacted), Ok(false));
         assert!(compacted.pair.contains(&4));
-        let UpdatedRelocationTopology::HardTail { predecessor } = topology.unwrap() else {
+        let UpdatedRelocationTopology::HardTail { predecessor } = topology.unwrap().value else {
             panic!("expected hard-tail fixup");
         };
         let mut predecessor_pair = predecessor.tail;
@@ -2058,7 +2077,7 @@ mod tests {
             bitmap: &mut bitmap,
             pairs: &mut pairs,
         };
-        let (head, tail, topology) = split_directory_with_relocation::<4, _>(
+        let tracked = split_directory_with_relocation::<4, _>(
             &mut io,
             &mut pcache,
             &mut rcache,
@@ -2073,6 +2092,25 @@ mod tests {
             &mut scratch,
         )
         .unwrap();
+        let (head, tail, topology) = tracked.value;
+        match tracked.changes {
+            AutomaticChanges::Two(
+                [
+                    MetadataChange::Relocate { from, to },
+                    MetadataChange::Split {
+                        pair,
+                        tail: split_tail,
+                        at,
+                    },
+                ],
+            ) => {
+                assert_eq!(from, directory.pair);
+                assert_eq!(pair, to);
+                assert_eq!(split_tail, head.tail);
+                assert_eq!(at, 1);
+            }
+            _ => panic!("expected ordered relocation and split fixups"),
+        }
         assert_eq!(head.count, 1);
         assert_eq!(tail.count, 1);
         assert_eq!(head.tail, tail.pair);
