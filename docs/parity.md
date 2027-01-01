@@ -75,27 +75,45 @@ fail-closed. This includes the fixed root when its other half remains writable,
 with C/Rust interruption tests for inline and CTZ data.
 When fixed-root compaction cannot erase/program/verify its target, Rust returns
 `NoSpace` as C does. `root-bad-compact` probes C's result directly.
-Wear-triggered relocation during this fallback and namespace active-append
-retry are not yet implemented.
+Namespace attribute updates, file removal, mkdir publication, and same- and
+cross-pair rename destination/source commits now retry qualifying active-half
+program or verification corruption through same-pair compaction. C reads the
+result and both C and Rust recover erase/program/torn-program/sync cuts. This
+includes copying renamed disk-backed attributes. Relocation during these
+fallbacks is still guarded: the low-level retry has no registry, allocation
+scratch or discovered topology with which to relocate safely and then rebind
+the in-flight path, copied sources, move state and open handles.
 
 Discovered child relocation prepares a full referring parent by same-pair
 compaction before publishing the replacement, for both co-located and distinct
 predecessors. If a full parent or predecessor needs wear relocation, it is
-prepared first with bounded recursion and registry fixups. Tests cover distinct,
-hard-tail and chained hard-tail-only predecessors.
+prepared first using iterative topology rediscovery and registry fixups. The
+walk is bounded by the filesystem block count and the total preparations by its
+square; exceeding either fails closed. This replaces the former fixed depth of
+16 without consuming stack per predecessor. C interoperability and sampled
+cut/bad-block tests include 18 wear-due predecessors; exhaustive cut tests also
+cover distinct, hard-tail and shorter chained hard-tail-only predecessors.
 Active parent-reference and predecessor-tail append corruption also retries by
 same-pair compaction, including orphan-state transfer. C and Rust recover tested
-interrupted retries. Referring pairs requiring a split, expanded-root relocation
-during preparation and excessive preparation depth remain guarded;
-a corrupt fixed-parent compaction target returns C's `NoSpace` result.
+interrupted retries. A corrupt fixed-parent compaction target returns C's
+`NoSpace` result. Referring pairs requiring a split remain guarded: splitting
+can rebase the child ID and move its parent record, so the preparation must
+publish the split and registry fixups, rediscover both the parent and tail
+predecessor, and resume the original relocation as one recoverable transaction.
+Expanded-root relocation during preparation also remains guarded: moving the
+superblock-bearing hard-tail segment requires updating the mounted root and all
+path/handle identities after the intermediate commit, including after power
+loss. The current preparation API returns only the original target's relocation
+and cannot report or install those intermediate mounted-root changes safely.
 
 C v2.9 `lfs_dir_relocatingcommit` falls back from an active append returning
 `LFS_ERR_CORRUPT` to `lfs_dir_splittingcompact`; `lfs_dir_compact` retries a
 corrupt inactive half on a new block, but explicitly returns `LFS_ERR_NOSPC`
 for the fixed superblock pair. `lfs_dir_orphaningcommit` propagates a relocation
 through parent and predecessor commits in a loop; a relocating referring pair
-is itself propagated, so Rust's remaining predecessor and reference-update
-guards are not C parity. Non-corruption errors are returned by C rather than
+is itself propagated. `lfs_dir_splittingcompact` splits referring directories
+and expands a full superblock before retrying. These guarded Rust cases and the
+filesystem-sized iteration bounds are not full C parity. Non-corruption errors are returned by C rather than
 retried; Rust also conservatively rejects ambiguous sync and source-read errors.
 Mounted file creation also retries an unpublished split pair after corrupt erase,
 program or verification when its allocator retains all attempted blocks. Once the
