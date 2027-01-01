@@ -1065,7 +1065,7 @@ fn unsupported_states_fail_before_mutation() {
 }
 
 #[test]
-fn split_parent_mutates_segments_without_dropping_empty_segments() {
+fn split_parent_mutates_and_drops_empty_successor() {
     let (mut device, ns) = setup();
     let mut r = [0; 128];
     let mut p = [0; 128];
@@ -1098,12 +1098,6 @@ fn split_parent_mutates_segments_without_dropping_empty_segments() {
         .finish(&mut io, &mut pc, &mut rc, FC.disk_version)
         .unwrap();
     assert!(ns.resolve(&mut io, &mut rc, b"/z", &mut seed).is_ok());
-    assert!(matches!(
-        mutation::remove(&ns, &mut io, &mut pc, &mut rc, b"/z", FC, &mut seed, || Ok(
-            4
-        )),
-        Err(Error::Unsupported)
-    ));
     mutation::create(
         &ns,
         &mut io,
@@ -1140,18 +1134,20 @@ fn split_parent_mutates_segments_without_dropping_empty_segments() {
         Ok(4)
     })
     .unwrap();
+    mutation::remove(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"/zz",
+        FC,
+        &mut seed,
+        || Ok(4),
+    )
+    .unwrap();
     assert!(matches!(
-        mutation::remove(
-            &ns,
-            &mut io,
-            &mut pc,
-            &mut rc,
-            b"/zz",
-            FC,
-            &mut seed,
-            || Ok(4)
-        ),
-        Err(Error::Unsupported)
+        ns.resolve(&mut io, &mut rc, b"/zz", &mut seed),
+        Err(Error::NotFound)
     ));
 }
 
@@ -1610,6 +1606,74 @@ fn removes_empty_directory_from_last_split_parent_segment_atomically() {
         Err(Error::NotFound)
     ));
     assert!(ns.resolve(&mut io, &mut rc, b"y", &mut 0).is_ok());
+}
+
+#[test]
+fn move_from_last_split_segment_returns_updated_predecessor() {
+    let (mut device, ns) = setup();
+    let mut r = [0; 128];
+    let mut p = [0; 128];
+    let mut rc = Cache::new(&mut r);
+    let mut pc = Cache::new(&mut p);
+    let mut io = BlockIo::new(&mut device, GEO).unwrap();
+    for name in [b"a", b"y", b"z"] {
+        mutation::create(
+            &ns,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            name,
+            b"data",
+            &mut [0; 128],
+            FC,
+            &mut 0,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+    }
+    let root = metadata::fetch(&mut io, &mut rc, ns.root, FC.disk_version, &mut 0).unwrap();
+    let z = metadata::lookup_name_chain(
+        &mut io,
+        &mut rc,
+        &root,
+        ns.global,
+        b"z",
+        FC.disk_version,
+        &mut 0,
+    )
+    .unwrap();
+    let (_, tail) = littlefs_rust::c_port::file::split_directory(
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &root,
+        GlobalState::default(),
+        z.id,
+        [50, 51],
+        FC,
+        0,
+    )
+    .unwrap();
+    assert_eq!(tail.count, 1);
+    let updated = mutation::rename(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"z",
+        b"0",
+        FC,
+        &mut 0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    let entry = ns.resolve(&mut io, &mut rc, b"0", &mut 0).unwrap();
+    assert_eq!(updated, entry.parent.unwrap());
+    assert!(!updated.split);
+    assert!(matches!(
+        ns.resolve(&mut io, &mut rc, b"z", &mut 0),
+        Err(Error::NotFound)
+    ));
 }
 
 #[test]

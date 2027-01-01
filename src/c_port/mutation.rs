@@ -125,7 +125,8 @@ pub fn create<D: BlockDevice>(
 }
 
 /// Remove a file or an empty directory, using an orphan marker when its
-/// predecessor differs from its parent. Split segments cannot be left empty.
+/// predecessor differs from its parent. Empty non-head split segments are
+/// unlinked after deletion; emptying a split head remains unsupported.
 pub fn remove<D: BlockDevice>(
     ns: &Namespace,
     io: &mut BlockIo<'_, D>,
@@ -148,6 +149,21 @@ pub fn remove<D: BlockDevice>(
         seed,
     )?;
     let dir = found.directory;
+    let split_predecessor = if found.entry_type.is_some()
+        && dir.count <= 1
+        && (head.split || !same_pair(head.pair, dir.pair))
+    {
+        if same_pair(head.pair, dir.pair) {
+            return Err(Error::Unsupported);
+        }
+        let pred = predecessor(io, rcache, dir.pair, config, seed)?;
+        if !pred.split {
+            return Err(Error::Unsupported);
+        }
+        Some(pred)
+    } else {
+        None
+    };
     match found.entry_type {
         None => Err(Error::NotFound),
         Some(LFS_TYPE_DIR) => {
@@ -159,8 +175,7 @@ pub fn remove<D: BlockDevice>(
             }
             let mut share = GlobalState::default();
             metadata::xor_global_state(io, rcache, &child, &mut share)?;
-            if ((head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1)
-                || child.pair.iter().any(|b| dir.pair.contains(b))
+            if child.pair.iter().any(|b| dir.pair.contains(b))
                 || child
                     .tail
                     .iter()
@@ -218,6 +233,21 @@ pub fn remove<D: BlockDevice>(
                         config,
                         *seed,
                     )?;
+                    let updated = if let Some(pred) = split_predecessor {
+                        let pred =
+                            metadata::fetch(io, rcache, pred.pair, config.disk_version, seed)?;
+                        file::drop_empty_segment(
+                            io,
+                            pcache,
+                            rcache,
+                            &pred,
+                            GlobalState::default(),
+                            config,
+                            *seed,
+                        )?
+                    } else {
+                        updated
+                    };
                     allocator.committed();
                     Ok(updated)
                 })();
@@ -230,17 +260,33 @@ pub fn remove<D: BlockDevice>(
                 return Err(Error::Unsupported);
             }
             allocator.begin()?;
-            let result = file::commit_tail_and_state(
-                io,
-                pcache,
-                rcache,
-                &dir,
-                Some((child.tail, false)),
-                Some(found.id),
-                share,
-                config,
-                *seed,
-            );
+            let result = (|| {
+                let updated = file::commit_tail_and_state(
+                    io,
+                    pcache,
+                    rcache,
+                    &dir,
+                    Some((child.tail, false)),
+                    Some(found.id),
+                    share,
+                    config,
+                    *seed,
+                )?;
+                if let Some(pred) = split_predecessor {
+                    let pred = metadata::fetch(io, rcache, pred.pair, config.disk_version, seed)?;
+                    file::drop_empty_segment(
+                        io,
+                        pcache,
+                        rcache,
+                        &pred,
+                        GlobalState::default(),
+                        config,
+                        *seed,
+                    )
+                } else {
+                    Ok(updated)
+                }
+            })();
             if result.is_ok() {
                 allocator.committed();
             } else {
@@ -249,11 +295,41 @@ pub fn remove<D: BlockDevice>(
             result
         }
         Some(LFS_TYPE_REG) => {
-            if (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
-                return Err(Error::Unsupported);
+            if let Some(pred) = split_predecessor {
+                allocator.begin()?;
+                let result = (|| {
+                    file::commit_tail_and_state(
+                        io,
+                        pcache,
+                        rcache,
+                        &dir,
+                        None,
+                        Some(found.id),
+                        GlobalState::default(),
+                        config,
+                        *seed,
+                    )?;
+                    let pred = metadata::fetch(io, rcache, pred.pair, config.disk_version, seed)?;
+                    let updated = file::drop_empty_segment(
+                        io,
+                        pcache,
+                        rcache,
+                        &pred,
+                        GlobalState::default(),
+                        config,
+                        *seed,
+                    )?;
+                    allocator.committed();
+                    Ok(updated)
+                })();
+                if result.is_err() {
+                    allocator.failed();
+                }
+                result
+            } else {
+                File::open(io, rcache, &dir, ns.global, found.id)?
+                    .remove(io, pcache, rcache, &dir, config, *seed, allocator)
             }
-            File::open(io, rcache, &dir, ns.global, found.id)?
-                .remove(io, pcache, rcache, &dir, config, *seed, allocator)
         }
         Some(_) => Err(Error::Corrupt),
     }
@@ -604,9 +680,19 @@ pub fn rename<D: BlockDevice>(
             }
         }
     }
-    if !same && (head.split || !same_pair(head.pair, dir.pair)) && dir.count <= 1 {
-        return Err(Error::Unsupported);
-    }
+    let split_predecessor =
+        if !same && dir.count <= 1 && (head.split || !same_pair(head.pair, dir.pair)) {
+            if same_pair(head.pair, dir.pair) {
+                return Err(Error::Unsupported);
+            }
+            let pred = predecessor(io, cache, dir.pair, config, seed)?;
+            if !pred.split {
+                return Err(Error::Unsupported);
+            }
+            Some(pred)
+        } else {
+            None
+        };
     validate_name(new_name, config)?;
     if destination.entry_type.is_none() && target.count >= 0x3ff {
         return Err(Error::NoSpace);
@@ -788,6 +874,21 @@ pub fn rename<D: BlockDevice>(
                 Some((child.tail, false)),
                 None,
                 share,
+                config,
+                *seed,
+            )?;
+            if same_pair(pred.pair, updated.pair) {
+                updated = repaired;
+            }
+        }
+        if let Some(pred) = split_predecessor {
+            let pred = metadata::fetch(io, cache, pred.pair, config.disk_version, seed)?;
+            let repaired = file::drop_empty_segment(
+                io,
+                pcache,
+                cache,
+                &pred,
+                GlobalState::default(),
                 config,
                 *seed,
             )?;

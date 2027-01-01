@@ -124,7 +124,8 @@ underlying operations' existing handle and inline-cache safety restrictions.
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair
-moves reject operations that would empty a split segment. Directory creation
+moves unlink non-head split segments that become empty. Emptying a split head
+remains guarded. Directory creation
 supports existing split parent segments using an orphan-marked predecessor
 commit when necessary. Empty directory removal uses an atomic parent update or, when its predecessor
 differs from its parent, an orphan-marked unlink; local global-state shares
@@ -135,7 +136,7 @@ after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
 Automatic splitting for other mutations, C's split-size policy, automatic
-empty-segment removal, general orphan recovery, metadata relocation, and
+general empty-head removal, general orphan recovery, metadata relocation, and
 production firmware integration remain incomplete. Mount does not perform
 recovery or upgrade older superblocks. Separate bounded recovery primitives
 are described below. The lifecycle handle does not
