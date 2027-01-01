@@ -89,6 +89,7 @@ fn count<D: BlockDevice>(
 
 /// Count metadata and CTZ blocks as `lfs_fs_size` does, including repeated
 /// references, but excluding directory references not on the tail list.
+/// Pending moves are reflected in the same way as C's directory lookup.
 /// There must be no externally held dirty or writing file chains.
 pub fn size<D: BlockDevice>(
     device: &mut D,
@@ -98,7 +99,6 @@ pub fn size<D: BlockDevice>(
 ) -> Result<u32> {
     let mounted = lifecycle::mount(device, options, read, prog)?;
     let global = mounted.global_state;
-    global.require_no_pending_state()?;
     let blocks = mounted.superblock.block_count;
     let version = mounted.superblock.version;
     let device = mounted.unmount();
@@ -126,17 +126,24 @@ pub fn mkconsistent<D: BlockDevice>(
         mounted.unmount();
         return recovery::upgrade_superblock(device, options, read, prog);
     }
-    if mounted.global_state == GlobalState::default() {
-        return Ok(());
-    }
+    let global = mounted.global_state;
     mounted.unmount();
-    recovery::recover_move(device, options, read, prog)
+    if global != GlobalState::default() {
+        recovery::recover_move(device, options, read, prog)?;
+        lifecycle::mount(device, options, read, prog)?
+            .global_state
+            .require_no_pending_state()?;
+    }
+    Ok(())
 }
 
-/// Populate the lookahead window as C GC does with compaction disabled.
-/// Other thresholds require unsupported metadata compaction/relocation.
+/// Repair supported pending moves, compact eligible metadata in the same pair,
+/// and populate the lookahead window. Compaction requires supported v2.9
+/// metadata without extension tags and a consistent, non-overlapping tail list.
+/// Local MOVESTATE shares, relocation, and bad-block retries are unsupported.
 /// The traversal must reserve every live and externally held block, and the
 /// lookahead must not contain allocations from an uncommitted transaction.
+/// On error after a write, discard caches and remount before further operations.
 pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
     device: &mut D,
     options: Options,
@@ -146,23 +153,67 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
     lookahead: &mut Lookahead<'_>,
     traversal: &mut T,
 ) -> Result<()> {
-    let mounted = lifecycle::mount(device, options, read, prog)?;
-    mounted.global_state.require_no_pending_state()?;
-    if mounted.needs_superblock_upgrade || compact_thresh != super::config::DISABLED {
-        return Err(Error::Unsupported);
+    let block_size = device.config().block_size;
+    if compact_thresh != 0
+        && compact_thresh != super::config::DISABLED
+        && ((compact_thresh as usize) < block_size / 2 || compact_thresh as usize > block_size)
+    {
+        return Err(Error::InvalidConfig);
     }
+    let mounted = lifecycle::mount(device, options, read, prog)?;
+    lookahead.validate(mounted.superblock.block_count)?;
+    mounted.unmount();
+    mkconsistent(device, options, read, prog)?;
+    let mounted = lifecycle::mount(device, options, read, prog)?;
     let root = mounted.root;
     let block_count = mounted.superblock.block_count;
+    let version = mounted.superblock.version;
+    let limits = mounted.limits;
+    let seed = mounted.seed;
     let device = mounted.unmount();
     let mut io = BlockIo::new(device, options.geometry)?;
     let mut cache = Cache::new(read);
+    let mut pcache = Cache::new(prog);
+    if (compact_thresh as usize) < block_size - options.geometry.prog_size {
+        let threshold = if compact_thresh == 0 {
+            block_size - block_size / 8
+        } else {
+            compact_thresh as usize
+        };
+        let config = file::FileConfig {
+            disk_version: version,
+            file_max: limits.file_max,
+            name_max: limits.name_max,
+            inline_max: 0,
+            metadata_max: None,
+        };
+        let mut pair = [0, 1];
+        while pair != [LFS_NULL; 2] {
+            let dir = metadata::fetch(&mut io, &mut cache, pair, version, &mut 0)?;
+            if !dir.erased || dir.offset > threshold {
+                file::compact_directory(
+                    &mut io,
+                    &mut pcache,
+                    &mut cache,
+                    &dir,
+                    None,
+                    config,
+                    seed,
+                )?;
+            }
+            pair = dir.tail;
+        }
+    }
+    let root = metadata::fetch(&mut io, &mut cache, root.pair, version, &mut 0)?;
     lookahead.populate(block_count, |visit| {
         traversal.traverse(&mut io, &mut cache, &root, visit)
     })
 }
 
-/// Grow to the device's current physical block count. Only an erased root tail
-/// with sufficient append space is supported; compaction and recovery are not.
+/// Grow to the device's current physical block count, compacting the root in
+/// its existing pair if needed. Supported v2.9 metadata without extension tags
+/// and a consistent, non-overlapping tail list are required. Relocation,
+/// local MOVESTATE shares during compaction, and recovery are unsupported.
 /// Discard old allocation windows after growth. On any write or verification
 /// error, discard caches and remount before further operations; either geometry
 /// may be durable.
@@ -182,8 +233,10 @@ pub fn grow<D: BlockDevice>(
         return Err(Error::Unsupported);
     }
     let mut superblock = mounted.superblock;
-    let root = mounted.root;
+    let mut root = mounted.root;
     let global = mounted.global_state;
+    let limits = mounted.limits;
+    let seed = mounted.seed;
     if block_count < superblock.block_count {
         return Err(Error::InvalidConfig);
     }
@@ -200,6 +253,7 @@ pub fn grow<D: BlockDevice>(
     if block_count == superblock.block_count {
         return Ok(());
     }
+    let mut pcache = Cache::new(prog);
     if !root.erased
         || file::metadata_capacity(
             io.device.config().block_size,
@@ -207,7 +261,30 @@ pub fn grow<D: BlockDevice>(
             superblock.version,
         ) < 28
     {
-        return Err(Error::Unsupported);
+        root = file::compact_directory(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &root,
+            None,
+            file::FileConfig {
+                disk_version: superblock.version,
+                file_max: limits.file_max,
+                name_max: limits.name_max,
+                inline_max: 0,
+                metadata_max: None,
+            },
+            seed,
+        )?;
+        if !root.erased
+            || file::metadata_capacity(
+                io.device.config().block_size,
+                root.offset,
+                superblock.version,
+            ) < 28
+        {
+            return Err(Error::Unsupported);
+        }
     }
     let found = metadata::find_tag(
         &mut io,
@@ -224,7 +301,6 @@ pub fn grow<D: BlockDevice>(
         return Err(Error::Corrupt);
     }
     superblock.block_count = block_count;
-    let mut pcache = Cache::new(prog);
     let mut commit = Commit::append(&io, &pcache, &root, None)?;
     commit.attr(
         &mut io,

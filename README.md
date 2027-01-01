@@ -239,18 +239,24 @@ uncommitted allocations, using caller-provided caches. Serialize access.
 
 - `size` follows the metadata tail and committed CTZ chains like C
   `lfs_fs_size`, including repeated references but excluding orphan directory
-  references not on that list. Unlike C it rejects pending global state and
-  does not count externally held dirty or writing chains.
+  references not on that list. It applies pending moves but does not count
+  externally held dirty or writing chains.
 - `mkconsistent` performs the bounded move recovery and clean superblock
   upgrade above; it rejects orphan state and does not prove consistency.
-- `gc` supports only `config::DISABLED` compaction. It populates a caller-owned
-  lookahead using the supplied complete traversal, including any reserved
-  blocks. Other thresholds and pending recovery return `Unsupported`.
+- `gc` first repairs supported moves, then compacts qualifying metadata pairs
+  in place using C's threshold rules, and populates the caller-owned lookahead
+  using the supplied complete traversal, including reserved blocks.
 - `grow` accepts a device whose physical block count has already increased,
-  and publishes exactly that count when the root has enough erased append
-  space. It does not compact, relocate, upgrade, shrink, or recover. Discard
-  old allocation windows after growth. On a write or verification error,
-  discard caches and remount: either old or new geometry may be durable.
+  compacts the root in the same pair if needed, and publishes exactly that
+  count. It does not relocate, upgrade, shrink, or recover. Discard old
+  allocation windows after growth.
+
+GC and growth compaction require consistent, non-overlapping metadata pairs
+with supported v2.9 tags and no extension tags. Compaction rejects local
+MOVESTATE shares and does not split, relocate, or retry bad blocks. A failed
+operation can already have compacted earlier pairs or committed a write;
+discard caches and remount/recover before retrying. Growth may leave either
+the old or new geometry durable.
 
 `allocator::count_live_blocks` instead counts unique visits from a supplied
 traversal; it is not equivalent to C's size on multiply referenced blocks.

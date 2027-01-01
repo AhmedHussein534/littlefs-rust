@@ -413,14 +413,19 @@ impl<'a> Lookahead<'a> {
     where
         F: FnMut(&mut dyn FnMut(u32) -> Result<()>) -> Result<()>,
     {
+        self.validate(block_count)?;
+        if self.size < (self.bitmap.len() * 8) as u32 {
+            self.scan(&mut traverse)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, block_count: u32) -> Result<()> {
         if self.block_count != block_count {
             return Err(Error::InvalidConfig);
         }
         if self.failed {
             return Err(Error::Corrupt);
-        }
-        if self.size < (self.bitmap.len() * 8) as u32 {
-            self.scan(&mut traverse)?;
         }
         Ok(())
     }
