@@ -363,6 +363,40 @@ fn managed_reads_keep_cursor_and_count_live_blocks_without_writes() {
 }
 
 #[test]
+fn managed_configured_read_open_preserves_missing_attribute_buffer() {
+    use littlefs_rust::c_port::attributes::OpenAttribute;
+
+    let mut device = MemoryBlockDevice::from_bytes(CFG, include_bytes!("c_v2_9_3.img")).unwrap();
+    let before = device.as_bytes().to_vec();
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut mounted = lifecycle::mount_managed(
+        &mut device,
+        managed_options(),
+        &mut read,
+        &mut program,
+        &mut lookahead,
+    )
+    .unwrap();
+    let mut value = [9; 5];
+    let mut attrs = [OpenAttribute {
+        kind: 7,
+        buffer: &mut value,
+    }];
+    {
+        let mut file = mounted
+            .open_file_with_attributes(b"/dir/data", &mut attrs)
+            .unwrap();
+        let mut contents = [0; 6];
+        assert_eq!(file.read(&mut contents), Ok(6));
+        assert_eq!(&contents, b"oracle");
+    }
+    assert_eq!(value, [9; 5]);
+    assert_eq!(mounted.unmount().as_bytes(), before);
+}
+
+#[test]
 fn tracked_mount_registers_and_closes_serialized_read_handles() {
     use littlefs_rust::c_port::open_files::{FileSlot, ReservationSlot};
 
