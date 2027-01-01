@@ -1991,6 +1991,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         } else {
             file.position
         };
+        if file.flags.contains(super::file_handle::OpenFlags::APPEND) {
+            file.position = start;
+        }
         let len = u32::try_from(data.len()).map_err(|_| Error::FileTooLarge)?;
         let end = start
             .checked_add(len)
@@ -2062,8 +2065,14 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             Ok(())
         })();
         if let Err(error) = result {
-            file.retry_data = file.chain == prefix;
-            if file.retry_data {
+            // Completed append blocks are flushed and remain reserved.
+            let partial_append = file
+                .chain
+                .filter(|chain| start == old_size && chain.size > old_size);
+            file.retry_data = file.chain == prefix || partial_append.is_some();
+            if let Some(chain) = partial_append {
+                file.position = chain.size;
+            } else if file.retry_data {
                 file.chain = original;
                 file.inline = inline;
                 file.dirty = was_dirty;
@@ -2161,7 +2170,15 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let global = self.managed.mounted.global_state;
             let seed = self.managed.mounted.seed;
             let mut publishing = false;
+            let mut data_sync_failed = false;
             let result = self.with_write(|io, rcache, pcache, lookahead, registry| {
+                // with_write starts with an empty global program cache.
+                if chain.is_some() {
+                    if let Err(error) = io.sync(pcache, rcache, true) {
+                        data_sync_failed = true;
+                        return Err(error);
+                    }
+                }
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                 let compact = super::file::File::snapshot_requires_compaction(
@@ -2248,6 +2265,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 })
             });
             if let Err(error) = result {
+                if data_sync_failed {
+                    return Err(error);
+                }
                 file.retry_publish = publishing;
                 file.erred = true;
                 self.registry.poison();

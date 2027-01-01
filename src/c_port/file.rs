@@ -1039,7 +1039,8 @@ impl File {
     }
 
     /// Publish an independently buffered inline value or a flushed, reserved
-    /// CTZ chain. The caller must poison the transaction on any failure.
+    /// CTZ chain. The caller must sync CTZ data first and poison the metadata
+    /// transaction on any failure.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub(super) fn publish_snapshot<D: BlockDevice>(
         &self,
@@ -1065,7 +1066,6 @@ impl File {
             return Err(Error::Invalid);
         }
         Self::open(io, rcache, directory, self.global, self.id)?;
-        io.sync(pcache, rcache, true)?;
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
         let needed = Self::snapshot_commit_size(chain, inline.len(), attrs)?;
         let mut current = *directory;
