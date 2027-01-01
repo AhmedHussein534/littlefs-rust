@@ -1,7 +1,14 @@
 # Firmware integration boundary
 
-This is a standalone, experimental **read-only** adapter, not an integration
-into the production C or Rust firmware. No firmware or partition table is
+This is standalone, experimental crate support, not an integration into the
+production C or Rust firmware. `FlashPartition` provides checked, aligned
+read/program/erase/sync operations over a caller-implemented `FlashStorage`.
+It requires the HAL to enforce flash programming rules and report all I/O
+and durability failures. The partition start and each logical block must be
+aligned to each configured physical unit. It neither formats implicitly nor
+provides locking, encryption checks or hardware validation.
+
+The filesystem adapter is **read-only**. No firmware or partition table is
 changed. `firmware::ReadPartition` maps block reads to a byte-addressed
 `ReadStorage` with checked partition bounds and alignment; program and erase
 always return `Unsupported`. It works without allocation. `ReadFilesystem`
@@ -11,6 +18,13 @@ Each operation requires a caller-owned read buffer exactly the configured
 cache size; mount also requires a same-sized program buffer even though it does
 not program. Paths are littlefs byte paths (e.g. `/menshawy.mp3`), not the C
 VFS-prefixed path. Directory visitation includes `.` and `..`.
+
+`ReadFilesystem::space_blocks` reports C `lfs_fs_size`-style used blocks and
+the on-disk total; repeated references count repeatedly. It requires a stable
+image without external dirty handles. `mtime` reads the ESP VFS `'t'` attribute
+as an eight-byte little-endian signed value and rejects missing or differently
+sized values. This matches the 64-bit little-endian ESP `time_t` representation,
+not every C ABI. It does not update times, obtain a clock or implement nonce mode.
 
 The firmware must implement `ReadStorage` over its HAL, returning an error for
 failed or short reads and reporting stable capacity. It must discover and

@@ -29,6 +29,30 @@ No row claims exhaustive behavioral equivalence.
 | Errors, limits and config: `LFS_ERR_*`, `lfs_init`, `lfs_config` | **Different/partial:** `types::{CError,Error,Config}`, `c_port::config::Options` | All v2.9 error constants have Rust counterparts, but mapping does not establish operation-level equivalence; Rust-specific errors have no invented C codes. `lfs_init` asserts invalid parameters; `Options::resolve` returns `InvalidConfig` and additionally requires a nonzero physical block count, bounded lookahead and an aligned metadata limit of at least 128 bytes. `mount_with_block_count` and `mount_managed_with_block_count` accept a separate zero configured count to detect the filesystem count. They reject disks larger than the physical device. `block_cycles` is validated and explicit relocation-aware compaction/split wrappers honor the metadata revision trigger; automatic operation-level routing remains incomplete. `admin::gc` implements a guarded compaction threshold policy. |
 | Migration, optional C build modes: `lfs_migrate`, `LFS_MULTIVERSION`, `LFS_READONLY`, `LFS_NO_MALLOC`, `LFS_THREADSAFE` | **Partial/different** | `no-alloc` without `std` supports caller-buffered traversal and read-only namespace alongside `SliceBlockDevice`, caches, format and mount; a bare-metal example links and exercises these. `legacy` inspects v1 superblocks and raw metadata, resolves pending-move visibility, and reads CTZ file data with caller buffers; it does not follow split tails automatically or migrate. C `LFS_NO_MALLOC` instead reports `NOMEM` for missing buffers, while Rust APIs require buffers. Read-only device views are not C compile-time `LFS_READONLY`; disk v2.0/v2.1 support is not the complete `LFS_MULTIVERSION` mode. C `LFS_THREADSAFE` wraps public calls in configured lock/unlock callbacks. With `std`, `synchronized::Synchronized` serializes caller-defined complete operations, blocks reuse after any operation error until explicit successful recovery, and permanently rejects panic-poisoned state. Concurrent Rust writes are C-readable, and C reads interrupted writes after explicit recovery. It does not guard aliases, processes or callbacks outside that wrapper and is not C's lock/unlock callback ABI. No migration or complete C mode matrix. |
 
+### Recovery ambiguity boundaries
+
+The upstream `lfs_fs_deorphan` calls `lfs_fs_parent`, which finds the first
+overlapping directory reference; it does not prove that all matching parents
+identify the same pair. In the synthetic conflicting-parent case in
+`duplicate_half_orphan_parent_references_match_c_or_fail_closed`, C returns
+success and clears orphan state while `/src` remains a half-orphan. Such
+different parent pairs do not identify a unique repair target, so Rust rejects
+them before writing. Equal parent references, including reversed pair order,
+are unambiguous and are repaired with C interoperability and cut tests. This
+does not make directory hardlinks a supported namespace operation; relocation
+discovery still rejects duplicate parents globally.
+
+For a half-orphan whose replacement changes the complete chain's raw global
+state, upstream `lfs_fs_deorphan` switches the tail without recomputing its
+in-memory `gdisk`. The synthetic unbalanced-share case in
+`half_orphan_with_different_global_shares_is_guarded` shows C `mkconsistent`
+returning success while a remount retains the nonzero state
+`{tag: 0x00100000, pair: [15, 17]}`. The fixture does not establish that this
+state is reachable through valid operations. Without that provenance, neither
+preserving C's residual state nor inventing an XOR compensation proves safe
+interrupted recovery, so Rust refuses before writing. Dangling or overlapping
+references without a unique head are likewise rejected rather than guessed.
+
 `allocator::discover_relocation_topology` now reuses the bounded orphan
 validator to check the full v2.1 tail chain and directory references before
 discovering a hard-tail predecessor, co-located parent/soft-tail predecessor,
