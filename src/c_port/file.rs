@@ -309,6 +309,41 @@ impl File {
         )
     }
 
+    /// Create in an unsplit directory and apply the derived insertion fixup.
+    /// All safety restrictions of `create` remain in force.
+    pub fn create_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<(Directory, Self)>> {
+        validate_name(name, config.name_max)?;
+        if directory.split {
+            return Err(Error::Unsupported);
+        }
+        let lookup = metadata::lookup_name(io, rcache, directory, None, name)?;
+        if lookup.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let change = MetadataChange::Insert {
+            pair: directory.pair,
+            id: lookup.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            Self::create(
+                io, pcache, rcache, directory, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutation { value, change })
+    }
+
     /// Creates a file in the appropriate segment of a sorted hard-tail chain.
     ///
     /// `directory` must be the freshly fetched chain head, and `global` must be
@@ -366,6 +401,49 @@ impl File {
             },
             &mut allocate,
         )
+    }
+
+    /// Create in a chain and apply the selected segment's insertion fixup.
+    /// All safety restrictions of `create_in_chain` remain in force.
+    pub fn create_in_chain_tracked<D: BlockDevice>(
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        global: GlobalState,
+        name: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<(Directory, Self)>> {
+        validate_name(name, config.name_max)?;
+        global.require_no_pending_state()?;
+        let mut lookup_seed = seed;
+        let lookup = metadata::lookup_name_chain(
+            io,
+            rcache,
+            directory,
+            Some(global),
+            name,
+            config.disk_version,
+            &mut lookup_seed,
+        )?;
+        if lookup.entry_type.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let change = MetadataChange::Insert {
+            pair: lookup.directory.pair,
+            id: lookup.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            Self::create_in_chain(
+                io, pcache, rcache, directory, global, name, data, scratch, config, seed, allocate,
+            )
+        })?;
+        Ok(TrackedMutation { value, change })
     }
 
     /// Create in a chain, splitting the selected segment when compaction alone
@@ -867,6 +945,29 @@ impl File {
             allocate.failed();
         }
         result
+    }
+
+    /// Remove a file and apply the deletion fixup. Detached registry entries
+    /// retain their reservations; `remove`'s safety restrictions still apply.
+    pub fn remove_tracked<D: BlockDevice>(
+        self,
+        registry: &mut Registry<'_, '_>,
+        io: &mut BlockIo<'_, D>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        config: FileConfig,
+        seed: u32,
+        allocate: impl BlockAllocator<D>,
+    ) -> Result<TrackedMutation<Directory>> {
+        let change = MetadataChange::Remove {
+            pair: directory.pair,
+            id: self.id,
+        };
+        let value = registry.metadata_transaction(&[change], |_| {
+            self.remove(io, pcache, rcache, directory, config, seed, allocate)
+        })?;
+        Ok(TrackedMutation { value, change })
     }
 
     pub(super) fn rewrite<D: BlockDevice>(

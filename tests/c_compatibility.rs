@@ -4493,6 +4493,125 @@ fn assert_identity_equal(
 }
 
 #[test]
+fn tracked_file_splices_follow_unsplit_and_split_directories() {
+    use littlefs_rust::c_port::open_files::{
+        FileSlot, Identity, MetadataChange, Registry, ReservationSlot,
+    };
+    let image = oracle("write", Some("alpha"), &c_format(), b"first");
+    let image = oracle("write", Some("zulu"), &image, b"last");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut scratch = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut buffers = [[0; 128]; 2];
+    let mut registry = Registry::new(&mut slots, &mut reservations, 64, 1).unwrap();
+    let [zbuf, ybuf] = buffers.each_mut();
+    let zulu = registry
+        .register(
+            identity_for_path(&ns, &mut io, &mut rc, b"zulu"),
+            Cache::new(zbuf),
+        )
+        .unwrap();
+    let root = metadata::fetch(&mut io, &mut rc, [0, 1], FILE_CONFIG.disk_version, &mut 0).unwrap();
+    let created = File::create_tracked(
+        &mut registry,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &root,
+        b"charlie",
+        b"c",
+        &mut scratch,
+        FILE_CONFIG,
+        0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    assert!(matches!(created.change, MetadataChange::Insert { .. }));
+    assert_identity_equal(
+        registry.identity(zulu).unwrap().unwrap(),
+        identity_for_path(&ns, &mut io, &mut rc, b"zulu"),
+    );
+    let (root, _) = littlefs_rust::c_port::file::split_directory_tracked(
+        &mut registry,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &created.value.0,
+        GlobalState::default(),
+        2,
+        [32, 33],
+        FILE_CONFIG,
+        0,
+    )
+    .unwrap()
+    .value;
+    let created = File::create_in_chain_tracked(
+        &mut registry,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &root,
+        GlobalState::default(),
+        b"yankee",
+        b"y",
+        &mut scratch,
+        FILE_CONFIG,
+        0,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    assert!(matches!(created.change, MetadataChange::Insert { .. }));
+    assert_identity_equal(
+        registry.identity(zulu).unwrap().unwrap(),
+        identity_for_path(&ns, &mut io, &mut rc, b"zulu"),
+    );
+    let (tail, file) = created.value;
+    let yankee = registry
+        .register(
+            Identity {
+                pair: tail.pair,
+                id: file.id(),
+            },
+            Cache::new(ybuf),
+        )
+        .unwrap();
+    let removed = file
+        .remove_tracked(
+            &mut registry,
+            &mut io,
+            &mut pc,
+            &mut rc,
+            &tail,
+            FILE_CONFIG,
+            0,
+            || Err(Error::NoSpace),
+        )
+        .unwrap();
+    assert!(matches!(removed.change, MetadataChange::Remove { .. }));
+    assert_eq!(registry.identity(yankee), Ok(None));
+    assert_identity_equal(
+        registry.identity(zulu).unwrap().unwrap(),
+        identity_for_path(&ns, &mut io, &mut rc, b"zulu"),
+    );
+    drop(io);
+    assert_eq!(
+        oracle("read", Some("zulu"), device.as_bytes(), &[]),
+        b"last"
+    );
+}
+
+#[test]
 fn tracked_namespace_mutations_derive_cross_pair_replacement_fixups() {
     use littlefs_rust::c_port::open_files::{FileSlot, MetadataChange, Registry, ReservationSlot};
     let image = oracle("mkdir", Some("src"), &c_format(), &[]);

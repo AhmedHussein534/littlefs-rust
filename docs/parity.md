@@ -84,8 +84,8 @@ handles or mounted writes. Publication and remount acknowledgments are caller
 obligations, not verified by the registry. `metadata_transaction` applies
 ordered insert, remove, split, relocation and rename identity changes to every
 registered file and poisons on callback error or unwind. Tracked namespace
-create/mkdir/remove/rename, split-on-create, and explicit split/relocation APIs
-derive and return these changes automatically; other APIs still require caller-supplied plans. It
+create/mkdir/remove/rename, direct file create/remove, split-on-create, and
+explicit split/relocation APIs derive and return these changes automatically; other APIs still require caller-supplied plans. It
 preflights identity overflow and ambiguous pair overlaps, but does not manage
 directory handles, relax existing mutation or inline-cache restrictions,
 authorize mounted writes, or replace C's mlist semantics.

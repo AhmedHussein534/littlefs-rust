@@ -117,8 +117,9 @@ admin and recovery APIs do not expose this setting and currently disable it.
 
 `open_files::Registry::metadata_transaction` applies ordered identity changes
 and poisons on callback failure or panic. The `mutation` tracked create, mkdir,
-remove and rename APIs, tracked split-on-create, and tracked explicit
-split/relocation APIs derive and return their changes, including cross-pair rename. Other operations
+remove and rename APIs, tracked direct file create/remove, split-on-create, and
+explicit split/relocation APIs derive and return their changes, including
+cross-pair rename. Other operations
 still require caller-supplied plans. These APIs do not relax existing handle,
 inline-cache, allocation or serialization restrictions.
 
