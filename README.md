@@ -69,7 +69,7 @@ including zero shares, and does not process global-state deltas.
 
 Automatic splitting during a mutation, C's split-size policy, dropping empty
 segments, directory removal, replacement or cross-pair rename, metadata
-relocation, and firmware integration are not yet part of this crate. Mount does not perform
+relocation, and production firmware integration are not yet part of this crate. Mount does not perform
 orphan or move recovery or upgrade older superblocks. A separate bounded
 move-recovery primitive is described below. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
@@ -241,6 +241,11 @@ The low-level API is exposed from `littlefs_rust::c_port`. Applications provide
 their own block device, read/program caches, geometry, and allocation policy.
 `Config`, `BlockDevice`, `MemoryBlockDevice`, and `Error` are re-exported at the
 crate root (the memory device requires allocation).
+
+For a bounded read-only firmware adapter, including its limitations and the
+specific Muezzin/C integration blockers, see
+[docs/firmware-integration.md](docs/firmware-integration.md). It is not wired
+into either firmware and must not be used as a writable mount.
 
 ## Resource configuration
 
