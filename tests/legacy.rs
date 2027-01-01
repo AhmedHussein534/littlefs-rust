@@ -934,10 +934,19 @@ mod migration_tests {
     #[test]
     fn c_migration_bad_block_observations() {
         let input = many_fixture();
-        for (command, succeeds) in [("bad-erase-12", false), ("bad-program-12", false),
-            ("bad-erase-14", true), ("bad-program-14", true)] {
+        for (command, succeeds) in [
+            ("bad-erase-12", false),
+            ("bad-program-12", false),
+            ("bad-erase-14", true),
+            ("bad-program-14", true),
+        ] {
             if let Some(output) = oracle_result(&input, command) {
-                assert_eq!(output.status.success(), succeeds, "{command}: {}", String::from_utf8_lossy(&output.stderr));
+                assert_eq!(
+                    output.status.success(),
+                    succeeds,
+                    "{command}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 if succeeds {
                     let mut image = output.stdout;
                     verify_many(&mut image);
