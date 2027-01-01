@@ -205,6 +205,7 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
             name_max: limits.name_max,
             inline_max: 0,
             metadata_max: None,
+            block_cycles: -1,
         };
         let mut pair = [0, 1];
         while pair != [LFS_NULL; 2] {
@@ -292,6 +293,7 @@ pub fn grow<D: BlockDevice>(
                 name_max: limits.name_max,
                 inline_max: 0,
                 metadata_max: None,
+                block_cycles: -1,
             },
             seed,
         )?;

@@ -91,6 +91,13 @@ The new half is committed before the predecessor is changed; after any error
 discard caches and remount before reclaiming blocks. It does not update parent
 references, track handles, retry bad blocks, or perform wear leveling.
 
+`FileConfig::block_cycles` supplies the littlefs metadata wear interval;
+`metadata_relocation_due` reports the v2.9 revision trigger (excluding the
+fixed superblock pair). Same-pair compaction and split fail with `Unsupported`
+when relocation is due; automatic reference-safe relocation is not implemented.
+Negative intervals disable the trigger and zero is invalid. The lifecycle-only
+admin and recovery APIs do not expose this setting and currently disable it.
+
 Path mutations require a complete normalized zero global state, serialized
 access and discarded handles after mutation. File creation and rename select
 existing sorted segments but never automatically split; removal and cross-pair

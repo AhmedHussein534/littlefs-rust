@@ -29,6 +29,7 @@ const FC: FileConfig = FileConfig {
     name_max: 255,
     inline_max: 64,
     metadata_max: None,
+    block_cycles: -1,
 };
 
 fn setup() -> (MemoryBlockDevice, Namespace) {
