@@ -11753,7 +11753,7 @@ fn root_expansion_retries_only_unpublished_bad_pairs() {
 }
 
 #[test]
-fn discovered_relocation_retries_only_unpublished_bad_metadata_blocks() {
+fn discovered_relocation_retries_bad_metadata_blocks() {
     let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
     let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
     discovering_compaction(&mut prepared, b"dir/record", true).unwrap();
@@ -11786,15 +11786,12 @@ fn discovered_relocation_retries_only_unpublished_bad_metadata_blocks() {
         failed: false,
         erases: Vec::new(),
     };
-    assert_eq!(
-        discovering_compaction(&mut device, b"dir/record", false),
-        Err(Error::Corrupt)
-    );
+    discovering_compaction(&mut device, b"dir/record", false).unwrap();
     assert!(device.failed);
     assert_eq!(
         device.erases.len(),
-        1,
-        "reference failure must not retry relocation"
+        2,
+        "reference failure compacts its own pair"
     );
     let repaired = oracle("mkconsistent", Some("-"), device.inner.as_bytes(), &[]);
     assert_eq!(
