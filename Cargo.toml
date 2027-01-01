@@ -14,6 +14,11 @@ std = []
 no-alloc = []
 c-oracle = ["std"]
 
+# Optimized tests run the C compatibility suite about twice as fast.
+[profile.test]
+opt-level = 2
+debug = "line-tables-only"
+
 [lib]
 name = "littlefs_rust"
 path = "src/lib.rs"

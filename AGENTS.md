@@ -32,6 +32,17 @@ loses little.
 
 ## Validation
 
+Running tests costs far more than compiling them; the C compatibility suite
+takes over a minute. While developing:
+
+- Use `cargo check --all-features` for compile errors.
+- Run only the tests you're working on, for example
+  `cargo test --all-features --test c_compatibility <name filter>`.
+- Run the full list below once, right before integrating. Other agents share
+  the machine.
+- Keep each worktree's own `target`; a shared one makes agents wait on Cargo's
+  lock, and there are no dependencies to reuse.
+
 Run all of these before integrating, and again on main after merging:
 
 ```powershell
