@@ -292,6 +292,74 @@ fn mounted_writer_syncs_after_tracked_split_and_relocation() {
     );
 }
 
+#[test]
+fn mounted_write_failure_poisons_registry_and_blocks_unmount() {
+    let original = vec![0x34; 400];
+    let image = c_write(&c_format(), &original);
+    let mut device = RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut: Some(0),
+        operations: 0,
+        torn: false,
+    };
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [FileSlot::empty()];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        114,
+    )
+    .unwrap();
+    let mut cache = [0; 128];
+    let mut data = [0; 512];
+    let mut file = mounted
+        .open_buffered_file(b"/record", OpenFlags::RDWR, &mut data, &mut cache, &mut [])
+        .unwrap();
+    file.write(b"changed").unwrap();
+    let mut reserved = [0; 8];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    assert_eq!(
+        mounted.sync_buffered_file::<2>(
+            &mut file,
+            &mut [0; 128],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs
+            }
+        ),
+        Err(Error::Io)
+    );
+    assert_eq!(mounted.open_file_count(), Err(Error::Unsupported));
+    let mounted = mounted
+        .try_unmount()
+        .err()
+        .expect("poisoned mount cannot unmount");
+    drop(mounted);
+    assert_eq!(c_read(device.device.as_bytes()), original);
+}
+
 fn c_format() -> Vec<u8> {
     let image = oracle("format", None, &[], &[]);
     assert_eq!(image.len(), CONFIG.block_size * CONFIG.block_count);
