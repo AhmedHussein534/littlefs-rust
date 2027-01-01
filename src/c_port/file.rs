@@ -406,38 +406,46 @@ impl File {
         seed: u32,
         mut allocate: impl BlockAllocator<D>,
     ) -> Result<Directory> {
-        Self::open(io, rcache, directory, self.global, self.id)?;
-        let metadata_limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-        let mut current_directory = *directory;
-        if !current_directory.erased
-            || metadata_capacity(
-                metadata_limit,
-                current_directory.offset,
-                config.disk_version,
-            ) < 4
-        {
-            current_directory = compact_directory(
+        allocate.begin()?;
+        let result = (|| {
+            Self::open(io, rcache, directory, self.global, self.id)?;
+            let metadata_limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+            let mut current_directory = *directory;
+            if !current_directory.erased
+                || metadata_capacity(
+                    metadata_limit,
+                    current_directory.offset,
+                    config.disk_version,
+                ) < 4
+            {
+                current_directory = compact_directory(
+                    io,
+                    pcache,
+                    rcache,
+                    &current_directory,
+                    self.global,
+                    config,
+                    seed,
+                )?;
+            }
+            let mut commit = Commit::append(io, pcache, &current_directory, config.metadata_max)?;
+            commit.attr(
                 io,
                 pcache,
                 rcache,
-                &current_directory,
-                self.global,
-                config,
-                seed,
+                Tag::new(LFS_TYPE_DELETE, self.id, 0x3ff).0,
+                Source::Memory(&[]),
             )?;
+            commit.finish(io, pcache, rcache, config.disk_version)?;
+            let updated =
+                refresh_directory(io, rcache, &current_directory, config.disk_version, seed)?;
+            allocate.committed();
+            Ok(updated)
+        })();
+        if result.is_err() {
+            allocate.failed();
         }
-        let mut commit = Commit::append(io, pcache, &current_directory, config.metadata_max)?;
-        commit.attr(
-            io,
-            pcache,
-            rcache,
-            Tag::new(LFS_TYPE_DELETE, self.id, 0x3ff).0,
-            Source::Memory(&[]),
-        )?;
-        commit.finish(io, pcache, rcache, config.disk_version)?;
-        let updated = refresh_directory(io, rcache, &current_directory, config.disk_version, seed)?;
-        allocate.committed();
-        Ok(updated)
+        result
     }
 
     fn rewrite<D: BlockDevice>(
@@ -473,6 +481,43 @@ impl File {
 }
 
 fn publish<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    id: u16,
+    create_name: Option<&[u8]>,
+    size: usize,
+    scratch: &mut [u8],
+    config: FileConfig,
+    seed: u32,
+    global: Option<GlobalState>,
+    read_data: impl FnMut(&mut BlockIo<'_, D>, &mut Cache<'_>, usize, &mut [u8]) -> Result<()>,
+    allocate: &mut impl BlockAllocator<D>,
+) -> Result<(Directory, File)> {
+    allocate.begin()?;
+    let result = publish_inner(
+        io,
+        pcache,
+        rcache,
+        directory,
+        id,
+        create_name,
+        size,
+        scratch,
+        config,
+        seed,
+        global,
+        read_data,
+        allocate,
+    );
+    if result.is_err() {
+        allocate.failed();
+    }
+    result
+}
+
+fn publish_inner<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
     rcache: &mut Cache<'_>,
@@ -895,10 +940,9 @@ mod tests {
     use super::*;
     use crate::{
         MemoryBlockDevice,
-        c_port::allocator::{Lookahead, LookaheadAllocator},
+        c_port::allocator::{BlockTraversal, FilesystemTraversal, Lookahead, LookaheadAllocator},
         types::Config as DeviceConfig,
     };
-    use core::cell::Cell;
 
     fn empty_root_image(cfg: DeviceConfig) -> alloc::vec::Vec<u8> {
         let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
@@ -1179,18 +1223,6 @@ mod tests {
         let mut lookahead_bitmap = [0; 1];
         let mut lookahead =
             Lookahead::new(cfg.block_count as u32, seed, &mut lookahead_bitmap).unwrap();
-        let current_file = Cell::new(None);
-        let mut traversal = |io: &mut BlockIo<'_, MemoryBlockDevice>,
-                             rcache: &mut Cache<'_>,
-                             directory: &Directory,
-                             visit: &mut dyn FnMut(u32) -> Result<()>| {
-            visit(directory.pair[0])?;
-            visit(directory.pair[1])?;
-            if let Some((head, size)) = current_file.get() {
-                ctz::traverse(io, None, rcache, head, size, |block| visit(block))?;
-            }
-            Ok(())
-        };
         let config = FileConfig {
             inline_max: 16,
             ..file_config()
@@ -1206,15 +1238,13 @@ mod tests {
             &mut scratch,
             config,
             seed,
-            LookaheadAllocator::new(&mut lookahead, &mut traversal),
+            LookaheadAllocator::new(
+                &mut lookahead,
+                FilesystemTraversal::new(config.disk_version),
+            ),
         )
         .unwrap();
         directory = updated;
-        let Storage::Ctz { head } = file.storage else {
-            panic!("large file should use CTZ storage");
-        };
-        current_file.set(Some((head, file.size())));
-
         for byte in [0x42, 0x53, 0x64, 0x75] {
             let (updated, updated_file) = file
                 .replace(
@@ -1226,15 +1256,14 @@ mod tests {
                     &mut scratch,
                     config,
                     seed,
-                    LookaheadAllocator::new(&mut lookahead, &mut traversal),
+                    LookaheadAllocator::new(
+                        &mut lookahead,
+                        FilesystemTraversal::new(config.disk_version),
+                    ),
                 )
                 .unwrap();
             directory = updated;
             file = updated_file;
-            let Storage::Ctz { head } = file.storage else {
-                panic!("large file should use CTZ storage");
-            };
-            current_file.set(Some((head, file.size())));
         }
 
         let mut readback = [0; 1000];
@@ -1253,10 +1282,12 @@ mod tests {
                 &directory,
                 config,
                 seed,
-                LookaheadAllocator::new(&mut lookahead, &mut traversal),
+                LookaheadAllocator::new(
+                    &mut lookahead,
+                    FilesystemTraversal::new(config.disk_version),
+                ),
             )
             .unwrap();
-        current_file.set(None);
         let (_, recreated) = File::create(
             &mut io,
             &mut pcache,
@@ -1267,10 +1298,87 @@ mod tests {
             &mut scratch,
             config,
             seed,
-            LookaheadAllocator::new(&mut lookahead, &mut traversal),
+            LookaheadAllocator::new(
+                &mut lookahead,
+                FilesystemTraversal::new(config.disk_version),
+            ),
         )
         .unwrap();
         assert_eq!(recreated.size(), 1000);
+    }
+
+    #[test]
+    fn failed_write_requires_abandoning_allocator_transaction() {
+        let cfg = DeviceConfig {
+            block_size: 512,
+            block_count: 4,
+        };
+        let image = empty_root_image(cfg);
+        let mut device = MemoryBlockDevice::from_bytes(cfg, &image).unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut scratch = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        let mut directory =
+            metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        directory.erased = true;
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(4, 0, &mut bitmap).unwrap();
+        let config = FileConfig {
+            inline_max: 0,
+            ..file_config()
+        };
+        let result = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"large",
+            &[3; 1500],
+            &mut scratch,
+            config,
+            0,
+            LookaheadAllocator::new(
+                &mut lookahead,
+                FilesystemTraversal::new(config.disk_version),
+            ),
+        );
+        assert_eq!(result, Err(Error::NoSpace));
+        assert_eq!(lookahead.allocate(|_| Ok(())), Err(Error::Corrupt));
+        pcache.zero();
+        rcache.drop_contents();
+        let inline = File::create(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            &directory,
+            b"small",
+            b"a",
+            &mut scratch,
+            file_config(),
+            0,
+            LookaheadAllocator::new(
+                &mut lookahead,
+                FilesystemTraversal::new(config.disk_version),
+            ),
+        );
+        assert_eq!(inline, Err(Error::Corrupt));
+        assert_eq!(lookahead.allocate(|_| Ok(())), Err(Error::Corrupt));
+        lookahead.drop_window();
+        assert!(
+            lookahead
+                .allocate(|visit| {
+                    FilesystemTraversal::new(config.disk_version).traverse(
+                        &mut io,
+                        &mut rcache,
+                        &directory,
+                        visit,
+                    )
+                })
+                .is_ok()
+        );
     }
 
     #[test]

@@ -12,13 +12,43 @@ default `std` feature also provides a file-backed block device.
 
 - Synchronous `BlockDevice` API with memory and optional file-backed devices.
 - Metadata commit encoding, metadata lookup, and CTZ traversal.
-- Caller-owned caches and geometry, plus lookahead allocation primitives.
+- Caller-owned caches and geometry, filesystem live-block traversal, and
+  lookahead allocation primitives.
 - File open, read, create, replace, append, write-at, truncate, and remove.
 - Same-pair metadata compaction for supported file mutations.
 
-Directory splitting, relocation/bad-block recovery, filesystem-wide live-block
-traversal, path namespace support, and firmware integration are not yet part of
-this crate.
+Creating/splitting directories, relocation/bad-block recovery, mounting and
+orphan recovery, path namespace support, and firmware integration are not yet
+part of this crate.
+
+## Traversal and allocation
+
+`c_port::allocator::FilesystemTraversal` walks the superblock pair `[0, 1]`,
+metadata tails (including split segments), the supplied directory, directory
+references, and committed CTZ chains. It follows orphaned references without
+applying synthetic moves. It uses fallible `alloc` storage; `no_std + alloc`
+remains supported. Cyclic tails, malformed references, and overlapping
+nonidentical metadata pairs fail closed. Half-orphan relocation states that
+share a block between pairs therefore require external recovery.
+
+Pass the traversal to `LookaheadAllocator` for file mutations. Set its
+`in_flight` slice to every externally held dirty or writing `InFlightChain`,
+including its program cache where needed, and `reserved` to allocated blocks
+not yet represented by a chain. The built-in file writer protects its own
+in-flight allocations with the lookahead checkpoint until publication. Do not
+change the filesystem or the supplied live set outside the allocator transaction
+or checkpoint before every allocation is discoverable by traversal. The caller
+must serialize access and provide a valid mounted littlefs v2 state; this is
+not a mount, recovery, or corruption-repair implementation.
+
+Successful file mutations refresh metadata before checkpointing and invalidate
+the old lookahead window, allowing replaced or removed blocks to be reclaimed.
+After a failed file mutation or traversal, the lookahead allocator is poisoned:
+discard caches, abandon in-flight allocations, remount/recover the filesystem,
+and only then call `Lookahead::drop_window` or create a new allocator.
+Custom `BlockAllocator` and `BlockTraversal` implementations must provide the
+same safety guarantees. Full C v2.9 parity for open-file tracking, relocation,
+orphan recovery, and bad-block retries is not implemented.
 
 ## Use
 

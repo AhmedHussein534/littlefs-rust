@@ -6,11 +6,16 @@
 
 //! Bounded littlefs lookahead allocation using caller-owned bitmap storage.
 
-use super::{BlockIo, Cache, metadata::Directory};
+use super::{
+    BlockIo, Cache, ctz,
+    metadata::{self, Directory, Query},
+};
 use crate::{
     block_device::BlockDevice,
+    format::{LFS_NULL, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIRSTRUCT, LFS_TYPE_INLINESTRUCT, Tag},
     types::{Error, Result},
 };
+use alloc::vec::Vec;
 use core::cmp::min;
 
 /// Supplies fresh blocks to a file mutation.
@@ -19,6 +24,11 @@ use core::cmp::min;
 /// filesystem. Failed mutations require abandoning the allocator transaction
 /// and remounting before reuse.
 pub trait BlockAllocator<D: BlockDevice> {
+    /// Validates that a mutation may begin.
+    fn begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     fn allocate(
         &mut self,
         io: &mut BlockIo<'_, D>,
@@ -28,6 +38,9 @@ pub trait BlockAllocator<D: BlockDevice> {
 
     /// Called only after the new metadata state has been fetched successfully.
     fn committed(&mut self) {}
+
+    /// Called after a mutation fails, when publication may be uncertain.
+    fn failed(&mut self) {}
 }
 
 impl<D, F> BlockAllocator<D> for F
@@ -81,6 +94,156 @@ where
     }
 }
 
+/// An unpublished CTZ chain. Supply its program cache when it contains
+/// unflushed pointers. Separate newly allocated blocks not yet in a chain must
+/// be supplied in `FilesystemTraversal::reserved`.
+pub struct InFlightChain<'a> {
+    pub head: u32,
+    pub size: u32,
+    pub pcache: Option<&'a Cache<'a>>,
+}
+
+/// Conservative filesystem traversal starting at the littlefs superblock pair.
+///
+/// Both the global tail list (including split segments) and directory
+/// references are followed, including orphaned pairs. Synthetic moves are not
+/// applied, so old entries can remain reserved until recovery completes.
+/// Callers must supply every externally held dirty/writing chain and reserved
+/// block, and must not mutate the filesystem outside the allocator transaction.
+/// The traversal uses fallible `alloc` storage proportional to metadata pairs.
+pub struct FilesystemTraversal<'a> {
+    pub disk_version: u32,
+    pub in_flight: &'a [InFlightChain<'a>],
+    pub reserved: &'a [u32],
+}
+
+impl FilesystemTraversal<'_> {
+    pub fn new(disk_version: u32) -> Self {
+        Self {
+            disk_version,
+            in_flight: &[],
+            reserved: &[],
+        }
+    }
+}
+
+struct PairNode {
+    pair: [u32; 2],
+    tail: Option<usize>,
+}
+
+fn queue_pair(nodes: &mut Vec<PairNode>, pair: [u32; 2], count: usize) -> Result<usize> {
+    if pair[0] == pair[1] || pair.iter().any(|&block| block as usize >= count) {
+        return Err(Error::Corrupt);
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        let overlap = pair.iter().any(|block| node.pair.contains(block));
+        if overlap {
+            return if node.pair.contains(&pair[0]) && node.pair.contains(&pair[1]) {
+                Ok(index)
+            } else {
+                Err(Error::Corrupt)
+            };
+        }
+    }
+    nodes.try_reserve(1).map_err(|_| Error::NoSpace)?;
+    nodes.push(PairNode { pair, tail: None });
+    Ok(nodes.len() - 1)
+}
+
+impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
+    fn traverse(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        visit: &mut dyn FnMut(u32) -> Result<()>,
+    ) -> Result<()> {
+        let count = io.device.config().block_count;
+        let mut nodes = Vec::new();
+        queue_pair(&mut nodes, [0, 1], count)?;
+        queue_pair(&mut nodes, directory.pair, count)?;
+        let mut index = 0;
+        while index < nodes.len() {
+            let pair = nodes[index].pair;
+            visit(pair[0])?;
+            visit(pair[1])?;
+            let dir = metadata::fetch(io, rcache, pair, self.disk_version, &mut 0)?;
+            if dir.count > 0x3ff {
+                return Err(Error::Corrupt);
+            }
+            if dir.tail != [LFS_NULL; 2] {
+                let tail = queue_pair(&mut nodes, dir.tail, count)?;
+                nodes[index].tail = Some(tail);
+            } else if dir.split {
+                return Err(Error::Corrupt);
+            }
+            for id in 0..dir.count {
+                let query = Query {
+                    mask: (0x700 << 20) | (0x3ff << 10),
+                    tag: Tag::new(LFS_TYPE_DIRSTRUCT, id, 0).0,
+                    offset: 0,
+                };
+                let found = match metadata::find_tag(io, rcache, &dir, None, query) {
+                    Ok(found) => found,
+                    Err(Error::NotFound) => continue,
+                    Err(error) => return Err(error),
+                };
+                match Tag(found.tag).type3() {
+                    LFS_TYPE_INLINESTRUCT => {}
+                    LFS_TYPE_CTZSTRUCT | LFS_TYPE_DIRSTRUCT => {
+                        if found.size != 8 {
+                            return Err(Error::Corrupt);
+                        }
+                        let mut payload = [0; 8];
+                        io.read(None, rcache, 8, found.block, found.offset, &mut payload)?;
+                        let first = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                        let second = u32::from_le_bytes(payload[4..].try_into().unwrap());
+                        if Tag(found.tag).type3() == LFS_TYPE_CTZSTRUCT {
+                            ctz::traverse(io, None, rcache, first, second, &mut *visit)?;
+                        } else {
+                            queue_pair(&mut nodes, [first, second], count)?;
+                        }
+                    }
+                    _ => return Err(Error::Unsupported),
+                }
+            }
+            index += 1;
+        }
+        // A tail loop is corruption, even when directory references legitimately
+        // converge on a pair already visited through the global list.
+        for start in 0..nodes.len() {
+            let mut cursor = Some(start);
+            for _ in 0..nodes.len() {
+                cursor = cursor.and_then(|i| nodes[i].tail);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if cursor.is_some() {
+                return Err(Error::Corrupt);
+            }
+        }
+        for chain in self.in_flight {
+            ctz::traverse(
+                io,
+                chain.pcache,
+                rcache,
+                chain.head,
+                chain.size,
+                &mut *visit,
+            )?;
+        }
+        for &block in self.reserved {
+            if block as usize >= count {
+                return Err(Error::Corrupt);
+            }
+            visit(block)?;
+        }
+        Ok(())
+    }
+}
+
 /// Lookahead allocator connected to a caller's live-block traversal.
 pub struct LookaheadAllocator<'a, 'bitmap, T> {
     lookahead: &'a mut Lookahead<'bitmap>,
@@ -101,6 +264,14 @@ where
     D: BlockDevice,
     T: BlockTraversal<D>,
 {
+    fn begin(&mut self) -> Result<()> {
+        if self.lookahead.failed {
+            Err(Error::Corrupt)
+        } else {
+            Ok(())
+        }
+    }
+
     fn allocate(
         &mut self,
         io: &mut BlockIo<'_, D>,
@@ -112,7 +283,13 @@ where
     }
 
     fn committed(&mut self) {
-        self.lookahead.drop_window();
+        if !self.lookahead.failed {
+            self.lookahead.drop_window();
+        }
+    }
+
+    fn failed(&mut self) {
+        self.lookahead.failed = true;
     }
 }
 
@@ -123,6 +300,7 @@ pub struct Lookahead<'a> {
     size: u32,
     next: u32,
     checkpoint: u32,
+    failed: bool,
 }
 
 impl<'a> Lookahead<'a> {
@@ -137,10 +315,12 @@ impl<'a> Lookahead<'a> {
             size: 0,
             next: 0,
             checkpoint: block_count,
+            failed: false,
         })
     }
 
     /// Marks all allocations since the previous checkpoint as committed.
+    /// All in-flight blocks must already be discoverable by traversal.
     pub fn checkpoint(&mut self) {
         self.checkpoint = self.block_count;
     }
@@ -150,17 +330,21 @@ impl<'a> Lookahead<'a> {
         self.size = 0;
         self.next = 0;
         self.checkpoint();
+        self.failed = false;
     }
 
     /// Allocates a block using a traversal of all currently reachable blocks.
     ///
     /// `traverse` must call its visitor for every block that is in use, including
-    /// pending orphans where applicable. A traversal error drops the lookahead
-    /// window; the caller must abandon the current allocation transaction.
+    /// pending orphans where applicable. A traversal error poisons the allocator;
+    /// abandon the transaction and explicitly drop the window before reuse.
     pub fn allocate<F>(&mut self, mut traverse: F) -> Result<u32>
     where
         F: FnMut(&mut dyn FnMut(u32) -> Result<()>) -> Result<()>,
     {
+        if self.failed {
+            return Err(Error::Corrupt);
+        }
         loop {
             while self.next < self.size {
                 let bit = self.next;
@@ -216,6 +400,7 @@ impl<'a> Lookahead<'a> {
         });
         if let Err(error) = result {
             self.drop_window();
+            self.failed = true;
             return Err(error);
         }
         Ok(())
@@ -225,6 +410,52 @@ impl<'a> Lookahead<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        block_device::MemoryBlockDevice,
+        c_port::{
+            Geometry,
+            commit::{Commit, Source},
+        },
+        format::{LFS_TYPE_DIR, LFS_TYPE_HARDTAIL, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL},
+        types::Config,
+    };
+
+    fn geometry() -> Geometry {
+        Geometry {
+            read_size: 16,
+            prog_size: 16,
+            cache_size: 128,
+        }
+    }
+
+    fn pair_bytes(pair: [u32; 2]) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&pair[0].to_le_bytes());
+        bytes[4..].copy_from_slice(&pair[1].to_le_bytes());
+        bytes
+    }
+
+    fn write_metadata(
+        io: &mut BlockIo<'_, MemoryBlockDevice>,
+        pcache: &mut Cache<'_>,
+        rcache: &mut Cache<'_>,
+        block: u32,
+        attrs: &[(u16, u16, &[u8])],
+    ) {
+        let mut commit = Commit::new_block(io, pcache, rcache, block, 0, None).unwrap();
+        for &(kind, id, data) in attrs {
+            commit
+                .attr(
+                    io,
+                    pcache,
+                    rcache,
+                    Tag::new(kind, id, data.len() as u16).0,
+                    Source::Memory(data),
+                )
+                .unwrap();
+        }
+        commit.finish(io, pcache, rcache, 0x0002_0001).unwrap();
+    }
 
     fn traverse(used: &[u32], visit: &mut dyn FnMut(u32) -> Result<()>) -> Result<()> {
         for &block in used {
@@ -267,6 +498,11 @@ mod tests {
             }),
             Err(Error::Io)
         );
+        assert_eq!(
+            lookahead.allocate(|visit| traverse(&[1], visit)),
+            Err(Error::Corrupt)
+        );
+        lookahead.drop_window();
         assert_eq!(lookahead.allocate(|visit| traverse(&[1], visit)), Ok(0));
     }
 
@@ -275,6 +511,167 @@ mod tests {
         let mut bitmap = [0; 1];
         let mut lookahead = Lookahead::new(8, 0, &mut bitmap).unwrap();
         assert_eq!(lookahead.allocate(|visit| visit(8)), Err(Error::Corrupt));
+        lookahead.drop_window();
         assert_eq!(lookahead.allocate(|visit| traverse(&[0], visit)), Ok(1));
+    }
+
+    #[test]
+    fn walks_split_tail_orphan_children_and_inflight_chains() {
+        let cfg = Config {
+            block_size: 512,
+            block_count: 16,
+        };
+        let mut device = MemoryBlockDevice::new_erased(cfg).unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+
+        write_metadata(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            0,
+            &[
+                (LFS_TYPE_DIR, 0, b"child"),
+                (LFS_TYPE_DIRSTRUCT, 0, &pair_bytes([4, 5])),
+                (LFS_TYPE_HARDTAIL, 0x3ff, &pair_bytes([2, 3])),
+            ],
+        );
+        write_metadata(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            2,
+            &[
+                (LFS_TYPE_REG, 0, b"split-file"),
+                (LFS_TYPE_CTZSTRUCT, 0, &pair_bytes([10, 4])),
+            ],
+        );
+        write_metadata(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            4,
+            &[
+                (LFS_TYPE_DIR, 0, b"orphan-child"),
+                (LFS_TYPE_DIRSTRUCT, 0, &pair_bytes([6, 7])),
+                (LFS_TYPE_REG, 1, b"file"),
+                (LFS_TYPE_CTZSTRUCT, 1, &pair_bytes([9, 600])),
+            ],
+        );
+        write_metadata(&mut io, &mut pcache, &mut rcache, 6, &[]);
+        io.prog(&mut pcache, &mut rcache, false, 9, 0, &8u32.to_le_bytes())
+            .unwrap();
+        io.sync(&mut pcache, &mut rcache, false).unwrap();
+        // The pointer exists only in the dirty program cache.
+        io.prog(&mut pcache, &mut rcache, false, 11, 0, &12u32.to_le_bytes())
+            .unwrap();
+        let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+        let chains = [InFlightChain {
+            head: 11,
+            size: 600,
+            pcache: Some(&pcache),
+        }];
+        let mut traversal = FilesystemTraversal {
+            disk_version: 0x0002_0001,
+            in_flight: &chains,
+            reserved: &[13],
+        };
+        let mut blocks = Vec::new();
+        traversal
+            .traverse(&mut io, &mut rcache, &dir, &mut |block| {
+                blocks.push(block);
+                Ok(())
+            })
+            .unwrap();
+        blocks.sort_unstable();
+        assert_eq!(blocks, (0..14).collect::<Vec<_>>());
+
+        let mut bitmap = [0; 1];
+        let mut lookahead = Lookahead::new(16, 0, &mut bitmap).unwrap();
+        let mut allocator = LookaheadAllocator::new(&mut lookahead, traversal);
+        assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(14));
+        assert_eq!(allocator.allocate(&mut io, &mut rcache, &dir), Ok(15));
+        assert_eq!(
+            allocator.allocate(&mut io, &mut rcache, &dir),
+            Err(Error::NoSpace)
+        );
+    }
+
+    #[test]
+    fn rejects_tail_cycles_and_overlapping_pairs() {
+        for target in [[0, 1], [1, 4]] {
+            let mut device = MemoryBlockDevice::new_erased(Config {
+                block_size: 512,
+                block_count: 8,
+            })
+            .unwrap();
+            let mut rb = [0; 128];
+            let mut pb = [0; 128];
+            let mut rcache = Cache::new(&mut rb);
+            let mut pcache = Cache::new(&mut pb);
+            let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+            write_metadata(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                0,
+                &[(LFS_TYPE_SOFTTAIL, 0x3ff, &pair_bytes([2, 3]))],
+            );
+            write_metadata(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                2,
+                &[(LFS_TYPE_SOFTTAIL, 0x3ff, &pair_bytes(target))],
+            );
+            let dir = metadata::fetch(&mut io, &mut rcache, [0, 1], 0x0002_0001, &mut 0).unwrap();
+            assert_eq!(
+                FilesystemTraversal::new(0x0002_0001).traverse(
+                    &mut io,
+                    &mut rcache,
+                    &dir,
+                    &mut |_| Ok(())
+                ),
+                Err(Error::Corrupt)
+            );
+        }
+    }
+
+    #[test]
+    fn protects_supplied_directory_even_when_not_in_global_list() {
+        let mut device = MemoryBlockDevice::new_erased(Config {
+            block_size: 512,
+            block_count: 8,
+        })
+        .unwrap();
+        let mut rb = [0; 128];
+        let mut pb = [0; 128];
+        let mut rcache = Cache::new(&mut rb);
+        let mut pcache = Cache::new(&mut pb);
+        let mut io = BlockIo::new(&mut device, geometry()).unwrap();
+        write_metadata(&mut io, &mut pcache, &mut rcache, 0, &[]);
+        write_metadata(
+            &mut io,
+            &mut pcache,
+            &mut rcache,
+            2,
+            &[
+                (LFS_TYPE_REG, 0, b"open"),
+                (LFS_TYPE_CTZSTRUCT, 0, &pair_bytes([4, 1])),
+            ],
+        );
+        let dir = metadata::fetch(&mut io, &mut rcache, [2, 3], 0x0002_0001, &mut 0).unwrap();
+        let mut blocks = Vec::new();
+        FilesystemTraversal::new(0x0002_0001)
+            .traverse(&mut io, &mut rcache, &dir, &mut |block| {
+                blocks.push(block);
+                Ok(())
+            })
+            .unwrap();
+        blocks.sort_unstable();
+        assert_eq!(blocks, [0, 1, 2, 3, 4]);
     }
 }
