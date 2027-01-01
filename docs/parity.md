@@ -96,10 +96,12 @@ cover distinct, hard-tail and shorter chained hard-tail-only predecessors.
 Active parent-reference and predecessor-tail append corruption also retries by
 same-pair compaction, including orphan-state transfer. C and Rust recover tested
 interrupted retries. A corrupt fixed-parent compaction target returns C's
-`NoSpace` result. Referring pairs requiring a split remain guarded: splitting
-can rebase the child ID and move its parent record, so the preparation must
-publish the split and registry fixups, rediscover both the parent and tail
-predecessor, and resume the original relocation as one recoverable transaction.
+`NoSpace` result. When a non-root referring segment cannot fit its reference
+update after compaction, preparation can now split it: each split commits its
+registered handle fixups before rediscovering the child, parent ID and tail
+predecessor. Erase and silent-program bad-block retry, C interoperability and
+erase/program/torn-program/sync cuts are tested with the child record on each
+side of the split. Superblock-bearing referring segments remain guarded.
 Expanded-root relocation during preparation also remains guarded: moving the
 superblock-bearing hard-tail segment requires updating the mounted root and all
 path/handle identities after the intermediate commit, including after power
@@ -112,8 +114,9 @@ corrupt inactive half on a new block, but explicitly returns `LFS_ERR_NOSPC`
 for the fixed superblock pair. `lfs_dir_orphaningcommit` propagates a relocation
 through parent and predecessor commits in a loop; a relocating referring pair
 is itself propagated. `lfs_dir_splittingcompact` splits referring directories
-and expands a full superblock before retrying. These guarded Rust cases and the
-filesystem-sized iteration bounds are not full C parity. Non-corruption errors are returned by C rather than
+and expands a full superblock before retrying. Rust handles non-superblock
+referring splits, but guarded superblock cases and the filesystem-sized iteration
+bounds are not full C parity. Non-corruption errors are returned by C rather than
 retried; Rust also conservatively rejects ambiguous sync and source-read errors.
 Mounted file creation also retries an unpublished split pair after corrupt erase,
 program or verification when its allocator retains all attempted blocks. Once the

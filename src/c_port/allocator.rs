@@ -899,7 +899,6 @@ pub fn expand_root_registered<const N: usize, D: BlockDevice>(
     }
 }
 
-#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn split_segment_registered<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1288,9 +1287,9 @@ pub fn relocate_directory_if_due<const N: usize, D: BlockDevice>(
 /// and lookahead and requires remount/recovery. A corrupt inactive compaction
 /// target may be replaced after topology discovery. Full referring parents and
 /// predecessors are prepared first, including non-root hard-tail-only pairs.
-/// Preparation is iteratively bounded by filesystem size; mounted-root relocation
-/// during preparation, splits and ambiguous source or sync errors fail closed.
-/// Fixed-root replacement remains unsupported.
+/// Preparation is iteratively bounded by filesystem size and can split non-root
+/// referring segments. Mounted-root preparation, ambiguous source or sync errors,
+/// and fixed-root replacement remain unsupported.
 pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,
@@ -1306,45 +1305,78 @@ pub fn compact_directory_discovering<const N: usize, D: BlockDevice>(
     Directory,
     Option<TrackedMutation<UpdatedRelocationTopology>>,
 )> {
-    let selected = select_relocation_preparation(io, rcache, directory, global, config)?;
-    if selected == *directory {
+    let selected = select_relocation_preparation(io, pcache, rcache, directory, global, config)?;
+    if matches!(selected, RelocationPreparation::Compact(selected) if selected == *directory) {
         return compact_directory_discovering_single::<N, D>(
             io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch,
         );
     }
-    compact_directory_discovering_single::<N, D>(
-        io, pcache, rcache, &selected, global, config, seed, lookahead, registry, scratch,
+    prepare_relocation_reference::<N, D>(
+        io, pcache, rcache, selected, global, config, seed, lookahead, registry, scratch,
     )?;
     registry.after_metadata_commit(|registry| {
         let count = io.device.config().block_count;
         let max_preparations = count.saturating_mul(count).max(1);
         for _ in 0..max_preparations {
-            let selected = select_relocation_preparation(io, rcache, directory, global, config)?;
-            let result = compact_directory_discovering_single::<N, D>(
-                io, pcache, rcache, &selected, global, config, seed, lookahead, registry, scratch,
-            )?;
-            if selected == *directory {
-                return Ok(result);
+            let selected = select_relocation_preparation(io, pcache, rcache, directory, global, config)?;
+            if matches!(selected, RelocationPreparation::Compact(selected) if selected == *directory) {
+                return compact_directory_discovering_single::<N, D>(
+                    io, pcache, rcache, directory, global, config, seed, lookahead, registry, scratch,
+                );
             }
+            prepare_relocation_reference::<N, D>(
+                io, pcache, rcache, selected, global, config, seed, lookahead, registry, scratch,
+            )?;
         }
         Err(Error::Unsupported)
     })
 }
 
-// Follow the first full, wear-due reference until one can be committed.
-// Rediscovering from the original pair after each commit avoids storing a
-// recursive stack and refreshes topology after every reference relocation.
+#[derive(Clone, Copy)]
+enum RelocationPreparation {
+    Compact(Directory),
+    Split(Directory, u16),
+}
+
+fn prepare_relocation_reference<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    preparation: RelocationPreparation,
+    global: metadata::GlobalState,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<()> {
+    match preparation {
+        RelocationPreparation::Compact(directory) => {
+            compact_directory_discovering_single::<N, D>(
+                io, pcache, rcache, &directory, global, config, seed, lookahead, registry, scratch,
+            )?;
+            Ok(())
+        }
+        RelocationPreparation::Split(directory, at) => split_segment_registered::<N, D>(
+            io, pcache, rcache, &directory, global, at, config, seed, lookahead, registry, scratch,
+        ),
+    }
+}
+
+// Rediscover the original target after each intermediate commit: a split can
+// move both the parent record and the predecessor to different segments.
 fn select_relocation_preparation<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
     rcache: &mut Cache<'_>,
     directory: &Directory,
     global: metadata::GlobalState,
     config: FileConfig,
-) -> Result<Directory> {
+) -> Result<RelocationPreparation> {
     let mut current = *directory;
     for _ in 0..io.device.config().block_count {
         if !config.metadata_relocation_due(&current)? {
-            return Ok(current);
+            return Ok(RelocationPreparation::Compact(current));
         }
         let (fresh, topology) =
             discover_relocation_topology(io, rcache, current.pair, global, config.disk_version)?;
@@ -1352,24 +1384,31 @@ fn select_relocation_preparation<D: BlockDevice>(
             return Err(Error::Unsupported);
         }
         let references = match topology {
-            DiscoveredRelocationTopology::ChildInParentTail { parent, .. } => {
-                [Some((parent, 24)), None]
+            DiscoveredRelocationTopology::ChildInParentTail { parent, child_id } => {
+                [Some((parent, 24, child_id)), None]
             }
             DiscoveredRelocationTopology::ChildWithPredecessor {
                 parent,
+                child_id,
                 predecessor,
-                ..
-            } => [Some((parent, 28)), Some((predecessor, 28))],
-            DiscoveredRelocationTopology::HardTail { predecessor } => {
-                [Some((predecessor, 12)), None]
-            }
+            } => [
+                Some((parent, 28, child_id)),
+                Some((predecessor, 28, predecessor.count.saturating_sub(1))),
+            ],
+            DiscoveredRelocationTopology::HardTail { predecessor } => [
+                Some((predecessor, 12, predecessor.count.saturating_sub(1))),
+                None,
+            ],
         };
         let mut next = None;
-        for (reference, needed) in references.into_iter().flatten() {
+        for (reference, needed, id) in references.into_iter().flatten() {
             let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
             let full = !reference.erased
                 || file::metadata_capacity(limit, reference.offset, config.disk_version) < needed;
-            if full && config.metadata_relocation_due(&reference)? {
+            if !full {
+                continue;
+            }
+            if config.metadata_relocation_due(&reference)? {
                 let (_, reference_topology) = discover_relocation_topology(
                     io,
                     rcache,
@@ -1400,10 +1439,40 @@ fn select_relocation_preparation<D: BlockDevice>(
                 next = Some(reference);
                 break;
             }
+            if file::split_point_for_insert(io, pcache, rcache, &reference, id, needed, config)?
+                .is_some()
+            {
+                let at = file::split_point_for_insert(
+                    io,
+                    pcache,
+                    rcache,
+                    &reference,
+                    id,
+                    if needed == 24 { 28 } else { needed },
+                    config,
+                )?
+                .ok_or(Error::Corrupt)?;
+                match metadata::find_tag(
+                    io,
+                    rcache,
+                    &reference,
+                    None,
+                    Query {
+                        mask: (0x7ff << 20) | (0x3ff << 10),
+                        tag: Tag::new(LFS_TYPE_SUPERBLOCK, 0, 0).0,
+                        offset: 0,
+                    },
+                ) {
+                    Ok(_) => return Err(Error::Unsupported),
+                    Err(Error::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+                return Ok(RelocationPreparation::Split(reference, at));
+            }
         }
         match next {
             Some(reference) => current = reference,
-            None => return Ok(current),
+            None => return Ok(RelocationPreparation::Compact(current)),
         }
     }
     Err(Error::Unsupported)

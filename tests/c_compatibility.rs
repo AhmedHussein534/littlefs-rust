@@ -12040,6 +12040,15 @@ fn discovering_compaction<D: BlockDevice>(
     path: &[u8],
     prepare: bool,
 ) -> littlefs_rust::Result<()> {
+    discovering_compaction_with_config(device, path, prepare, FILE_CONFIG)
+}
+
+fn discovering_compaction_with_config<D: BlockDevice>(
+    device: &mut D,
+    path: &[u8],
+    prepare: bool,
+    base: FileConfig,
+) -> littlefs_rust::Result<()> {
     use littlefs_rust::c_port::allocator::compact_directory_discovering;
     let mut read = [0; 128];
     let mut prog = [0; 128];
@@ -12059,11 +12068,23 @@ fn discovering_compaction<D: BlockDevice>(
         FILE_CONFIG.disk_version,
         &mut 0,
     )?;
-    let mut slots = [FileSlot::empty()];
+    let mut slots = [const { FileSlot::empty() }; 3];
     let mut reservations = [ReservationSlot::empty()];
     let mut buffer = [0; 128];
+    let mut buffer_first = [0; 128];
+    let mut buffer_last = [0; 128];
     let mut registry = Registry::new(&mut slots, &mut reservations, 64, 1)?;
     let handle = registry.register(identity, Cache::new(&mut buffer))?;
+    let additional = if path.starts_with(b"container/") {
+        let first = identity_for_path(&ns, &mut io, &mut rc, b"container/f00");
+        let last = identity_for_path(&ns, &mut io, &mut rc, b"container/f10");
+        Some((
+            registry.register(first, Cache::new(&mut buffer_first))?,
+            registry.register(last, Cache::new(&mut buffer_last))?,
+        ))
+    } else {
+        None
+    };
     let mut window = [0; 8];
     let mut lookahead = Lookahead::new(64, 0, &mut window)?;
     let mut reserved = [0; 4];
@@ -12076,7 +12097,7 @@ fn discovering_compaction<D: BlockDevice>(
     };
     let wear = FileConfig {
         block_cycles: 1,
-        ..FILE_CONFIG
+        ..base
     };
     if prepare {
         while !wear.metadata_relocation_due(&directory)? {
@@ -12086,7 +12107,7 @@ fn discovering_compaction<D: BlockDevice>(
                 &mut rc,
                 &directory,
                 GlobalState::default(),
-                FILE_CONFIG,
+                base,
                 0,
                 &mut lookahead,
                 &mut registry,
@@ -12120,6 +12141,16 @@ fn discovering_compaction<D: BlockDevice>(
                 registry.identity(handle)?.unwrap(),
                 identity_for_path(&ns, &mut io, &mut rc, path),
             );
+            if let Some((first, last)) = additional {
+                assert_identity_equal(
+                    registry.identity(first)?.unwrap(),
+                    identity_for_path(&ns, &mut io, &mut rc, b"container/f00"),
+                );
+                assert_identity_equal(
+                    registry.identity(last)?.unwrap(),
+                    identity_for_path(&ns, &mut io, &mut rc, b"container/f10"),
+                );
+            }
             Ok(())
         }
         Ok(_) => panic!("expected relocation"),
@@ -12337,6 +12368,143 @@ fn full_parent_relocation_image(separate: bool) -> Vec<u8> {
     let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
     discovering_compaction(&mut prepared, b"dir/record", true).unwrap();
     prepared.as_bytes().to_vec()
+}
+
+fn dense_relocation_parent_image(child: &str) -> Vec<u8> {
+    let mut image = oracle("mkdir", Some("container"), &c_format(), &[]);
+    image = oracle("mkdir", Some(&format!("container/{child}")), &image, &[]);
+    image = oracle(
+        "write",
+        Some(&format!("container/{child}/record")),
+        &image,
+        b"nested",
+    );
+    for i in 0..11 {
+        image = oracle(
+            "write",
+            Some(&format!("container/f{i:02}")),
+            &image,
+            b"value",
+        );
+    }
+    image
+}
+
+#[test]
+fn relocation_splits_dense_parent_and_recovers_cuts() {
+    let config = FileConfig {
+        metadata_max: Some(256),
+        ..FILE_CONFIG
+    };
+    for child in ["aaa", "zzz"] {
+        let path = format!("container/{child}/record");
+        let mut prepared =
+            MemoryBlockDevice::from_bytes(CONFIG, &dense_relocation_parent_image(child)).unwrap();
+        discovering_compaction_with_config(&mut prepared, path.as_bytes(), true, config).unwrap();
+        let image = prepared.as_bytes().to_vec();
+        let initial = {
+            let mut probe = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+            let mut bytes = [0; 128];
+            let mut cache = Cache::new(&mut bytes);
+            let mut io = BlockIo::new(&mut probe, GEOMETRY).unwrap();
+            let ns = Namespace {
+                root: [0, 1],
+                disk_version: FILE_CONFIG.disk_version,
+                global: Some(GlobalState::default()),
+            };
+            let id = identity_for_path(&ns, &mut io, &mut cache, b"container/f00");
+            metadata::fetch(&mut io, &mut cache, id.pair, config.disk_version, &mut 0).unwrap()
+        };
+        assert!(!initial.split);
+        let make = |cut, torn| RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        };
+        let mut complete = make(None, false);
+        discovering_compaction_with_config(&mut complete, path.as_bytes(), false, config).unwrap();
+        {
+            let mut probe =
+                MemoryBlockDevice::from_bytes(CONFIG, complete.device.as_bytes()).unwrap();
+            let mut bytes = [0; 128];
+            let mut cache = Cache::new(&mut bytes);
+            let mut io = BlockIo::new(&mut probe, GEOMETRY).unwrap();
+            let head = metadata::fetch(
+                &mut io,
+                &mut cache,
+                initial.pair,
+                config.disk_version,
+                &mut 0,
+            )
+            .unwrap();
+            assert!(head.split, "parent did not split");
+        }
+        assert_eq!(
+            oracle("read", Some(&path), complete.device.as_bytes(), &[]),
+            b"nested"
+        );
+        for i in 0..11 {
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some(&format!("container/f{i:02}")),
+                    complete.device.as_bytes(),
+                    &[]
+                ),
+                b"value"
+            );
+        }
+        for mode in [MetadataFailure::Erase, MetadataFailure::SilentProgram] {
+            let mut bad = BadMetadataDevice {
+                inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                mode,
+                bad: None,
+                failed: false,
+                erases: Vec::new(),
+            };
+            discovering_compaction_with_config(&mut bad, path.as_bytes(), false, config).unwrap();
+            assert!(bad.failed);
+            assert_eq!(
+                oracle("read", Some(&path), bad.inner.as_bytes(), &[]),
+                b"nested"
+            );
+        }
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = make(Some(cut), torn);
+                assert!(
+                    discovering_compaction_with_config(&mut failed, path.as_bytes(), false, config)
+                        .is_err()
+                );
+                let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                assert_eq!(
+                    oracle("read", Some(&path), &repaired, &[]),
+                    b"nested",
+                    "cut {cut} torn {torn}"
+                );
+                admin::mkconsistent(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_eq!(
+                    oracle("read", Some(&path), failed.device.as_bytes(), &[]),
+                    b"nested",
+                    "cut {cut} torn {torn}"
+                );
+                for name in ["container/f00", "container/f10"] {
+                    assert_eq!(oracle("read", Some(name), &repaired, &[]), b"value");
+                    assert_eq!(
+                        oracle("read", Some(name), failed.device.as_bytes(), &[]),
+                        b"value"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
