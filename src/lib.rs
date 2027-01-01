@@ -1,5 +1,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 extern crate alloc;
 
 #[cfg(feature = "std")]
@@ -12,5 +13,7 @@ pub mod types;
 
 #[cfg(feature = "std")]
 pub use block_device::FileBlockDevice;
-pub use block_device::{BlockDevice, MemoryBlockDevice};
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub use block_device::MemoryBlockDevice;
+pub use block_device::{BlockDevice, ReadOnly};
 pub use types::{Config, Error, Result};

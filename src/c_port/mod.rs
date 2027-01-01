@@ -20,6 +20,7 @@ use crate::{
 pub mod allocator;
 pub mod attributes;
 pub mod commit;
+pub mod config;
 pub mod ctz;
 pub mod file;
 pub mod lifecycle;
@@ -460,6 +461,31 @@ mod tests {
             prog_size: 16,
             cache_size: 128,
         }
+    }
+
+    #[test]
+    fn read_only_device_rejects_writes_without_touching_storage() {
+        let mut device = Device::new();
+        device.inner.prog(0, 0, &[0x5a]).unwrap();
+        let mut view = crate::ReadOnly::new(&device);
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut rcache = Cache::new(&mut read);
+        let mut pcache = Cache::new(&mut program);
+        let mut io = BlockIo::new(&mut view, geometry()).unwrap();
+        let mut byte = [0];
+        io.read(None, &mut rcache, 1, 0, 0, &mut byte).unwrap();
+        assert_eq!(byte, [0x5a]);
+        assert_eq!(io.erase(0), Err(Error::Unsupported));
+        io.prog(&mut pcache, &mut rcache, false, 0, 1, &[0])
+            .unwrap();
+        assert_eq!(
+            io.flush(&mut pcache, &mut rcache, false),
+            Err(Error::Unsupported)
+        );
+        drop(io);
+        assert_eq!(&device.inner.as_bytes()[..2], &[0x5a, 0xff]);
+        assert!(device.writes.is_empty());
     }
 
     #[test]

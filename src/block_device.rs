@@ -1,3 +1,4 @@
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 use alloc::{boxed::Box, vec::Vec};
 
 use crate::types::{Config, Error, Result};
@@ -30,6 +31,39 @@ pub trait BlockDevice {
     }
 }
 
+/// A borrowed device view that rejects program and erase operations.
+///
+/// This prevents writes through this view, not through other device handles or
+/// interior mutability. Synchronization across filesystem instances remains
+/// the caller's responsibility.
+pub struct ReadOnly<'a, D: ?Sized> {
+    device: &'a D,
+}
+
+impl<'a, D: BlockDevice + ?Sized> ReadOnly<'a, D> {
+    pub fn new(device: &'a D) -> Self {
+        Self { device }
+    }
+}
+
+impl<D: BlockDevice + ?Sized> BlockDevice for ReadOnly<'_, D> {
+    fn config(&self) -> Config {
+        self.device.config()
+    }
+
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
+        self.device.read(block, off, out)
+    }
+
+    fn prog(&mut self, _block: u32, _off: usize, _data: &[u8]) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+
+    fn erase(&mut self, _block: u32) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+}
+
 /// In-memory NOR-flash block device used by tests and early integrations.
 ///
 /// Blocks start erased to `0xff`. Programming uses `old & new`, so accidental
@@ -38,6 +72,7 @@ pub trait BlockDevice {
 /// real block device implementation for tests, not a mock of filesystem
 /// behavior.
 #[derive(Debug, Clone)]
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub struct MemoryBlockDevice {
     cfg: Config,
     storage: Vec<u8>,
@@ -57,6 +92,7 @@ pub struct FileBlockDevice {
     file: Mutex<File>,
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl MemoryBlockDevice {
     pub fn new_erased(cfg: Config) -> Result<Self> {
         let len = image_len(cfg)?;
@@ -176,6 +212,7 @@ impl FileBlockDevice {
     }
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl BlockDevice for MemoryBlockDevice {
     fn config(&self) -> Config {
         self.cfg
@@ -202,6 +239,7 @@ impl BlockDevice for MemoryBlockDevice {
     }
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<D: BlockDevice + ?Sized> BlockDevice for Box<D> {
     fn config(&self) -> Config {
         (**self).config()
@@ -283,6 +321,7 @@ impl BlockDevice for FileBlockDevice {
     }
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 fn image_len(cfg: Config) -> Result<usize> {
     if cfg.block_size == 0 || cfg.block_count == 0 {
         return Err(Error::InvalidConfig);

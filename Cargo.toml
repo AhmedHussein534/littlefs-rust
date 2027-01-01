@@ -10,7 +10,13 @@ readme = "README.md"
 [features]
 default = ["std"]
 std = []
+# Opt out of the allocation-backed memory device in no_std builds.
+no-alloc = []
 
 [lib]
 name = "littlefs_rust"
 path = "src/lib.rs"
+
+[[example]]
+name = "no_alloc"
+required-features = ["no-alloc"]
