@@ -2,8 +2,7 @@
 //!
 //! Every v1 metadata and CTZ block is reserved before allocating replacement
 //! directories. The inactive v1 superblock half is the final publication point.
-//! Cyclic or multiply referenced directory graphs and
-//! directories that require multiple v2 metadata blocks are not supported.
+//! Cyclic or multiply referenced directory graphs are not supported.
 
 use alloc::vec::Vec;
 
@@ -19,7 +18,8 @@ use crate::{
     block_device::Bounded,
     format::{
         LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT,
-        LFS_TYPE_INLINESTRUCT, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL, LFS_TYPE_SUPERBLOCK, Tag,
+        LFS_TYPE_HARDTAIL, LFS_TYPE_INLINESTRUCT, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL,
+        LFS_TYPE_SUPERBLOCK, Tag,
     },
     types::{Error, Result},
 };
@@ -34,6 +34,13 @@ struct Directory {
     old: [u32; 2],
     new: [u32; 2],
     entries: Vec<Item>,
+}
+
+struct Segment {
+    directory: usize,
+    begin: usize,
+    end: usize,
+    pair: [u32; 2],
 }
 
 fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
@@ -109,14 +116,10 @@ fn reserve_file<D: BlockDevice>(
     Ok(())
 }
 
-fn check_layout(dirs: &[Directory], limits: Limits, block_size: usize) -> Result<()> {
+fn check_layout(dirs: &[Directory], limits: Limits) -> Result<()> {
     let mut parents = new_vec(dirs.len())?;
     parents.resize(dirs.len(), None);
     for (index, dir) in dirs.iter().enumerate() {
-        let mut size = if index == 0 { 44usize } else { 0 };
-        if index + 1 < dirs.len() {
-            size = size.checked_add(12).ok_or(Error::NoSpace)?;
-        }
         let mut previous: Option<&[u8]> = None;
         for item in &dir.entries {
             if item.name.is_empty()
@@ -130,9 +133,6 @@ fn check_layout(dirs: &[Directory], limits: Limits, block_size: usize) -> Result
                 return Err(Error::Corrupt);
             }
             previous = Some(&item.name);
-            size = size
-                .checked_add(20 + item.name.len())
-                .ok_or(Error::NoSpace)?;
             if item.kind == 0x22 {
                 let child = directory_index(dirs, item.words)?;
                 if child == 0 || parents[child].replace(index).is_some() {
@@ -145,11 +145,6 @@ fn check_layout(dirs: &[Directory], limits: Limits, block_size: usize) -> Result
             } else {
                 return Err(Error::Unsupported);
             }
-        }
-        if dir.entries.len() + usize::from(index == 0) >= 0x3ff
-            || size > super::file::metadata_capacity(block_size, 4, lifecycle::DISK_VERSION)
-        {
-            return Err(Error::Unsupported);
         }
     }
     for start in 1..dirs.len() {
@@ -167,11 +162,54 @@ fn check_layout(dirs: &[Directory], limits: Limits, block_size: usize) -> Result
     Ok(())
 }
 
+fn plan_segments(dirs: &[Directory], block_size: usize) -> Result<Vec<Segment>> {
+    let capacity = super::file::metadata_capacity(block_size, 4, lifecycle::DISK_VERSION);
+    let mut segments = Vec::new();
+    for (directory, dir) in dirs.iter().enumerate() {
+        let mut begin = 0;
+        loop {
+            let root = directory == 0 && begin == 0 && segments.is_empty();
+            // Every segment reserves room for a tail, even the final one.
+            let mut size = 12usize + if root { 44 } else { 0 };
+            if size > capacity {
+                return Err(Error::NoSpace);
+            }
+            let mut end = begin;
+            while let Some(item) = dir.entries.get(end) {
+                let next = size
+                    .checked_add(20 + item.name.len())
+                    .ok_or(Error::NoSpace)?;
+                if next > capacity || end - begin + usize::from(root) >= 0x3fe {
+                    break;
+                }
+                size = next;
+                end += 1;
+            }
+            if end == begin && begin < dir.entries.len() && !root {
+                return Err(Error::Unsupported);
+            }
+            segments.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            segments.push(Segment {
+                directory,
+                begin,
+                end,
+                pair: [LFS_NULL; 2],
+            });
+            if end == dir.entries.len() {
+                break;
+            }
+            begin = end;
+        }
+    }
+    Ok(segments)
+}
+
 fn write_directory<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     read: &mut Cache<'_>,
     prog: &mut Cache<'_>,
     dirs: &[Directory],
+    segments: &[Segment],
     index: usize,
     target: u32,
     limits: Limits,
@@ -179,6 +217,7 @@ fn write_directory<D: BlockDevice>(
     blocks: u32,
 ) -> Result<()> {
     let mut commit = Commit::new_block(io, prog, read, target, revision, None)?;
+    let segment = &segments[index];
     if index == 0 {
         let sb = lifecycle::Superblock {
             version: lifecycle::DISK_VERSION,
@@ -208,7 +247,10 @@ fn write_directory<D: BlockDevice>(
             Source::Memory(&sb.encode()),
         )?;
     }
-    for (number, item) in dirs[index].entries.iter().enumerate() {
+    for (number, item) in dirs[segment.directory].entries[segment.begin..segment.end]
+        .iter()
+        .enumerate()
+    {
         let id = (number + usize::from(index == 0)) as u16;
         let kind = if item.kind == 0x22 {
             LFS_TYPE_DIR
@@ -262,15 +304,20 @@ fn write_directory<D: BlockDevice>(
             )?;
         }
     }
-    if let Some(next) = dirs.get(index + 1) {
+    if let Some(next) = segments.get(index + 1) {
         let mut payload = [0; 8];
-        payload[..4].copy_from_slice(&next.new[0].to_le_bytes());
-        payload[4..].copy_from_slice(&next.new[1].to_le_bytes());
+        payload[..4].copy_from_slice(&next.pair[0].to_le_bytes());
+        payload[4..].copy_from_slice(&next.pair[1].to_le_bytes());
+        let tail = if next.directory == segment.directory {
+            LFS_TYPE_HARDTAIL
+        } else {
+            LFS_TYPE_SOFTTAIL
+        };
         commit.attr(
             io,
             prog,
             read,
-            Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+            Tag::new(tail, 0x3ff, 8).0,
             Source::Memory(&payload),
         )?;
     }
@@ -285,9 +332,9 @@ fn write_directory<D: BlockDevice>(
 /// error, while the stale v1 superblock is still readable. Never write that
 /// stale v1 view after v2 publication.
 ///
-/// This restricted implementation rejects cyclic or multiply
-/// referenced directories, metadata/data overlap and oversized metadata. It
-/// requires two free blocks per non-root directory. The caller must exclusively
+/// This restricted implementation rejects cyclic or multiply referenced
+/// directories and metadata/data overlap. It requires two free blocks per
+/// non-root metadata segment. The caller must exclusively
 /// own the filesystem and discard all old handles and caches on error.
 pub fn migrate<D: BlockDevice>(
     device: &mut D,
@@ -396,24 +443,31 @@ pub fn migrate<D: BlockDevice>(
             }
         }
     }
-    check_layout(&dirs, limits, sb.block_size as usize)?;
-    dirs[0].new = [0, 1];
-    for dir in dirs.iter_mut().skip(1) {
-        for i in 0..2 {
-            let block = used.iter().position(|used| !used).ok_or(Error::NoSpace)?;
-            used[block] = true;
-            dir.new[i] = block as u32;
+    check_layout(&dirs, limits)?;
+    let mut segments = plan_segments(&dirs, sb.block_size as usize)?;
+    segments[0].pair = [0, 1];
+    for segment in segments.iter_mut().skip(1) {
+        for block in &mut segment.pair {
+            let index = used.iter().position(|used| !used).ok_or(Error::NoSpace)?;
+            used[index] = true;
+            *block = index as u32;
         }
     }
-    for index in 1..dirs.len() {
-        io.erase_validate(&mut rcache, dirs[index].new[1])?;
+    for index in 0..segments.len() {
+        if index == 0 || segments[index - 1].directory != segments[index].directory {
+            dirs[segments[index].directory].new = segments[index].pair;
+        }
+    }
+    for index in 1..segments.len() {
+        io.erase_validate(&mut rcache, segments[index].pair[1])?;
         write_directory(
             &mut io,
             &mut rcache,
             &mut pcache,
             &dirs,
+            &segments,
             index,
-            dirs[index].new[0],
+            segments[index].pair[0],
             limits,
             1,
             sb.block_count,
@@ -421,7 +475,7 @@ pub fn migrate<D: BlockDevice>(
         metadata::fetch(
             &mut io,
             &mut rcache,
-            dirs[index].new,
+            segments[index].pair,
             lifecycle::DISK_VERSION,
             &mut 0,
         )?;
@@ -431,6 +485,7 @@ pub fn migrate<D: BlockDevice>(
         &mut rcache,
         &mut pcache,
         &dirs,
+        &segments,
         0,
         target,
         limits,
@@ -449,6 +504,7 @@ pub fn migrate<D: BlockDevice>(
         &mut rcache,
         &mut pcache,
         &dirs,
+        &segments,
         0,
         old_super,
         limits,

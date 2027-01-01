@@ -134,7 +134,7 @@ impl File {
                 }
                 let head = u32::from_le_bytes(payload[..4].try_into().unwrap());
                 let size = u32::from_le_bytes(payload[4..].try_into().unwrap());
-                if size == 0 || head as usize >= io.device.config().block_count {
+                if size != 0 && head as usize >= io.device.config().block_count {
                     return Err(Error::Corrupt);
                 }
                 Ok(Self {
@@ -163,11 +163,11 @@ impl File {
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub(super) fn ctz_chain(self) -> Option<super::open_files::Chain> {
         match self.storage {
-            Storage::Ctz { head } => Some(super::open_files::Chain {
+            Storage::Ctz { head } if self.size != 0 => Some(super::open_files::Chain {
                 head,
                 size: self.size,
             }),
-            Storage::Inline => None,
+            Storage::Inline | Storage::Ctz { .. } => None,
         }
     }
 

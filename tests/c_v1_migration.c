@@ -67,7 +67,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "check") && strcmp(argv[1], "check-move") &&
             strcmp(argv[1], "check-shared") && strcmp(argv[1], "check-shared-large") &&
-            strcmp(argv[1], "check-orphan")) return 2;
+            strcmp(argv[1], "check-orphan") && strcmp(argv[1], "check-many") &&
+            strcmp(argv[1], "check-many-written") && strcmp(argv[1], "check-child-many")) return 2;
     if (lfs_mount(&lfs, &cfg)) return 6;
     if (!strcmp(argv[1], "check-orphan")) {
         struct lfs_info info;
@@ -90,5 +91,15 @@ int main(int argc, char **argv) {
     }
     if (check(&lfs, "alpha", "v1-data", 7) || check(&lfs, "dir/nested", "nested", 6)
             || check(&lfs, "large", NULL, 2000)) return 7;
+    if (!strcmp(argv[1], "check-many") || !strcmp(argv[1], "check-many-written") ||
+            !strcmp(argv[1], "check-child-many")) {
+        bool written = !strcmp(argv[1], "check-many-written");
+        bool child = !strcmp(argv[1], "check-child-many");
+        char path[16];
+        for (int i = 0; i < 25; i++) {
+            snprintf(path, sizeof path, child ? "dir/f%02d" : "f%02d", i);
+            if (check(&lfs, path, written && i == 0 ? "x" : "", written && i == 0 ? 1 : 0)) return 7;
+        }
+    }
     return lfs_unmount(&lfs) ? 8 : 0;
 }
