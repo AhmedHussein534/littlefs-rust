@@ -25,7 +25,8 @@ over `no-alloc`.
 - File open, read, create, replace, append, write-at, truncate, and remove.
 - Regular-file stat into caller-owned name storage, and live-block counting
   when supplied a complete filesystem traversal.
-- Same-pair metadata compaction for supported file mutations.
+- Same-pair metadata compaction, explicit segment splitting, and sorted
+  file creation across existing hard-tail chains.
 - littlefs v2.0/v2.1 disk formatting, superblock validation and read-only
   mount/unmount with metadata-tail scanning and global-state reporting.
 - Read-only path resolution, stat, and directory iteration/seek over a
@@ -39,9 +40,20 @@ a pair that is not part of a split directory; a final segment cannot be
 identified as such from its own tail alone. Name lookup does not support active
 global moves affecting the pair.
 
-Directory creation, splitting or mutating across pairs, relocation/bad-block
-recovery, path-based mutations, and firmware integration are not yet part of
-this crate. Mount does not perform
+`File::create_in_chain` takes the chain head and a complete, normalized zero
+global state, then returns the modified segment and file. Existing ID-addressed
+operations may mutate a located segment. `file::split_directory` explicitly
+splits a segment at a caller-selected ID, reserving the superblock entry in the
+head. The caller must reserve two unreachable blocks, serialize access, ensure
+filesystem consistency and supported v2.9 metadata (no extension tags), and
+invalidate open handles. The new tail is committed
+before the head; after any error, discard caches and remount/rebuild allocation
+state before reusing reserved blocks. The split rejects local MOVESTATE shares,
+including zero shares, and does not process global-state deltas.
+
+Automatic splitting during a mutation, C's split-size policy, dropping empty
+segments, directory creation, relocation/bad-block recovery, path-based
+mutations, and firmware integration are not yet part of this crate. Mount does not perform
 orphan/move recovery or upgrade older superblocks. The lifecycle handle does not
 integrate the low-level mutation primitives; do not use those primitives for
 mounted writes without implementing recovery, upgrades, and a complete
@@ -118,7 +130,7 @@ CTZ writes validate programmed bytes, and fresh metadata/data block
 erases can be verified; detected corruption is returned to the caller without
 retrying or relocating the block. Safe retry/relocation is blocked by the
 caller-supplied allocator having no bad-block quarantine/transaction rollback
-contract, unsupported directory splitting, and the lack of mounted
+contract, missing automatic splitting, and the lack of mounted
 filesystem-wide recovery to republish metadata after a failed mutation.
 Lookahead allocation only provides rotating allocation windows, not a complete
 wear-leveling policy or a record of erase counts.
@@ -221,8 +233,8 @@ attributes unchanged. Writable file-open attributes are **not implemented**:
 this prototype has no open-handle sync/close lifecycle to atomically commit
 attributes with file data. Separate `set` calls do not provide that guarantee.
 Callers must coordinate open handles and refresh IDs after namespace changes.
-Compaction preserves existing attributes but cannot split or relocate metadata
-pairs, and may return `NoSpace` even when a replacement would fit after
+Compaction preserves existing attributes but cannot automatically split or
+relocate metadata pairs, and may return `NoSpace` even when a replacement would fit after
 discarding the old value. After mutation errors, discard the program cache and
 refetch the pair before further writes.
 
