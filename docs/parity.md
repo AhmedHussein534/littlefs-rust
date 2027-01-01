@@ -200,8 +200,14 @@ failure, sync and close on the errored handle do not publish partial data.
 A streaming write that fails before its first replacement block is completed
 can be retried on the same handle after a bounded remount verifies unchanged
 metadata; existing reservations and other open handles remain registered.
-Failures after write progress or during metadata publication remain poisoned
-and require recovery/remount; full C-style same-handle retry is not supported. CTZ source snapshots are pinned
+A snapshot-publication failure can also be retried on a subsequent write when
+a bounded remount preserves global state and all registered identities still
+resolve. Reservations and other handles remain pinned; this applies only after
+any preceding relocation or expansion completed successfully. C reads the
+result after tested program, erase, torn-program and sync failures. Failures
+after write progress or during relocation and other identity-changing metadata
+operations remain poisoned; full C-style same-handle retry is not supported.
+CTZ source snapshots are pinned
 and unpublished blocks are reserved until sync or close. Supported metadata
 relocations include the space needed for configured attributes; unsupported
 relocation topologies and full C parity remain fail-closed.

@@ -3705,7 +3705,7 @@ fn data_retry_preserves_prior_unpublished_writes_and_renamed_handles() {
 }
 
 #[test]
-fn uncertain_metadata_sync_still_forbids_retry() {
+fn retry_after_uncertain_snapshot_sync() {
     let image = c_write(&c_format(), &[0x31; 400]);
     let fail = std::rc::Rc::new(std::cell::Cell::new(0));
     let mut device = RetryFault {
@@ -3757,12 +3757,191 @@ fn uncertain_metadata_sync_still_forbids_retry() {
         .unwrap();
     fail.set(3);
     assert_eq!(mount.sync_append_file(&mut file), Err(Error::Io));
+    assert_eq!(mount.sync_append_file(&mut file), Ok(()));
     assert_eq!(
         mount.write_append_file::<2>(&mut file, b"tail", &mut scratch),
-        Err(Error::Unsupported)
+        Ok(4)
     );
-    assert_eq!(mount.close_append_file(&mut file), Ok(()));
-    assert!(mount.try_unmount().is_err());
+    mount.close_append_file(&mut file).unwrap();
+    let device = mount.try_unmount().ok().unwrap();
+    let mut expected = vec![0x31; 400];
+    expected.extend_from_slice(b"beforetail");
+    assert_eq!(c_read(device.device.as_bytes()), expected);
+}
+
+struct PublishCut {
+    device: MemoryBlockDevice,
+    cut: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    operations: std::rc::Rc<std::cell::Cell<usize>>,
+    active: std::rc::Rc<std::cell::Cell<bool>>,
+    kinds: std::rc::Rc<std::cell::Cell<u8>>,
+    torn: bool,
+}
+
+impl PublishCut {
+    fn hit(&self, kind: u8) -> bool {
+        if !self.active.get() {
+            return false;
+        }
+        self.kinds.set(self.kinds.get() | kind);
+        let count = self.operations.get();
+        self.operations.set(count + 1);
+        if self.cut.get() == Some(count) {
+            self.cut.set(None);
+            true
+        } else {
+            false
+        }
+    }
+}
+impl BlockDevice for PublishCut {
+    fn config(&self) -> Config {
+        CONFIG
+    }
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+        self.device.read(block, off, out)
+    }
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+        if self.hit(1) {
+            if self.torn {
+                self.device.prog(block, off, &data[..data.len() / 2])?;
+            }
+            return Err(Error::Io);
+        }
+        self.device.prog(block, off, data)
+    }
+    fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+        if self.hit(2) {
+            return Err(Error::Io);
+        }
+        self.device.erase(block)
+    }
+    fn sync(&mut self) -> littlefs_rust::Result<()> {
+        if self.hit(4) {
+            return Err(Error::Io);
+        }
+        self.device.sync()
+    }
+}
+
+fn snapshot_publish_retry(cut_at: Option<usize>, torn: bool, repetitions: usize) -> (usize, u8) {
+    use std::{cell::Cell, rc::Rc};
+    let old = vec![0x31; 400];
+    let mut image = c_write(&c_format(), &old);
+    for _ in 0..repetitions {
+        image = c_write(&image, &old);
+    }
+    let cut = Rc::new(Cell::new(cut_at));
+    let operations = Rc::new(Cell::new(0));
+    let active = Rc::new(Cell::new(false));
+    let kinds = Rc::new(Cell::new(0));
+    let mut device = PublishCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        cut,
+        operations: operations.clone(),
+        active: active.clone(),
+        kinds: kinds.clone(),
+        torn,
+    };
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 48];
+    let mut mount = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        198,
+    )
+    .unwrap();
+    let mut reader_cache = [0; 128];
+    let mut cache = [0; 128];
+    let mut reader = mount
+        .open_append_file(b"/record", OpenFlags::RDONLY, &mut reader_cache)
+        .unwrap();
+    let mut file = mount
+        .open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)
+        .unwrap();
+    let mut reserved = [0; 48];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    mount
+        .write_append_file::<2>(&mut file, b"before", &mut scratch)
+        .unwrap();
+    mount.rename_path(b"/record", b"/renamed").unwrap();
+    active.set(true);
+    let result = mount.sync_append_file(&mut file);
+    active.set(false);
+    let count = operations.get();
+    if cut_at.is_some() {
+        assert_eq!(
+            result,
+            Err(Error::Io),
+            "cut={cut_at:?} torn={torn} repetitions={repetitions}"
+        );
+    } else {
+        result.unwrap();
+    }
+    assert_eq!(mount.sync_append_file(&mut file), Ok(()));
+    assert_eq!(
+        mount.write_append_file::<2>(&mut file, b"tail", &mut scratch),
+        Ok(4),
+        "cut={cut_at:?} torn={torn} repetitions={repetitions}"
+    );
+    mount.close_append_file(&mut file).unwrap();
+    let mut snapshot = [0; 400];
+    assert_eq!(mount.read_append_file(&mut reader, &mut snapshot), Ok(400));
+    assert_eq!(&snapshot[..], &old);
+    mount.close_append_file(&mut reader).unwrap();
+    let device = mount.try_unmount().ok().unwrap();
+    let mut expected = old;
+    expected.extend_from_slice(b"beforetail");
+    assert_eq!(
+        oracle("read", Some("renamed"), device.device.as_bytes(), &[]),
+        expected
+    );
+    (count, kinds.get())
+}
+
+#[test]
+fn retry_snapshot_publication_at_each_io_cut_with_open_renamed_handles() {
+    let mut kinds = 0;
+    for repetitions in 0..30 {
+        let (count, observed) = snapshot_publish_retry(None, false, repetitions);
+        kinds |= observed;
+        assert!(count > 0);
+        for cut in 0..count {
+            for torn in [false, true] {
+                snapshot_publish_retry(Some(cut), torn, repetitions);
+            }
+        }
+        if kinds == 7 {
+            break;
+        }
+    }
+    assert_eq!(kinds, 7, "test must exercise program, erase and sync");
 }
 
 fn erred_append_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
