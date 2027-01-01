@@ -10,6 +10,7 @@ use littlefs_rust::{
         BlockIo, Cache, Geometry, admin,
         allocator::{
             BlockAllocator, BlockTraversal, FilesystemTraversal, Lookahead, LookaheadAllocator,
+            RegisteredTraversalScratch, TraversalPair, allocate_registered,
         },
         attributes,
         commit::{Commit, Source},
@@ -20,6 +21,7 @@ use littlefs_rust::{
         metadata::{self, GlobalState},
         mutation,
         namespace::Namespace,
+        open_files::{FileSlot, Identity, Registry, ReservationSlot},
         recovery,
     },
 };
@@ -2105,6 +2107,99 @@ fn c_image_mutation_rescans_new_reservations() {
     drop(io);
     let mut sentinel = [0; 16];
     device.read(reserved, 0, &mut sentinel).unwrap();
+    assert_eq!(sentinel, [0x35; 16]);
+    assert_eq!(c_read(device.as_bytes()), original);
+    assert_eq!(
+        oracle("read", Some("new"), device.as_bytes(), &[]),
+        contents
+    );
+}
+
+#[test]
+fn c_reads_mutation_that_preserves_registry_reservations() {
+    let original = vec![0x42; 1400];
+    let image = c_write(&c_format(), &original);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let mut rb = [0; 128];
+    let mut pb = [0; 128];
+    let mut fb = [0; 128];
+    let mut rcache = Cache::new(&mut rb);
+    let mut pcache = Cache::new(&mut pb);
+    let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+    let mut seed = 0;
+    let dir = metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        FILE_CONFIG.disk_version,
+        &mut seed,
+    )
+    .unwrap();
+    let mut slots = [FileSlot::empty()];
+    let mut reservations = [const { ReservationSlot::empty() }; 4];
+    let mut registry =
+        Registry::new(&mut slots, &mut reservations, CONFIG.block_count as u32, 1).unwrap();
+    let file = registry
+        .register(
+            Identity {
+                pair: [0, 1],
+                id: 1,
+            },
+            Cache::new(&mut fb),
+        )
+        .unwrap();
+    let mut window = [0; 1];
+    let mut lookahead = Lookahead::new(CONFIG.block_count as u32, 2, &mut window).unwrap();
+    let mut reserved = [0; 4];
+    let mut live = [0; 8];
+    let mut pairs = [TraversalPair::default(); 4];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut live,
+        pairs: &mut pairs,
+    };
+    let block = allocate_registered::<2, _>(
+        &mut io,
+        &mut rcache,
+        &dir,
+        FILE_CONFIG.disk_version,
+        &mut lookahead,
+        &mut registry,
+        file,
+        &mut scratch,
+    )
+    .unwrap();
+    io.erase(block).unwrap();
+    io.prog(&mut pcache, &mut rcache, true, block, 0, &[0x35; 16])
+        .unwrap();
+    io.sync(&mut pcache, &mut rcache, true).unwrap();
+    let contents = vec![0xa7; 900];
+    let mut data_scratch = [0; 128];
+    registry
+        .with_snapshot::<2, _>(&mut reserved, |snapshot| {
+            let traversal = FilesystemTraversal {
+                disk_version: FILE_CONFIG.disk_version,
+                in_flight: snapshot.chains,
+                reserved: snapshot.reserved,
+            };
+            File::create(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &dir,
+                b"new",
+                &contents,
+                &mut data_scratch,
+                FILE_CONFIG,
+                seed,
+                LookaheadAllocator::new(&mut lookahead, traversal),
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    drop(io);
+    let mut sentinel = [0; 16];
+    device.read(block, 0, &mut sentinel).unwrap();
     assert_eq!(sentinel, [0x35; 16]);
     assert_eq!(c_read(device.as_bytes()), original);
     assert_eq!(
