@@ -48,6 +48,7 @@ const MOUNT: config::Options = config::Options {
 struct Flash {
     data: Vec<u8>,
     fail_writes: Rc<Cell<bool>>,
+    fail_syncs: Rc<Cell<bool>>,
 }
 impl ReadStorage for Flash {
     fn capacity(&self) -> usize {
@@ -84,7 +85,7 @@ impl FlashStorage for Flash {
         Ok(())
     }
     fn sync(&mut self) -> Result<(), Error> {
-        if self.fail_writes.get() {
+        if self.fail_syncs.get() {
             Err(Error::Io)
         } else {
             Ok(())
@@ -107,6 +108,7 @@ fn writable_partition_lifecycle_tracks_open_chains_and_timestamps() {
         Flash {
             data: vec![0x55; 512 * 34],
             fail_writes: fail,
+            fail_syncs: Rc::new(Cell::new(false)),
         },
         512,
         512 * 32,
@@ -281,12 +283,14 @@ fn invalid_open_is_rejected_before_creation_and_remove_detaches_open_file() {
 }
 
 #[test]
-fn failed_file_sync_poisoning_requires_remount_and_preserves_old_snapshot() {
+fn firmware_sync_retries_data_failure_but_poisoned_commit_requires_remount() {
     let fail = Rc::new(Cell::new(false));
+    let fail_sync = Rc::new(Cell::new(false));
     let mut device = FlashPartition::new(
         Flash {
             data: vec![0xff; 512 * 32],
             fail_writes: fail.clone(),
+            fail_syncs: fail_sync.clone(),
         },
         0,
         512 * 32,
@@ -328,15 +332,24 @@ fn failed_file_sync_poisoning_requires_remount_and_preserves_old_snapshot() {
         pairs: &mut pairs,
     };
     fs.write::<8>(&mut file, b"new data", &mut scratch).unwrap();
-    fail.set(true);
+    fail_sync.set(true);
     assert_eq!(fs.sync(&mut file, 8), Err(Error::Io));
-    assert_eq!(fs.sync(&mut file, 9), Err(Error::Unsupported));
+    assert_eq!(fs.sync(&mut file, 8), Err(Error::Io));
+    assert_eq!(fs.mtime(b"/file"), Ok(Some(7)));
+    fail_sync.set(false);
+    fs.sync(&mut file, 8).unwrap();
+    assert_eq!(fs.mtime(b"/file"), Ok(Some(8)));
+
+    fs.write::<8>(&mut file, b"extra", &mut scratch).unwrap();
+    fail.set(true);
+    assert_eq!(fs.sync(&mut file, 9), Err(Error::Io));
+    assert_eq!(fs.sync(&mut file, 10), Err(Error::Unsupported));
     assert_eq!(fs.mtime(b"/file"), Err(Error::Unsupported));
     assert!(fs.try_unmount().is_err());
     fail.set(false);
     let mut ro = ReadFilesystem::mount(&mut device, FORMAT, &mut [0; 64], &mut [0; 64]).unwrap();
-    assert_eq!(ro.mtime(b"/file", &mut [0; 64]), Ok(7));
-    assert_eq!(ro.stat(b"/file", &mut [0; 64]).unwrap().size, 0);
+    assert_eq!(ro.mtime(b"/file", &mut [0; 64]), Ok(8));
+    assert_eq!(ro.stat(b"/file", &mut [0; 64]).unwrap().size, 8);
 }
 
 #[cfg(feature = "c-oracle")]
