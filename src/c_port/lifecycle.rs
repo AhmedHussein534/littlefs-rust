@@ -1349,14 +1349,14 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 /// Operations use the mount explicitly. New blocks remain reserved until sync,
 /// and the source chain remains pinned while the handle is open. Inline data
 /// is independently buffered until the first write converts it to CTZ. The caller
-/// must close every handle and use only tracked metadata mutations. Configured attributes
-/// are not supported by this restricted handle.
+/// must close every handle and use only tracked metadata mutations.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
-pub struct AppendManagedFile {
+pub struct AppendManagedFile<'data, 'attrs> {
     id: super::open_files::FileId,
     chain: Option<super::open_files::Chain>,
     inline: alloc::vec::Vec<u8>,
+    attrs: Option<&'data mut [super::attributes::OpenAttribute<'attrs>]>,
     position: u32,
     max: u32,
     flags: super::file_handle::OpenFlags,
@@ -1365,13 +1365,22 @@ pub struct AppendManagedFile {
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-impl AppendManagedFile {
+impl AppendManagedFile<'_, '_> {
     pub fn size(&self) -> u32 {
         self.chain
             .map_or(self.inline.len() as u32, |chain| chain.size)
     }
     pub fn tell(&self) -> u32 {
         self.position
+    }
+    pub fn attribute_buffer_mut(&mut self, index: usize) -> Option<&mut [u8]> {
+        if self.closed {
+            return None;
+        }
+        self.attrs
+            .as_deref_mut()?
+            .get_mut(index)
+            .map(|attr| &mut *attr.buffer)
     }
     pub fn seek(&mut self, offset: i32, whence: super::file_handle::SeekFrom) -> Result<u32> {
         use super::file_handle::SeekFrom;
@@ -1401,7 +1410,28 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         path: &[u8],
         flags: super::file_handle::OpenFlags,
         cache: &'cache mut [u8],
-    ) -> Result<AppendManagedFile> {
+    ) -> Result<AppendManagedFile<'static, 'static>> {
+        self.open_append_file_inner(path, flags, cache, None)
+    }
+
+    /// Open with C-style caller-owned attribute buffers, committed with data.
+    pub fn open_append_file_configured<'data, 'attrs>(
+        &mut self,
+        path: &[u8],
+        flags: super::file_handle::OpenFlags,
+        cache: &'cache mut [u8],
+        attrs: &'data mut [super::attributes::OpenAttribute<'attrs>],
+    ) -> Result<AppendManagedFile<'data, 'attrs>> {
+        self.open_append_file_inner(path, flags, cache, Some(attrs))
+    }
+
+    fn open_append_file_inner<'data, 'attrs>(
+        &mut self,
+        path: &[u8],
+        flags: super::file_handle::OpenFlags,
+        cache: &'cache mut [u8],
+        mut attrs: Option<&'data mut [super::attributes::OpenAttribute<'attrs>]>,
+    ) -> Result<AppendManagedFile<'data, 'attrs>> {
         use super::file_handle::OpenFlags;
         if self.registry.is_poisoned() {
             return Err(Error::Unsupported);
@@ -1415,6 +1445,15 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         }
         if cache.len() != self.managed.config.geometry().cache_size {
             return Err(Error::InvalidConfig);
+        }
+        if flags.writable()
+            && attrs.as_ref().is_some_and(|attrs| {
+                attrs
+                    .iter()
+                    .any(|a| a.buffer.len() > self.managed.config.attr_max as usize)
+            })
+        {
+            return Err(Error::NoSpace);
         }
         if flags.writable() {
             self.prepare_write()?;
@@ -1430,6 +1469,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             }
         }
         let max = self.managed.config.file.file_max;
+        let global = self.managed.mounted.global_state;
         let mut file = self.managed.open_file(path)?;
         let chain = file.file.ctz_chain();
         let mut inline = alloc::vec::Vec::new();
@@ -1443,6 +1483,29 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 return Err(Error::Corrupt);
             }
         }
+        if flags.readable() {
+            if let Some(attrs) = attrs.as_deref_mut() {
+                let directory = file.directory;
+                let id = file.id;
+                file.mounted.with_read(|io, rcache| {
+                    for attr in attrs.iter_mut() {
+                        match super::attributes::read_attribute(
+                            io,
+                            rcache,
+                            &directory,
+                            Some(global),
+                            id,
+                            attr.kind,
+                            attr.buffer,
+                        ) {
+                            Ok(_) | Err(Error::NoAttribute) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         let identity = super::open_files::Identity {
             pair: file.directory.pair,
             id: file.id,
@@ -1454,8 +1517,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 return Err(error);
             }
         }
-        let dirty = flags.contains(OpenFlags::TRUNC);
-        let chain = if dirty {
+        let truncate = flags.contains(OpenFlags::TRUNC);
+        let dirty = truncate || (flags.writable() && attrs.as_ref().is_some_and(|a| !a.is_empty()));
+        let chain = if truncate {
             inline.clear();
             None
         } else {
@@ -1465,6 +1529,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             id,
             chain,
             inline,
+            attrs,
             position: 0,
             max,
             flags,
@@ -1476,7 +1541,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     /// Read from the handle's pinned CTZ snapshot.
     pub fn read_append_file(
         &mut self,
-        file: &mut AppendManagedFile,
+        file: &mut AppendManagedFile<'_, '_>,
         out: &mut [u8],
     ) -> Result<usize> {
         if file.closed {
@@ -1519,7 +1584,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 
     fn append_bytes<const N: usize>(
         &mut self,
-        file: &mut AppendManagedFile,
+        file: &mut AppendManagedFile<'_, '_>,
         data: &[u8],
         scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
@@ -1586,7 +1651,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     /// untouched suffix with bounded scratch. APPEND follows C's seek rule.
     pub fn write_append_file<const N: usize>(
         &mut self,
-        file: &mut AppendManagedFile,
+        file: &mut AppendManagedFile<'_, '_>,
         data: &[u8],
         scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<usize> {
@@ -1674,7 +1739,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     /// Change the file length while preserving the cursor. Extensions are zero-filled.
     pub fn truncate_append_file<const N: usize>(
         &mut self,
-        file: &mut AppendManagedFile,
+        file: &mut AppendManagedFile<'_, '_>,
         size: u32,
         scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
@@ -1798,6 +1863,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         &directory,
                         chain,
                         &file.inline,
+                        file.attrs.as_deref().unwrap_or(&[]),
                         config,
                         seed,
                     )
