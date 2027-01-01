@@ -1349,8 +1349,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 /// Operations use the mount explicitly. New blocks remain reserved until sync,
 /// and the source chain remains pinned while the handle is open. Inline data
 /// is independently buffered until the first write converts it to CTZ. The caller
-/// must close every handle and use only tracked metadata mutations. Truncate
-/// and configured attributes
+/// must close every handle and use only tracked metadata mutations. Configured attributes
 /// are not supported by this restricted handle.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
@@ -1408,8 +1407,9 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::Unsupported);
         }
         if flags.0 & 3 == 0
-            || flags.0 & !0xb03 != 0
-            || (!flags.writable() && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::APPEND.0) != 0)
+            || flags.0 & !0xf03 != 0
+            || (!flags.writable()
+                && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::TRUNC.0 | OpenFlags::APPEND.0) != 0)
         {
             return Err(Error::Unsupported);
         }
@@ -1454,6 +1454,13 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 return Err(error);
             }
         }
+        let dirty = flags.contains(OpenFlags::TRUNC);
+        let chain = if dirty {
+            inline.clear();
+            None
+        } else {
+            chain
+        };
         Ok(AppendManagedFile {
             id,
             chain,
@@ -1461,7 +1468,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             position: 0,
             max,
             flags,
-            dirty: false,
+            dirty,
             closed: false,
         })
     }
@@ -1664,6 +1671,60 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(data.len())
     }
 
+    /// Change the file length while preserving the cursor. Extensions are zero-filled.
+    pub fn truncate_append_file<const N: usize>(
+        &mut self,
+        file: &mut AppendManagedFile,
+        size: u32,
+        scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        if file.closed {
+            return Err(Error::BadFile);
+        }
+        self.registry.identity(file.id)?;
+        if !file.flags.writable() {
+            return Err(Error::Unsupported);
+        }
+        if size > file.max {
+            return Err(Error::FileTooLarge);
+        }
+        let old_size = file.size();
+        if size < old_size {
+            if let Some(chain) = file.chain {
+                file.chain = if size == 0 {
+                    None
+                } else {
+                    let block = self.managed.with_read(|io, rcache| {
+                        super::ctz::find(io, None, rcache, chain.head, chain.size, size - 1)
+                            .map(|(block, _)| block)
+                    })?;
+                    Some(super::open_files::Chain { head: block, size })
+                };
+            } else {
+                file.inline.truncate(size as usize);
+            }
+            file.dirty = true;
+        } else if size > old_size {
+            let chunk_size = core::cmp::min(
+                self.managed.mounted.device.config().block_size,
+                (size - old_size) as usize,
+            );
+            let mut zeros = alloc::vec::Vec::new();
+            zeros
+                .try_reserve_exact(chunk_size)
+                .map_err(|_| Error::NoMemory)?;
+            zeros.resize(chunk_size, 0);
+            let position = file.position;
+            file.position = old_size;
+            while file.size() < size {
+                let count = core::cmp::min((size - file.size()) as usize, zeros.len());
+                self.write_append_file::<N>(file, &zeros[..count], scratch)?;
+            }
+            file.position = position;
+        }
+        Ok(())
+    }
+
     /// Sync data before publishing metadata, then keep the new chain pinned.
     pub fn sync_append_file(&mut self, file: &mut AppendManagedFile) -> Result<()> {
         if file.closed {
@@ -1673,7 +1734,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         if !file.dirty {
             return Ok(());
         }
-        let chain = file.chain.ok_or(Error::Corrupt)?;
+        let chain = file.chain;
         if let Some(identity) = identity {
             let config = self.managed.config.file;
             let global = self.managed.mounted.global_state;
@@ -1682,13 +1743,18 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 let directory =
                     metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                 let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
+                let needed = if chain.is_some() {
+                    12
+                } else {
+                    4 + file.inline.len()
+                };
                 let relocate = config.metadata_relocation_due(&directory)?
                     && (!directory.erased
                         || super::file::metadata_capacity(
                             limit,
                             directory.offset,
                             config.disk_version,
-                        ) < 12);
+                        ) < needed);
                 if relocate {
                     use super::allocator::{RegisteredTraversalScratch, TraversalPair};
                     fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
@@ -1725,12 +1791,21 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
                     let current =
                         super::file::File::open(io, rcache, &directory, Some(global), identity.id)?;
-                    current.publish_ctz(io, pcache, rcache, &directory, chain, config, seed)
+                    current.publish_snapshot(
+                        io,
+                        pcache,
+                        rcache,
+                        &directory,
+                        chain,
+                        &file.inline,
+                        config,
+                        seed,
+                    )
                 })
             })?;
         }
         self.registry.published(file.id)?;
-        if let Err(error) = self.registry.set_chains(file.id, Some(chain), None) {
+        if let Err(error) = self.registry.set_chains(file.id, chain, None) {
             self.registry.poison();
             return Err(error);
         }
