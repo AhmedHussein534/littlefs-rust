@@ -18,7 +18,7 @@ use crate::{
     types::{Error, Result},
 };
 
-fn index(block_size: usize, off: &mut u32) -> Result<u32> {
+pub(super) fn index(block_size: usize, off: &mut u32) -> Result<u32> {
     let block_size = u32::try_from(block_size).map_err(|_| Error::InvalidConfig)?;
     if block_size < 128 {
         return Err(Error::InvalidConfig);

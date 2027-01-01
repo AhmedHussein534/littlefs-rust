@@ -1,0 +1,441 @@
+//! Fail-closed in-place migration of a restricted, consistent v1 filesystem.
+//!
+//! Every v1 metadata and CTZ block is reserved before allocating replacement
+//! directories. The inactive v1 superblock half is the final publication point.
+//! Split directories, orphan directories, shared blocks and
+//! directories that require multiple v2 metadata blocks are not supported.
+
+use alloc::vec::Vec;
+
+use super::{
+    BlockIo, Cache,
+    commit::{Commit, Source},
+    ctz, legacy,
+    lifecycle::{self, Limits, Options},
+    metadata,
+};
+use crate::{
+    BlockDevice,
+    block_device::Bounded,
+    format::{
+        LFS_NULL, LFS_TYPE_CREATE, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DIR, LFS_TYPE_DIRSTRUCT,
+        LFS_TYPE_INLINESTRUCT, LFS_TYPE_REG, LFS_TYPE_SOFTTAIL, LFS_TYPE_SUPERBLOCK, Tag,
+    },
+    types::{Error, Result},
+};
+
+struct Item {
+    name: Vec<u8>,
+    kind: u8,
+    words: [u32; 2],
+}
+
+struct Directory {
+    old: [u32; 2],
+    new: [u32; 2],
+    entries: Vec<Item>,
+}
+
+fn same_pair(a: [u32; 2], b: [u32; 2]) -> bool {
+    a == b || a == [b[1], b[0]]
+}
+
+fn reserve(used: &mut [bool], block: u32) -> Result<()> {
+    let slot = used.get_mut(block as usize).ok_or(Error::Corrupt)?;
+    if *slot {
+        return Err(Error::Corrupt);
+    }
+    *slot = true;
+    Ok(())
+}
+
+fn new_vec<T>(count: usize) -> Result<Vec<T>> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(count)
+        .map_err(|_| Error::NoMemory)?;
+    Ok(result)
+}
+
+fn directory_index(dirs: &[Directory], pair: [u32; 2]) -> Result<usize> {
+    dirs.iter()
+        .position(|dir| same_pair(dir.old, pair))
+        .ok_or(Error::Corrupt)
+}
+
+fn reserve_file<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    read: &mut Cache<'_>,
+    used: &mut [bool],
+    head: u32,
+    size: u32,
+) -> Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    let last = ctz::index(io.device.config().block_size, &mut (size - 1))? as usize;
+    if last >= used.len() {
+        return Err(Error::Corrupt);
+    }
+    let mut blocks = new_vec(last + 1)?;
+    blocks.resize(last + 1, 0);
+    let mut current = head;
+    for i in (0..=last).rev() {
+        reserve(used, current)?;
+        blocks[i] = current;
+        if i > 0 {
+            let mut pointer = [0; 4];
+            io.read(None, read, 4, current, 0, &mut pointer)?;
+            current = u32::from_le_bytes(pointer);
+        }
+    }
+    for i in 1..=last {
+        for skip in 1..=i.trailing_zeros() {
+            let mut pointer = [0; 4];
+            io.read(None, read, 4, blocks[i], 4 * skip as usize, &mut pointer)?;
+            if u32::from_le_bytes(pointer) != blocks[i - (1usize << skip)] {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_layout(dirs: &[Directory], limits: Limits, block_size: usize) -> Result<()> {
+    let mut parents = new_vec(dirs.len())?;
+    parents.resize(dirs.len(), None);
+    for (index, dir) in dirs.iter().enumerate() {
+        let mut size = if index == 0 { 44usize } else { 0 };
+        if index + 1 < dirs.len() {
+            size = size.checked_add(12).ok_or(Error::NoSpace)?;
+        }
+        let mut previous: Option<&[u8]> = None;
+        for item in &dir.entries {
+            if item.name.is_empty()
+                || item.name.len() > limits.name_max as usize
+                || item.name.contains(&0)
+                || item.name.contains(&b'/')
+                || item.name == b"."
+                || item.name == b".."
+                || previous.is_some_and(|p| p >= item.name.as_slice())
+            {
+                return Err(Error::Corrupt);
+            }
+            previous = Some(&item.name);
+            size = size
+                .checked_add(20 + item.name.len())
+                .ok_or(Error::NoSpace)?;
+            if item.kind == 0x22 {
+                let child = directory_index(dirs, item.words)?;
+                if child == 0 || parents[child].replace(index).is_some() {
+                    return Err(Error::Unsupported);
+                }
+            } else if item.kind == 0x11 {
+                if item.words[1] > limits.file_max {
+                    return Err(Error::FileTooLarge);
+                }
+            } else {
+                return Err(Error::Unsupported);
+            }
+        }
+        if dir.entries.len() + usize::from(index == 0) >= 0x3ff
+            || size > super::file::metadata_capacity(block_size, 4, lifecycle::DISK_VERSION)
+        {
+            return Err(Error::Unsupported);
+        }
+    }
+    for start in 1..dirs.len() {
+        let mut current = start;
+        for _ in 0..dirs.len() {
+            current = parents[current].ok_or(Error::Unsupported)?;
+            if current == 0 {
+                break;
+            }
+        }
+        if current != 0 {
+            return Err(Error::Unsupported);
+        }
+    }
+    Ok(())
+}
+
+fn write_directory<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    read: &mut Cache<'_>,
+    prog: &mut Cache<'_>,
+    dirs: &[Directory],
+    index: usize,
+    target: u32,
+    limits: Limits,
+    revision: u32,
+    blocks: u32,
+) -> Result<()> {
+    let mut commit = Commit::new_block(io, prog, read, target, revision, None)?;
+    if index == 0 {
+        let sb = lifecycle::Superblock {
+            version: lifecycle::DISK_VERSION,
+            block_size: io.device.config().block_size as u32,
+            block_count: blocks,
+            limits,
+        };
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_CREATE, 0, 0).0,
+            Source::Memory(&[]),
+        )?;
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_SUPERBLOCK, 0, 8).0,
+            Source::Memory(b"littlefs"),
+        )?;
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_INLINESTRUCT, 0, 24).0,
+            Source::Memory(&sb.encode()),
+        )?;
+    }
+    for (number, item) in dirs[index].entries.iter().enumerate() {
+        let id = (number + usize::from(index == 0)) as u16;
+        let kind = if item.kind == 0x22 {
+            LFS_TYPE_DIR
+        } else {
+            LFS_TYPE_REG
+        };
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_CREATE, id, 0).0,
+            Source::Memory(&[]),
+        )?;
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(kind, id, item.name.len() as u16).0,
+            Source::Memory(&item.name),
+        )?;
+        if item.kind == 0x22 {
+            let pair = dirs[directory_index(dirs, item.words)?].new;
+            let mut payload = [0; 8];
+            payload[..4].copy_from_slice(&pair[0].to_le_bytes());
+            payload[4..].copy_from_slice(&pair[1].to_le_bytes());
+            commit.attr(
+                io,
+                prog,
+                read,
+                Tag::new(LFS_TYPE_DIRSTRUCT, id, 8).0,
+                Source::Memory(&payload),
+            )?;
+        } else if item.words[1] == 0 {
+            commit.attr(
+                io,
+                prog,
+                read,
+                Tag::new(LFS_TYPE_INLINESTRUCT, id, 0).0,
+                Source::Memory(&[]),
+            )?;
+        } else {
+            let mut payload = [0; 8];
+            payload[..4].copy_from_slice(&item.words[0].to_le_bytes());
+            payload[4..].copy_from_slice(&item.words[1].to_le_bytes());
+            commit.attr(
+                io,
+                prog,
+                read,
+                Tag::new(LFS_TYPE_CTZSTRUCT, id, 8).0,
+                Source::Memory(&payload),
+            )?;
+        }
+    }
+    if let Some(next) = dirs.get(index + 1) {
+        let mut payload = [0; 8];
+        payload[..4].copy_from_slice(&next.new[0].to_le_bytes());
+        payload[4..].copy_from_slice(&next.new[1].to_le_bytes());
+        commit.attr(
+            io,
+            prog,
+            read,
+            Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8).0,
+            Source::Memory(&payload),
+        )?;
+    }
+    commit.finish(io, prog, read, lifecycle::DISK_VERSION)?;
+    Ok(())
+}
+
+/// Migrate a supported v1 filesystem in place using v2.1 metadata and its
+/// existing CTZ data blocks. All checks and space reservations precede writes.
+/// An error can leave unused blocks changed. Probe for v2 before mounting v1
+/// or retrying: publication may already have succeeded on a program or sync
+/// error, while the stale v1 superblock is still readable. Never write that
+/// stale v1 view after v2 publication.
+///
+/// This restricted implementation rejects splits, orphaned or multiply
+/// referenced directories, overlapping blocks and oversized metadata. It
+/// requires two free blocks per non-root directory. The caller must exclusively
+/// own the filesystem and discard all old handles and caches on error.
+pub fn migrate<D: BlockDevice>(
+    device: &mut D,
+    options: Options,
+    read: &mut [u8],
+    prog: &mut [u8],
+) -> Result<()> {
+    let options = options.normalized();
+    if options.disk_version != lifecycle::DISK_VERSION {
+        return Err(Error::Unsupported);
+    }
+    let limits = lifecycle::validate(device, options, read, prog)?;
+    let mut rcache = Cache::new(read);
+    let mut pcache = Cache::new(prog);
+    let mut io = BlockIo::new(device, options.geometry)?;
+    match metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        lifecycle::DISK_VERSION,
+        &mut 0,
+    ) {
+        Ok(_) => return Err(Error::AlreadyExists),
+        Err(Error::Corrupt) => {}
+        Err(error) => return Err(error),
+    }
+    rcache.drop_contents();
+    let sb = legacy::mount(&mut io, &mut rcache)?;
+    let superdir = legacy::fetch(&mut io, &mut rcache, [0, 1])?;
+    if superdir.split || !same_pair(superdir.tail, sb.root) {
+        return Err(Error::Unsupported);
+    }
+    let target = superdir.pair[1];
+    let old_super = superdir.pair[0];
+    drop(io);
+    rcache.zero();
+    let mut bounded = Bounded::new(device, sb.block_count);
+    let mut io = BlockIo::new(&mut bounded, options.geometry)?;
+    let mut used = new_vec(sb.block_count as usize)?;
+    used.resize(sb.block_count as usize, false);
+    reserve(&mut used, 0)?;
+    reserve(&mut used, 1)?;
+    let mut dirs = new_vec(sb.block_count as usize / 2)?;
+    let mut pair = sb.root;
+    while pair != [LFS_NULL; 2] {
+        if dirs.len() >= sb.block_count as usize / 2 {
+            return Err(Error::Corrupt);
+        }
+        reserve(&mut used, pair[0])?;
+        reserve(&mut used, pair[1])?;
+        let dir = legacy::fetch(&mut io, &mut rcache, pair)?;
+        if dir.split {
+            return Err(Error::Unsupported);
+        }
+        let mut entries = Vec::new();
+        let mut offset = 16;
+        while let Some(entry) = legacy::entry(&mut io, &mut rcache, &dir, offset)? {
+            if !legacy::entry_visible(&mut io, &mut rcache, &sb, &entry)? {
+                offset = entry.next_offset;
+                continue;
+            }
+            let mut name = new_vec(entry.name_len as usize)?;
+            name.resize(entry.name_len as usize, 0);
+            legacy::read_name(&mut io, &mut rcache, &dir, &entry, &mut name)?;
+            entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            entries.push(Item {
+                name,
+                kind: entry.kind & 0x7f,
+                words: entry.words,
+            });
+            offset = entry.next_offset;
+        }
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        dirs.push(Directory {
+            old: pair,
+            new: [LFS_NULL; 2],
+            entries,
+        });
+        pair = dir.tail;
+    }
+    if dirs.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    for dir in &dirs {
+        for item in &dir.entries {
+            if item.kind == 0x11 {
+                reserve_file(
+                    &mut io,
+                    &mut rcache,
+                    &mut used,
+                    item.words[0],
+                    item.words[1],
+                )?;
+            }
+        }
+    }
+    check_layout(&dirs, limits, sb.block_size as usize)?;
+    dirs[0].new = [0, 1];
+    for dir in dirs.iter_mut().skip(1) {
+        for i in 0..2 {
+            let block = used.iter().position(|used| !used).ok_or(Error::NoSpace)?;
+            used[block] = true;
+            dir.new[i] = block as u32;
+        }
+    }
+    for index in 1..dirs.len() {
+        io.erase_validate(&mut rcache, dirs[index].new[1])?;
+        write_directory(
+            &mut io,
+            &mut rcache,
+            &mut pcache,
+            &dirs,
+            index,
+            dirs[index].new[0],
+            limits,
+            1,
+            sb.block_count,
+        )?;
+        metadata::fetch(
+            &mut io,
+            &mut rcache,
+            dirs[index].new,
+            lifecycle::DISK_VERSION,
+            &mut 0,
+        )?;
+    }
+    write_directory(
+        &mut io,
+        &mut rcache,
+        &mut pcache,
+        &dirs,
+        0,
+        target,
+        limits,
+        1,
+        sb.block_count,
+    )?;
+    metadata::fetch(
+        &mut io,
+        &mut rcache,
+        [0, 1],
+        lifecycle::DISK_VERSION,
+        &mut 0,
+    )?;
+    write_directory(
+        &mut io,
+        &mut rcache,
+        &mut pcache,
+        &dirs,
+        0,
+        old_super,
+        limits,
+        2,
+        sb.block_count,
+    )?;
+    drop(io);
+    lifecycle::mount(&mut bounded, options, read, prog)?;
+    Ok(())
+}
