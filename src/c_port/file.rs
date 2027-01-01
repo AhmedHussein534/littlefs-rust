@@ -1010,6 +1010,7 @@ impl File {
         directory: &Directory,
         chain: Option<super::open_files::Chain>,
         inline: &[u8],
+        attrs: &[OpenAttribute<'_>],
         config: FileConfig,
         seed: u32,
     ) -> Result<()> {
@@ -1027,11 +1028,22 @@ impl File {
         Self::open(io, rcache, directory, self.global, self.id)?;
         io.sync(pcache, rcache, true)?;
         let limit = config.metadata_max.unwrap_or(io.device.config().block_size);
-        let needed = if chain.is_some() {
-            12
-        } else {
-            4 + inline.len()
-        };
+        let needed = attrs
+            .iter()
+            .try_fold(
+                if chain.is_some() {
+                    12usize
+                } else {
+                    4 + inline.len()
+                },
+                |total, attr| {
+                    if attr.buffer.len() > MAX_TAG_PAYLOAD {
+                        return None;
+                    }
+                    total.checked_add(4)?.checked_add(attr.buffer.len())
+                },
+            )
+            .ok_or(Error::NoSpace)?;
         let mut current = *directory;
         if !current.erased || metadata_capacity(limit, current.offset, config.disk_version) < needed
         {
@@ -1056,6 +1068,20 @@ impl File {
         };
         let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
         commit.attr(io, pcache, rcache, tag, Source::Memory(data))?;
+        for attr in attrs {
+            commit.attr(
+                io,
+                pcache,
+                rcache,
+                Tag::new(
+                    LFS_TYPE_USERATTR + u16::from(attr.kind),
+                    self.id,
+                    attr.buffer.len() as u16,
+                )
+                .0,
+                Source::Memory(attr.buffer),
+            )?;
+        }
         commit.finish(io, pcache, rcache, config.disk_version)?;
         let updated = refresh_directory(io, rcache, &current, config.disk_version, seed)?;
         let reopened = Self::open(io, rcache, &updated, self.global, self.id)?;

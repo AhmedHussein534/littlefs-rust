@@ -1251,6 +1251,115 @@ fn c_read(image: &[u8]) -> Vec<u8> {
     oracle("read", Some("record"), image, &[])
 }
 
+fn configured_append_transaction(device: &mut RecoveryCut) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 32];
+    let mut mounted = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        182,
+    )?;
+    let mut cache = [0; 128];
+    let mut value = [0; 3];
+    let mut attrs = [attributes::OpenAttribute {
+        kind: 7,
+        buffer: &mut value,
+    }];
+    let mut file = mounted.open_append_file_configured(
+        b"/record",
+        OpenFlags::RDWR | OpenFlags::APPEND,
+        &mut cache,
+        &mut attrs,
+    )?;
+    assert_eq!(file.attribute_buffer_mut(0).unwrap(), b"old");
+    file.attribute_buffer_mut(0)
+        .unwrap()
+        .copy_from_slice(b"new");
+    let mut reserved = [0; 32];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    mounted.write_append_file::<2>(&mut file, &[0xb2; 700], &mut scratch)?;
+    mounted.sync_append_file(&mut file)?;
+    file.attribute_buffer_mut(0)
+        .unwrap()
+        .copy_from_slice(b"bad");
+    mounted.close_append_file(&mut file)?;
+    mounted.try_unmount().ok().expect("handle closed");
+    Ok(())
+}
+
+#[test]
+fn mounted_configured_data_and_attributes_commit_atomically() {
+    for length in [30, 400] {
+        let old = vec![0x31; length];
+        let image = oracle(
+            "setattr",
+            Some("record"),
+            &c_write(&c_format(), &old),
+            b"old",
+        );
+        let mut expected = old.clone();
+        expected.extend_from_slice(&[0xb2; 700]);
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        configured_append_transaction(&mut complete).unwrap();
+        assert_eq!(c_read(complete.device.as_bytes()), expected);
+        assert_eq!(
+            oracle("getattr", Some("record"), complete.device.as_bytes(), &[]),
+            b"new"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(
+                    configured_append_transaction(&mut failed).is_err(),
+                    "cut {cut}"
+                );
+                let contents = c_read(failed.device.as_bytes());
+                let attr = oracle("getattr", Some("record"), failed.device.as_bytes(), &[]);
+                assert!(
+                    (contents == old && attr == b"old") || (contents == expected && attr == b"new"),
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
+}
+
 fn truncate_transaction(
     device: &mut RecoveryCut,
     old: &[u8],
