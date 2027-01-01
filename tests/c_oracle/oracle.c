@@ -81,6 +81,7 @@ static int bd_prog(const struct lfs_config *c, lfs_block_t b, lfs_off_t o,
 static int bd_erase(const struct lfs_config *c, lfs_block_t b) {
     (void)c;
     if (b >= BLOCK_COUNT) return LFS_ERR_IO;
+    if (fault_kind == 'f' && b == bad_block) return LFS_ERR_CORRUPT;
     if (fault_kind == 'b' && b >= 2) {
         if (bad_block == (lfs_block_t)-1) bad_block = b;
         if (b == bad_block) return LFS_ERR_CORRUPT;
@@ -209,6 +210,16 @@ int main(int argc, char **argv) {
             dir.erased = false;
             cut = atoi(argv[2]);
             (void)lfs_dir_orphaningcommit(&lfs, &dir, NULL, 0);
+        } else if (!strcmp(argv[1], "root-bad-compact")) {
+            lfs_mdir_t root;
+            if (lfs_dir_fetch(&lfs, &root, (const lfs_block_t[2]){0, 1}) < 0) return 24;
+            bad_block = root.pair[1];
+            fault_kind = 'f';
+            int err = lfs_dir_compact(&lfs, &root, NULL, 0, &root, 0, root.count);
+            fault_kind = 0;
+            if (lfs_unmount(&lfs) < 0) return 14;
+            if (printf("%d\n", err) < 0) return 18;
+            return 0;
         } else if (!strcmp(argv[1], "consistent")) {
             if (lfs_fs_mkconsistent(&lfs) < 0) return 20;
         } else if (!strcmp(argv[1], "bad-write")) {
