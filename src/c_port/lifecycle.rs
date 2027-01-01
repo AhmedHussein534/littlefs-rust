@@ -1090,9 +1090,46 @@ impl BufferedManagedFile<'_, '_> {
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
+    fn create_empty_automatically(&mut self, path: &[u8]) -> Result<()> {
+        use super::allocator::{RegisteredTraversalScratch, TraversalPair};
+        fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
+            let mut result = alloc::vec::Vec::new();
+            result.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+            result.resize(len, value);
+            Ok(result)
+        }
+        let count = self.registry.block_count() as usize;
+        let mut reserved = scratch(count, 0)?;
+        let mut bitmap = scratch(count.div_ceil(8), 0)?;
+        let mut pairs = scratch(count, TraversalPair::default())?;
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let namespace = self.managed.namespace()?;
+        let config = self.managed.config.file;
+        let mut seed = self.managed.mounted.seed;
+        self.with_write(|io, rcache, pcache, lookahead, registry| {
+            super::mutation::create_automatically::<64, _>(
+                &namespace,
+                io,
+                pcache,
+                rcache,
+                path,
+                config,
+                &mut seed,
+                lookahead,
+                registry,
+                &mut scratch,
+            )?;
+            Ok(())
+        })
+    }
+
     /// Open an existing file into caller-owned storage without borrowing the
     /// mount for the handle's lifetime. Creation uses the tracked namespace
-    /// transaction and retains its existing split/relocation restrictions.
+    /// transaction, automatically splitting or relocating supported metadata.
     pub fn open_buffered_file<'data, 'attrs>(
         &mut self,
         path: &[u8],
@@ -1130,25 +1167,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
                 Ok(_) => {}
                 Err(Error::NotFound) => {
-                    let namespace = self.managed.namespace()?;
-                    let config = self.managed.config.file;
-                    let mut seed = self.managed.mounted.seed;
-                    self.with_write(|io, rcache, pcache, _, registry| {
-                        super::mutation::create_tracked(
-                            registry,
-                            &namespace,
-                            io,
-                            pcache,
-                            rcache,
-                            path,
-                            &[],
-                            &mut [],
-                            config,
-                            &mut seed,
-                            || Err(Error::NoSpace),
-                        )?;
-                        Ok(())
-                    })?;
+                    self.create_empty_automatically(path)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1362,7 +1381,7 @@ impl AppendManagedFile {
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'cache, D> {
     /// Open or create a CTZ or empty inline file as an append-only snapshot.
-    /// Creating an entry retains tracked namespace split/relocation restrictions.
+    /// Creation automatically splits or relocates supported metadata.
     pub fn open_append_file(
         &mut self,
         path: &[u8],
@@ -1391,25 +1410,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 Ok(_) if flags.contains(OpenFlags::EXCL) => return Err(Error::AlreadyExists),
                 Ok(_) => {}
                 Err(Error::NotFound) => {
-                    let namespace = self.managed.namespace()?;
-                    let config = self.managed.config.file;
-                    let mut seed = self.managed.mounted.seed;
-                    self.with_write(|io, rcache, pcache, _, registry| {
-                        super::mutation::create_tracked(
-                            registry,
-                            &namespace,
-                            io,
-                            pcache,
-                            rcache,
-                            path,
-                            &[],
-                            &mut [],
-                            config,
-                            &mut seed,
-                            || Err(Error::NoSpace),
-                        )?;
-                        Ok(())
-                    })?;
+                    self.create_empty_automatically(path)?;
                 }
                 Err(error) => return Err(error),
             }

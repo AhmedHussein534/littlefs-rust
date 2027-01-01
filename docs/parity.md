@@ -48,6 +48,14 @@ are fixed up by the same registry transaction. C and Rust recovery are tested
 at each observed write/sync cut. This does not yet route namespace operations
 or split a full segment automatically; unsupported relocation remains guarded.
 
+`TrackedManaged::open_buffered_file` and `open_append_file` now create missing
+empty entries through registered snapshot allocation and automatic splitting,
+including wear-triggered relocation before a split. The mount supplies traversal
+scratch and applies all registry identity changes; it currently bounds snapshots
+to 64 live CTZ chain records. C remounts every tested write/sync cut and Rust
+recovery handles combined relocation/split interruptions. This does not yet
+automatically split every metadata mutation or bypass unsupported topology.
+
 ## Managed lifecycle boundary
 
 Against vendored v2.9.3 `lfs_init`, `lfs_mount_`, `lfs_alloc_drop`, and

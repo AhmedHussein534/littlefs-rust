@@ -292,6 +292,299 @@ fn mounted_writer_syncs_after_tracked_split_and_relocation() {
     );
 }
 
+fn automatic_nested_create<D: BlockDevice>(device: &mut D) -> littlefs_rust::Result<()> {
+    let ns = Namespace {
+        root: [0, 1],
+        disk_version: FILE_CONFIG.disk_version,
+        global: Some(GlobalState::default()),
+    };
+    let config = FileConfig {
+        block_cycles: 1,
+        metadata_max: Some(256),
+        ..FILE_CONFIG
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut rc = Cache::new(&mut read);
+    let mut pc = Cache::new(&mut prog);
+    let mut io = BlockIo::new(device, GEOMETRY)?;
+    let old_a = identity_for_path(&ns, &mut io, &mut rc, b"dir/entry-00");
+    let old_z = identity_for_path(&ns, &mut io, &mut rc, b"dir/entry-09");
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut buffers = [[0; 128]; 2];
+    let [a, z] = buffers.each_mut();
+    let mut reservations = [const { ReservationSlot::empty() }; 4];
+    let mut registry = Registry::new(&mut slots, &mut reservations, 64, 1)?;
+    let a = registry.register(old_a, Cache::new(a))?;
+    let z = registry.register(old_z, Cache::new(z))?;
+    let mut window = [0; 8];
+    let mut lookahead = Lookahead::new(64, 0, &mut window)?;
+    let mut reserved = [0; 4];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 64];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    let result = mutation::create_automatically::<4, _>(
+        &ns,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        b"dir/zzzz-long-new-file-name-to-trigger-splitting",
+        config,
+        &mut 0,
+        &mut lookahead,
+        &mut registry,
+        &mut scratch,
+    );
+    if let Err(error) = result {
+        assert!(registry.is_poisoned());
+        return Err(error);
+    }
+    let new_a = registry.identity(a)?.unwrap();
+    let new_z = registry.identity(z)?.unwrap();
+    assert_identity_equal(
+        new_a,
+        identity_for_path(&ns, &mut io, &mut rc, b"dir/entry-00"),
+    );
+    assert_identity_equal(
+        new_z,
+        identity_for_path(&ns, &mut io, &mut rc, b"dir/entry-09"),
+    );
+    assert!(
+        new_a.pair != old_a.pair && new_a.pair != [old_a.pair[1], old_a.pair[0]],
+        "wear relocation did not occur"
+    );
+    assert!(
+        new_z.pair != new_a.pair && new_z.pair != [new_a.pair[1], new_a.pair[0]],
+        "split did not occur"
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_nested_create_relocates_then_splits_and_recovers_cuts() {
+    let mut image = oracle("mkdir", Some("dir"), &c_format(), &[]);
+    for i in 0..10 {
+        image = oracle(
+            "write",
+            Some(&format!("dir/entry-{i:02}")),
+            &image,
+            b"value",
+        );
+    }
+    let mut prepared = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    discovering_compaction(&mut prepared, b"dir/entry-00", true).unwrap();
+    let image = prepared.as_bytes();
+    let mut complete = RecoveryCut {
+        device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+        cut: None,
+        operations: 0,
+        torn: false,
+    };
+    automatic_nested_create(&mut complete).unwrap();
+    assert_eq!(
+        oracle(
+            "read",
+            Some("dir/zzzz-long-new-file-name-to-trigger-splitting"),
+            complete.device.as_bytes(),
+            &[]
+        ),
+        b""
+    );
+    for torn in [false, true] {
+        for cut in 0..complete.operations {
+            let mut failed = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, image).unwrap(),
+                cut: Some(cut),
+                operations: 0,
+                torn,
+            };
+            assert!(automatic_nested_create(&mut failed).is_err());
+            let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+            assert_eq!(
+                oracle("read", Some("dir/entry-09"), &repaired, &[]),
+                b"value",
+                "cut {cut}, torn {torn}"
+            );
+            recovery::recover_orphans(
+                &mut failed.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            assert_eq!(
+                oracle("read", Some("dir/entry-09"), failed.device.as_bytes(), &[]),
+                b"value",
+                "cut {cut}, torn {torn}"
+            );
+        }
+    }
+}
+
+fn mounted_automatic_create<D: BlockDevice>(
+    device: &mut D,
+    name: &[u8],
+    append: bool,
+) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        117,
+    )?;
+    let mut cache = [0; 128];
+    let mut data = [0; 32];
+    let mut existing = mount.open_buffered_file(
+        b"/entry-09",
+        OpenFlags::RDONLY,
+        &mut data,
+        &mut cache,
+        &mut [],
+    )?;
+    let before = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    let mut created_cache = [0; 128];
+    if append {
+        let opened = mount.open_append_file(
+            name,
+            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::APPEND,
+            &mut created_cache,
+        );
+        let mut created = match opened {
+            Ok(file) => file,
+            Err(error) => {
+                assert_eq!(mount.open_file_count(), Err(Error::Unsupported));
+                return Err(error);
+            }
+        };
+        mount.close_append_file(&mut created)?;
+    } else {
+        let mut created_data = [0; 32];
+        let opened = mount.open_buffered_file(
+            name,
+            OpenFlags::RDWR | OpenFlags::CREATE,
+            &mut created_data,
+            &mut created_cache,
+            &mut [],
+        );
+        let mut created = match opened {
+            Ok(file) => file,
+            Err(error) => {
+                assert_eq!(mount.open_file_count(), Err(Error::Unsupported));
+                return Err(error);
+            }
+        };
+        let mut reserved = [0; 8];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        mount.close_buffered_file::<4>(
+            &mut created,
+            &mut [0; 128],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )?;
+    }
+    let after = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    assert!(
+        after.pair != before.pair && after.pair != [before.pair[1], before.pair[0]],
+        "expected registered file to move to split tail"
+    );
+    let mut reserved = [0; 8];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    mount.close_buffered_file::<4>(
+        &mut existing,
+        &mut [0; 128],
+        RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        },
+    )?;
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn mounted_file_creation_automatically_splits_and_recovers_cuts() {
+    let mut image = c_format();
+    for i in 0..10 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"value");
+    }
+    for (name, append) in [("a-new", false), ("z-new", true)] {
+        let mut complete = RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut: None,
+            operations: 0,
+            torn: false,
+        };
+        mounted_automatic_create(&mut complete, name.as_bytes(), append).unwrap();
+        assert_eq!(
+            oracle("read", Some(name), complete.device.as_bytes(), &[]),
+            b""
+        );
+        assert_eq!(
+            oracle("read", Some("entry-09"), complete.device.as_bytes(), &[]),
+            b"value"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = RecoveryCut {
+                    device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                    cut: Some(cut),
+                    operations: 0,
+                    torn,
+                };
+                assert!(mounted_automatic_create(&mut failed, name.as_bytes(), append).is_err());
+                assert_eq!(
+                    oracle("read", Some("entry-09"), failed.device.as_bytes(), &[]),
+                    b"value",
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
+}
+
 fn mounted_relocation_fixture(mut image: Vec<u8>) -> Vec<u8> {
     let config = FileConfig {
         block_cycles: 1,

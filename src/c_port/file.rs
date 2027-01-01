@@ -509,7 +509,7 @@ impl File {
         Ok(TrackedMutations { value, changes })
     }
 
-    fn create_in_chain_with_split_reported<D: BlockDevice>(
+    pub(super) fn create_in_chain_with_split_reported<D: BlockDevice>(
         io: &mut BlockIo<'_, D>,
         pcache: &mut Cache<'_>,
         rcache: &mut Cache<'_>,
@@ -2169,6 +2169,7 @@ fn publish<D: BlockDevice>(
 }
 
 // Match the compaction decision in publish_inner before allocating file data.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn rewrite_requires_compaction(
     directory: &Directory,
     size: usize,
