@@ -380,6 +380,119 @@ mod migration_tests {
         }
     }
 
+    fn orphan_fixture() -> [u8; 8192] {
+        let mut image = *include_bytes!("c_v1_7_2.img");
+        image.copy_within(2 * 512 + 31..2 * 512 + 65, 2 * 512 + 16);
+        image[2 * 512 + 4..2 * 512 + 8].copy_from_slice(&54u32.to_le_bytes());
+        rewrite_crc(&mut image, 2);
+        image
+    }
+
+    fn verify_orphan(image: &mut [u8]) {
+        use littlefs_rust::c_port::{file::File, metadata};
+        let mut dev = SliceBlockDevice::new(CFG, image).unwrap();
+        let root = lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64])
+            .unwrap()
+            .root;
+        let mut io = BlockIo::new(&mut dev, GEOMETRY).unwrap();
+        let mut data = [0; 64];
+        let mut cache = Cache::new(&mut data);
+        let mut last = root;
+        while last.split {
+            last = metadata::fetch(
+                &mut io,
+                &mut cache,
+                last.tail,
+                lifecycle::DISK_VERSION,
+                &mut 0,
+            )
+            .unwrap();
+        }
+        let dir = metadata::fetch(
+            &mut io,
+            &mut cache,
+            last.tail,
+            lifecycle::DISK_VERSION,
+            &mut 0,
+        )
+        .unwrap();
+        let file = File::open(&mut io, &mut cache, &dir, None, 0).unwrap();
+        let mut result = [0; 10];
+        let n = file
+            .read_at(&mut io, &mut cache, &dir, 0, &mut result)
+            .unwrap();
+        assert_eq!(&result[..n], b"nested");
+    }
+
+    #[test]
+    fn orphan_directory_is_preserved_and_matches_c_after_interruptions() {
+        let input = orphan_fixture();
+        let mut image = input;
+        let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+        migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        verify_orphan(&mut image);
+        if oracle(&image, "check-orphan").is_some() {
+            let mut c_image = oracle(&input, "migrate").unwrap();
+            verify_orphan(&mut c_image);
+            oracle(&c_image, "check-orphan").unwrap();
+        }
+        let mut baseline = input;
+        let mut complete = Fault {
+            image: &mut baseline,
+            call: 0,
+            fail: usize::MAX,
+            mode: 0,
+        };
+        migration::migrate(&mut complete, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+        let calls = complete.call;
+        for mode in 0..3 {
+            for cut in 0..calls {
+                let mut image = input;
+                let mut fault = Fault {
+                    image: &mut image,
+                    call: 0,
+                    fail: cut,
+                    mode,
+                };
+                assert!(
+                    migration::migrate(&mut fault, options(), &mut [0; 64], &mut [0; 64]).is_err()
+                );
+                let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+                if lifecycle::mount(&mut dev, options(), &mut [0; 64], &mut [0; 64]).is_err() {
+                    with_io(&mut image, |io, cache| {
+                        let sb = legacy::mount(io, cache).unwrap();
+                        let root = legacy::fetch(io, cache, sb.root).unwrap();
+                        let dir = legacy::fetch(io, cache, root.tail).unwrap();
+                        let file = legacy::entry(io, cache, &dir, 16).unwrap().unwrap();
+                        let mut data = [0; 10];
+                        let n = legacy::read_file(io, cache, &sb, &file, 0, &mut data).unwrap();
+                        assert_eq!(&data[..n], b"nested");
+                    });
+                    let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+                    migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
+                }
+                verify_orphan(&mut image);
+                oracle(&image, "check-orphan");
+            }
+        }
+    }
+
+    #[test]
+    fn cyclic_orphan_topology_is_rejected_without_writes() {
+        let mut image = orphan_fixture();
+        image[5 * 512 + 16] = 0x22;
+        image[5 * 512 + 20..5 * 512 + 24].copy_from_slice(&5u32.to_le_bytes());
+        image[5 * 512 + 24..5 * 512 + 28].copy_from_slice(&4u32.to_le_bytes());
+        rewrite_crc(&mut image, 5);
+        let original = image;
+        let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
+        assert_eq!(
+            migration::migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(image, original);
+    }
+
     #[test]
     fn no_space_and_split_fail_before_writing() {
         let mut no_space = *include_bytes!("c_v1_7_2.img");

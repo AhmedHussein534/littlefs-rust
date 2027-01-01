@@ -65,8 +65,15 @@ int main(int argc, char **argv) {
         return fwrite(image, 1, sizeof image, stdout) == sizeof image ? 0 : 5;
     }
     if (strcmp(argv[1], "check") && strcmp(argv[1], "check-move") &&
-            strcmp(argv[1], "check-shared") && strcmp(argv[1], "check-shared-large")) return 2;
+            strcmp(argv[1], "check-shared") && strcmp(argv[1], "check-shared-large") &&
+            strcmp(argv[1], "check-orphan")) return 2;
     if (lfs_mount(&lfs, &cfg)) return 6;
+    if (!strcmp(argv[1], "check-orphan")) {
+        struct lfs_info info;
+        if (lfs_stat(&lfs, "dir", &info) != LFS_ERR_NOENT ||
+                check(&lfs, "alpha", "v1-data", 7) || check(&lfs, "large", NULL, 2000)) return 7;
+        return lfs_unmount(&lfs) ? 8 : 0;
+    }
     if (!strcmp(argv[1], "check-move")) {
         struct lfs_info info;
         if (lfs_stat(&lfs, "alpha", &info) != LFS_ERR_NOENT ||

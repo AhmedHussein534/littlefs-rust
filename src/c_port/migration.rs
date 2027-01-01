@@ -2,7 +2,7 @@
 //!
 //! Every v1 metadata and CTZ block is reserved before allocating replacement
 //! directories. The inactive v1 superblock half is the final publication point.
-//! Split directories, orphan directories and
+//! Split directories, cyclic or multiply referenced directory graphs and
 //! directories that require multiple v2 metadata blocks are not supported.
 
 use alloc::vec::Vec;
@@ -155,12 +155,12 @@ fn check_layout(dirs: &[Directory], limits: Limits, block_size: usize) -> Result
     for start in 1..dirs.len() {
         let mut current = start;
         for _ in 0..dirs.len() {
-            current = parents[current].ok_or(Error::Unsupported)?;
-            if current == 0 {
-                break;
+            match parents[current] {
+                Some(parent) => current = parent,
+                None => break,
             }
         }
-        if current != 0 {
+        if parents[current].is_some() {
             return Err(Error::Unsupported);
         }
     }
@@ -285,7 +285,7 @@ fn write_directory<D: BlockDevice>(
 /// error, while the stale v1 superblock is still readable. Never write that
 /// stale v1 view after v2 publication.
 ///
-/// This restricted implementation rejects splits, orphaned or multiply
+/// This restricted implementation rejects splits, cyclic or multiply
 /// referenced directories, metadata/data overlap and oversized metadata. It
 /// requires two free blocks per non-root directory. The caller must exclusively
 /// own the filesystem and discard all old handles and caches on error.
