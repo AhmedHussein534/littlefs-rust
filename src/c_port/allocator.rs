@@ -1137,6 +1137,7 @@ pub(super) struct MetadataAttempt<'a, D> {
     attempted_fresh: bool,
     touched_other: bool,
     other_fault: core::cell::Cell<bool>,
+    fresh_read_fault: core::cell::Cell<bool>,
 }
 
 impl<'a, D> MetadataAttempt<'a, D> {
@@ -1147,11 +1148,16 @@ impl<'a, D> MetadataAttempt<'a, D> {
             attempted_fresh: false,
             touched_other: false,
             other_fault: core::cell::Cell::new(false),
+            fresh_read_fault: core::cell::Cell::new(false),
         }
     }
 
     pub(super) fn can_retry(&self) -> bool {
         self.attempted_fresh && !self.touched_other && !self.other_fault.get()
+    }
+
+    pub(super) fn can_retry_active(&self) -> bool {
+        self.can_retry() && !self.fresh_read_fault.get()
     }
 }
 
@@ -1162,8 +1168,12 @@ impl<D: BlockDevice> BlockDevice for MetadataAttempt<'_, D> {
 
     fn read(&self, block: u32, off: usize, out: &mut [u8]) -> Result<()> {
         let result = self.device.read(block, off, out);
-        if !self.fresh.contains(&block) && result.is_err() {
-            self.other_fault.set(true);
+        if result.is_err() {
+            if self.fresh.contains(&block) {
+                self.fresh_read_fault.set(true);
+            } else {
+                self.other_fault.set(true);
+            }
         }
         result
     }

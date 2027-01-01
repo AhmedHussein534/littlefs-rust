@@ -1090,23 +1090,45 @@ impl File {
                 inline,
             )
         };
-        let mut commit = Commit::append(io, pcache, &current, config.metadata_max)?;
-        commit.attr(io, pcache, rcache, tag, Source::Memory(data))?;
-        for attr in attrs {
-            commit.attr(
-                io,
-                pcache,
-                rcache,
-                Tag::new(
-                    LFS_TYPE_USERATTR + u16::from(attr.kind),
-                    self.id,
-                    attr.buffer.len() as u16,
-                )
-                .0,
-                Source::Memory(attr.buffer),
-            )?;
+        let mut retried = false;
+        loop {
+            let mut attempt =
+                super::allocator::MetadataAttempt::new(&mut *io.device, [current.pair[0]; 2]);
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                (|| {
+                    let mut commit =
+                        Commit::append(&mut traced, pcache, &current, config.metadata_max)?;
+                    commit.attr(&mut traced, pcache, rcache, tag, Source::Memory(data))?;
+                    for attr in attrs {
+                        commit.attr(
+                            &mut traced,
+                            pcache,
+                            rcache,
+                            Tag::new(
+                                LFS_TYPE_USERATTR + u16::from(attr.kind),
+                                self.id,
+                                attr.buffer.len() as u16,
+                            )
+                            .0,
+                            Source::Memory(attr.buffer),
+                        )?;
+                    }
+                    commit.finish(&mut traced, pcache, rcache, config.disk_version)
+                })()
+            };
+            match outcome {
+                Ok(_) => break,
+                Err(Error::Corrupt) if !retried && attempt.can_retry_active() => {
+                    pcache.zero();
+                    rcache.drop_contents();
+                    current =
+                        compact_directory(io, pcache, rcache, &current, self.global, config, seed)?;
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        commit.finish(io, pcache, rcache, config.disk_version)?;
         let updated = refresh_directory(io, rcache, &current, config.disk_version, seed)?;
         let reopened = Self::open(io, rcache, &updated, self.global, self.id)?;
         if reopened.ctz_chain() != chain
@@ -2602,6 +2624,27 @@ pub(super) fn compact_directory<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
 ) -> Result<Directory> {
+    if directory.pair == [0, 1] || directory.pair == [1, 0] {
+        let mut attempt =
+            super::allocator::MetadataAttempt::new(&mut *io.device, [directory.pair[1]; 2]);
+        let result = {
+            let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+            compact_directory_inner(
+                &mut traced,
+                pcache,
+                rcache,
+                directory,
+                global,
+                config,
+                seed,
+                None,
+            )
+        };
+        return match result {
+            Err(Error::Corrupt) if attempt.can_retry() => Err(Error::NoSpace),
+            other => other,
+        };
+    }
     compact_directory_inner(io, pcache, rcache, directory, global, config, seed, None)
 }
 
@@ -4940,7 +4983,7 @@ mod tests {
                 0,
                 || panic!("metadata must not relocate")
             ),
-            Err(Error::Corrupt)
+            Err(Error::NoSpace)
         );
         pcache.zero();
         rcache.drop_contents();
