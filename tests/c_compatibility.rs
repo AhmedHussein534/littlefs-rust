@@ -1379,6 +1379,126 @@ fn mounted_sync_expands_due_root_and_recovers_cuts() {
     }
 }
 
+fn mounted_mkdir_split<D: BlockDevice>(device: &mut D, name: &[u8]) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        116,
+    )?;
+    let mut cache = [0; 128];
+    let mut data = [0; 128];
+    let mut file = mount.open_buffered_file(
+        b"/entry-09",
+        OpenFlags::RDONLY,
+        &mut data,
+        &mut cache,
+        &mut [],
+    )?;
+    let before = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    mount.mkdir_path(name)?;
+    let after = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    assert_ne!(before.pair, after.pair);
+    mount.stat(name)?;
+    let mut reserved = [0; 8];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    mount.close_buffered_file::<4>(
+        &mut file,
+        &mut [0; 128],
+        RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        },
+    )?;
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn mounted_mkdir_splits_and_recovers_each_cut() {
+    let mut image = c_format();
+    for i in 0..10 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"value");
+    }
+    for name in ["a-dir", "z-dir"] {
+        let make = |cut, torn| RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        };
+        let mut complete = make(None, false);
+        mounted_mkdir_split(&mut complete, name.as_bytes()).unwrap();
+        assert_eq!(
+            oracle("exists", Some(name), complete.device.as_bytes(), &[]),
+            [2]
+        );
+        assert_eq!(
+            oracle("read", Some("entry-09"), complete.device.as_bytes(), &[]),
+            b"value"
+        );
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = make(Some(cut), torn);
+                assert!(mounted_mkdir_split(&mut failed, name.as_bytes()).is_err());
+                let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                assert_eq!(
+                    oracle("read", Some("entry-09"), &repaired, &[]),
+                    b"value",
+                    "cut {cut}, torn {torn}"
+                );
+                recovery::recover_orphans(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                assert_eq!(
+                    oracle("read", Some("entry-09"), failed.device.as_bytes(), &[]),
+                    b"value",
+                    "cut {cut}, torn {torn}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn mounted_relocation_sync_recovers_at_every_write_cut() {
     let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");

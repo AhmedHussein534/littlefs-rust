@@ -2117,6 +2117,84 @@ fn split_directory_inner<D: BlockDevice>(
     Ok((head, tail))
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn split_point_for_insert<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    insertion_id: u16,
+    required: usize,
+    config: FileConfig,
+) -> Result<Option<u16>> {
+    let block_size = io.device.config().block_size;
+    let limit = config.metadata_max.unwrap_or(block_size);
+    if block_size < 128 || limit < 128 || limit > block_size || limit % io.geometry.prog_size != 0 {
+        return Err(Error::InvalidConfig);
+    }
+    let has_attrs = metadata::has_user_attributes(io, rcache, directory)?;
+    let total = split_copy_range(
+        io,
+        pcache,
+        rcache,
+        directory,
+        0,
+        directory.count,
+        has_attrs,
+        None,
+    )?;
+    let capacity = metadata_capacity(limit, 4, config.disk_version);
+    let old_tail = usize::from(directory.tail[0] != LFS_NULL) * 12;
+    let mut share = GlobalState::default();
+    metadata::xor_global_state(io, rcache, directory, &mut share)?;
+    let share_size = usize::from(share != GlobalState::default()) * 16;
+    let prog = io.geometry.prog_size;
+    let fits = |size: usize| {
+        size <= capacity
+            && size
+                .checked_add(24)
+                .and_then(|n| n.checked_add(prog - 1))
+                .map(|n| n / prog * prog)
+                .is_some_and(|offset| {
+                    metadata_capacity(limit, offset, config.disk_version) >= required
+                })
+    };
+    if directory.count < 0x3ff && total.checked_add(old_tail + share_size).is_some_and(fits) {
+        return Ok(None);
+    }
+    let mut choice: Option<(usize, u16)> = None;
+    let mut head = 0usize;
+    for split in 1..directory.count {
+        head = head
+            .checked_add(split_copy_range(
+                io,
+                pcache,
+                rcache,
+                directory,
+                split - 1,
+                split,
+                has_attrs,
+                None,
+            )?)
+            .ok_or(Error::NoSpace)?;
+        let tail = total.checked_sub(head).ok_or(Error::Corrupt)?;
+        let head_size = head.checked_add(12 + share_size).ok_or(Error::NoSpace)?;
+        let tail_size = tail.checked_add(old_tail).ok_or(Error::NoSpace)?;
+        let score = head_size.max(tail_size);
+        if score <= capacity
+            && fits(if insertion_id < split {
+                head_size
+            } else {
+                tail_size
+            })
+            && choice.is_none_or(|(best, _)| score < best)
+        {
+            choice = Some((score, split));
+        }
+    }
+    choice.map(|(_, split)| Some(split)).ok_or(Error::NoSpace)
+}
+
 fn split_copy_range<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
     pcache: &mut Cache<'_>,

@@ -897,6 +897,112 @@ pub fn expand_root_registered<const N: usize, D: BlockDevice>(
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn split_segment_registered<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    global: metadata::GlobalState,
+    at: u16,
+    config: FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<()> {
+    let result = registry.metadata_reported_transaction(|registry| {
+        loop {
+            let a = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                directory,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let b = allocate_from_registry_snapshot::<N, D>(
+                io,
+                rcache,
+                directory,
+                config.disk_version,
+                lookahead,
+                registry,
+                scratch,
+            )?;
+            let mut attempt = MetadataAttempt::new(&mut *io.device, [a, b]);
+            let outcome = {
+                let mut traced = BlockIo::new(&mut attempt, io.geometry)?;
+                file::split_directory(
+                    &mut traced,
+                    pcache,
+                    rcache,
+                    directory,
+                    global,
+                    at,
+                    [a, b],
+                    config,
+                    seed,
+                )
+            };
+            match outcome {
+                Err(Error::Corrupt) if attempt.can_retry() => {
+                    pcache.zero();
+                    rcache.drop_contents();
+                }
+                Err(error) => return Err(error),
+                Ok((_, tail)) => {
+                    return Ok((
+                        (),
+                        [MetadataChange::Split {
+                            pair: directory.pair,
+                            tail: tail.pair,
+                            at,
+                        }],
+                    ));
+                }
+            }
+        }
+    });
+    match result {
+        Ok(_) => {
+            commit_lookahead(lookahead);
+            Ok(())
+        }
+        Err(error) => {
+            lookahead.failed = true;
+            registry.poison();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn mkdir_path_registered<const N: usize, D: BlockDevice>(
+    ns: &super::namespace::Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
+    lookahead: &mut Lookahead<'_>,
+    registry: &mut Registry<'_, '_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+    change: MetadataChange,
+) -> Result<Directory> {
+    registry.metadata_transaction(&[change], |registry| {
+        let allocator = MetadataSnapshotAllocator::<N> {
+            lookahead,
+            registry,
+            scratch,
+            version: config.disk_version,
+        };
+        super::mutation::mkdir(ns, io, pcache, rcache, path, config, seed, allocator)
+    })
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn remove_path_registered<const N: usize, D: BlockDevice>(
     ns: &super::namespace::Namespace,
     io: &mut BlockIo<'_, D>,
