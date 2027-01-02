@@ -230,18 +230,7 @@ fn check_layout(
             }
         }
     }
-    for start in 1..dirs.len() {
-        let mut current = start;
-        for _ in 0..dirs.len() {
-            if parents[current] == usize::MAX {
-                break;
-            }
-            current = parents[current];
-        }
-        if parents[current] != usize::MAX {
-            return Err(Error::Unsupported);
-        }
-    }
+    // Orphans can form cycles (`rename("a", "a/b")`), which C migrates too.
     Ok(())
 }
 
@@ -418,9 +407,9 @@ fn write_segment<D: BlockDevice>(
 }
 
 /// Migrate using only caller-provided caches and scratch. V1 split directories,
-/// shared CTZ chains, acyclic orphan directories, v2 splitting and allocatable
+/// shared CTZ chains, orphan directories, v2 splitting and allocatable
 /// bad-block retries are supported. Under space pressure, directory segments
-/// can reuse an inactive legacy metadata half. Cyclic/multiply referenced
+/// can reuse an inactive legacy metadata half. Multiply referenced
 /// directories and metadata/data overlap fail closed. As with the allocation-backed variant,
 /// fixed superblock failures are not relocatable and the old v1 view may remain
 /// readable briefly after v2 publication. Always probe v2 first after an error.

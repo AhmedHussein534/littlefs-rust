@@ -38,18 +38,13 @@ be incomplete.
 9. **Handle semantics differ from C:** `FileHandle` buffers the whole file, and
    an unregistered `DirectFileHandle` publishes each write immediately.
 
-## Recovery, growth and migration
+## Recovery and growth
 
 10. **Half-orphan repair that needs splitting or relocation.**
     `RecoveryFilesystemTraversal` exists, but does not make this safe by itself.
 11. **Growth that needs relocation.** Growth also fails when the old geometry
     has too few usable blocks (not compared with C), and `no-alloc` builds only
     compact the same pair.
-12. **Migration free space.** Extra output segments need two free blocks each;
-    this is not proven to be C's minimum.
-13. **Migration layouts.** Cyclic or multiply referenced directories and
-    metadata/data overlap are rejected. Check which of these C migrates
-    correctly and port those.
 
 ## Verification
 
@@ -71,6 +66,8 @@ Treat these as gaps only if exact C behavior is required.
   success and leaves that state set.
 - Migrating a directory referenced twice is rejected. In C's result, removing
   one name leaves the other's file blocks open to reuse.
+- Migrating a corrupt image in which file data overlaps metadata, or a file's
+  block chain loops, is rejected.
 - Uncertain identity-changing commits require a remount.
 - Relocation walks are bounded by the filesystem size.
 - Disk v2.0 appends compact when the erased tail is not clean.

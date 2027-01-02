@@ -461,9 +461,32 @@ mod migration_tests {
         assert_eq!(&result[..n], b"nested");
     }
 
+    /// The state left by `rename("dir", "dir/self")`: an orphan containing itself.
+    fn cyclic_orphan_fixture() -> [u8; 8192] {
+        let mut image = orphan_fixture();
+        let block = 5 * 512;
+        let size = u32::from_le_bytes(image[block + 4..block + 8].try_into().unwrap());
+        let start = block + size as usize - 4;
+        image[start..start + 4].copy_from_slice(&[0x22, 8, 0, 4]);
+        image[start + 4..start + 8].copy_from_slice(&5u32.to_le_bytes());
+        image[start + 8..start + 12].copy_from_slice(&4u32.to_le_bytes());
+        image[start + 12..start + 16].copy_from_slice(b"self");
+        image[block + 4..block + 8].copy_from_slice(&(size + 16).to_le_bytes());
+        rewrite_crc(&mut image, 5);
+        image
+    }
+
     #[test]
     fn orphan_directory_is_preserved_and_matches_c_after_interruptions() {
-        let input = orphan_fixture();
+        check_orphan_migration(orphan_fixture());
+    }
+
+    #[test]
+    fn cyclic_orphan_directory_is_preserved_and_matches_c_after_interruptions() {
+        check_orphan_migration(cyclic_orphan_fixture());
+    }
+
+    fn check_orphan_migration(input: [u8; 8192]) {
         let mut image = input;
         let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
         migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]).unwrap();
@@ -510,22 +533,6 @@ mod migration_tests {
                 oracle(&image, "check-orphan");
             }
         }
-    }
-
-    #[test]
-    fn cyclic_orphan_topology_is_rejected_without_writes() {
-        let mut image = orphan_fixture();
-        image[5 * 512 + 16] = 0x22;
-        image[5 * 512 + 20..5 * 512 + 24].copy_from_slice(&5u32.to_le_bytes());
-        image[5 * 512 + 24..5 * 512 + 28].copy_from_slice(&4u32.to_le_bytes());
-        rewrite_crc(&mut image, 5);
-        let original = image;
-        let mut dev = SliceBlockDevice::new(CFG, &mut image).unwrap();
-        assert_eq!(
-            migrate(&mut dev, options(), &mut [0; 64], &mut [0; 64]),
-            Err(Error::Unsupported)
-        );
-        assert_eq!(image, original);
     }
 
     fn split_fixture() -> [u8; 8192] {

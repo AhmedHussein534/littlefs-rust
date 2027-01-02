@@ -2,7 +2,7 @@
 //!
 //! Every v1 metadata and CTZ block is reserved before allocating replacement
 //! directories. The inactive v1 superblock half is the final publication point.
-//! Cyclic or multiply referenced directory graphs are not supported.
+//! Multiply referenced directories are not supported.
 
 use alloc::vec::Vec;
 
@@ -118,9 +118,9 @@ fn reserve_file<D: BlockDevice>(
 }
 
 fn check_layout(dirs: &[Directory], limits: Limits) -> Result<()> {
-    let mut parents = new_vec(dirs.len())?;
-    parents.resize(dirs.len(), None);
-    for (index, dir) in dirs.iter().enumerate() {
+    let mut referenced = new_vec(dirs.len())?;
+    referenced.resize(dirs.len(), false);
+    for dir in dirs {
         let mut previous: Option<&[u8]> = None;
         for item in &dir.entries {
             if item.name.is_empty()
@@ -136,7 +136,7 @@ fn check_layout(dirs: &[Directory], limits: Limits) -> Result<()> {
             previous = Some(&item.name);
             if item.kind == 0x22 {
                 let child = directory_index(dirs, item.words)?;
-                if child == 0 || parents[child].replace(index).is_some() {
+                if child == 0 || core::mem::replace(&mut referenced[child], true) {
                     return Err(Error::Unsupported);
                 }
             } else if item.kind == 0x11 {
@@ -148,18 +148,7 @@ fn check_layout(dirs: &[Directory], limits: Limits) -> Result<()> {
             }
         }
     }
-    for start in 1..dirs.len() {
-        let mut current = start;
-        for _ in 0..dirs.len() {
-            match parents[current] {
-                Some(parent) => current = parent,
-                None => break,
-            }
-        }
-        if parents[current].is_some() {
-            return Err(Error::Unsupported);
-        }
-    }
+    // Orphans can form cycles (`rename("a", "a/b")`), which C migrates too.
     Ok(())
 }
 
@@ -345,7 +334,7 @@ fn write_directory<D: BlockDevice>(
 /// error, while the stale v1 superblock is still readable. Never write that
 /// stale v1 view after v2 publication.
 ///
-/// This restricted implementation rejects cyclic or multiply referenced
+/// This restricted implementation rejects multiply referenced
 /// directories and metadata/data overlap. Additional segments without a
 /// reusable legacy pair require two free blocks. The caller must exclusively
 /// own the filesystem and discard all old handles and caches on error.
