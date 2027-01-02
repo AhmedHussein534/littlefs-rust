@@ -1234,8 +1234,7 @@ fn c_optional_attribute(image: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-#[test]
-fn wear_due_attribute_append_relocates_and_recovers_cuts() {
+fn wear_due_attribute_image() -> (Vec<u8>, u32) {
     let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
     let image = oracle("write", Some("dir/second"), &image, b"other");
     let mut image = oracle("setattr", Some("dir/record"), &image, b"old");
@@ -1266,6 +1265,12 @@ fn wear_due_attribute_append_relocates_and_recovers_cuts() {
         image = oracle("write", Some("dir/record"), &image, b"nested");
     }
     let active = active.expect("failed to prepare wear-due append");
+    (image, active)
+}
+
+#[test]
+fn wear_due_attribute_append_relocates_and_recovers_cuts() {
+    let (image, active) = wear_due_attribute_image();
     for remove in [false, true] {
         for mode in [MetadataFailure::Program, MetadataFailure::SilentProgram] {
             let mut device = BadMetadataDevice {
@@ -1325,6 +1330,150 @@ fn wear_due_attribute_append_relocates_and_recovers_cuts() {
                         || value == if remove { None } else { Some(b"new".to_vec()) }
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn wear_due_file_remove_relocates_and_recovers_cuts() {
+    let (image, active) = wear_due_attribute_image();
+    for mode in [MetadataFailure::Program, MetadataFailure::SilentProgram] {
+        let mut device = BadMetadataDevice {
+            inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            mode,
+            bad: Some(active),
+            failed: false,
+            erases: Vec::new(),
+        };
+        mounted_remove_relocation(&mut device).unwrap();
+        assert!(device.failed);
+        assert_eq!(
+            oracle("exists", Some("dir/record"), device.inner.as_bytes(), &[]),
+            [0]
+        );
+        assert_eq!(
+            oracle("read", Some("dir/second"), device.inner.as_bytes(), &[]),
+            b"other"
+        );
+    }
+    struct ProgramThenCorrupt {
+        device: MemoryBlockDevice,
+        active: u32,
+        failed: bool,
+    }
+    impl BlockDevice for ProgramThenCorrupt {
+        fn config(&self) -> Config {
+            self.device.config()
+        }
+        fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+            self.device.read(block, off, out)
+        }
+        fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+            self.device.erase(block)
+        }
+        fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+            self.device.prog(block, off, data)?;
+            if block == self.active && !self.failed {
+                let mut data = [0; 128];
+                let mut cache = Cache::new(&mut data);
+                let mut io = BlockIo::new(&mut self.device, GEOMETRY)?;
+                let ns = Namespace {
+                    root: [0, 1],
+                    disk_version: FILE_CONFIG.disk_version,
+                    global: Some(GlobalState::default()),
+                };
+                if matches!(
+                    ns.resolve(&mut io, &mut cache, b"dir/record", &mut 0),
+                    Err(Error::NotFound)
+                ) {
+                    self.failed = true;
+                    return Err(Error::Corrupt);
+                }
+            }
+            Ok(())
+        }
+        fn sync(&mut self) -> littlefs_rust::Result<()> {
+            self.device.sync()
+        }
+    }
+    let mut device = ProgramThenCorrupt {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        active,
+        failed: false,
+    };
+    mounted_remove_relocation(&mut device).unwrap();
+    assert!(device.failed);
+    assert_eq!(
+        oracle("exists", Some("dir/record"), device.device.as_bytes(), &[]),
+        [0]
+    );
+    let make = |cut, torn| BadMetadataDevice {
+        inner: RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        },
+        mode: MetadataFailure::SilentProgram,
+        bad: Some(active),
+        failed: false,
+        erases: Vec::new(),
+    };
+    let mut complete = make(None, false);
+    mounted_remove_relocation(&mut complete).unwrap();
+    for torn in [false, true] {
+        for cut in 0..complete.inner.operations {
+            let mut failed = make(Some(cut), torn);
+            assert!(mounted_remove_relocation(&mut failed).is_err());
+            let repaired = oracle(
+                "mkconsistent",
+                Some("-"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            let exists = oracle("exists", Some("dir/record"), &repaired, &[]);
+            assert!(exists == [0] || exists == [1], "cut {cut} torn {torn}");
+            if exists == [1] {
+                assert_eq!(
+                    oracle("read", Some("dir/record"), &repaired, &[]),
+                    b"nested"
+                );
+            }
+            assert_eq!(oracle("read", Some("dir/second"), &repaired, &[]), b"other");
+            admin::mkconsistent(
+                &mut failed.inner.device,
+                recovery_options(),
+                &mut [0; 128],
+                &mut [0; 128],
+            )
+            .unwrap();
+            let exists = oracle(
+                "exists",
+                Some("dir/record"),
+                failed.inner.device.as_bytes(),
+                &[],
+            );
+            assert!(exists == [0] || exists == [1], "cut {cut} torn {torn}");
+            if exists == [1] {
+                assert_eq!(
+                    oracle(
+                        "read",
+                        Some("dir/record"),
+                        failed.inner.device.as_bytes(),
+                        &[]
+                    ),
+                    b"nested"
+                );
+            }
+            assert_eq!(
+                oracle(
+                    "read",
+                    Some("dir/second"),
+                    failed.inner.device.as_bytes(),
+                    &[]
+                ),
+                b"other"
+            );
         }
     }
 }
