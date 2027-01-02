@@ -1940,6 +1940,7 @@ impl<D: BlockDevice> BlockTraversal<D> for RegisteredFilesystemTraversal<'_, '_,
             visit,
             self.disk_version,
             self.registry.traversal_chains()?,
+            self.registry.directory_pairs(),
             self.reserved,
             self.bitmap,
             &mut nodes,
@@ -1966,6 +1967,7 @@ impl<D: BlockDevice> BlockTraversal<D> for BufferedFilesystemTraversal<'_> {
             visit,
             self.disk_version,
             self.in_flight.iter().copied(),
+            core::iter::empty(),
             self.reserved,
             self.bitmap,
             &mut nodes,
@@ -1997,6 +1999,7 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
             visit,
             self.disk_version,
             self.in_flight.iter().copied(),
+            core::iter::empty(),
             self.reserved,
             &mut visited,
             &mut nodes,
@@ -2011,6 +2014,7 @@ fn traverse_filesystem<'a, D: BlockDevice>(
     visit: &mut dyn FnMut(u32) -> Result<()>,
     disk_version: u32,
     in_flight: impl IntoIterator<Item = InFlightChain<'a>>,
+    directory_pairs: impl IntoIterator<Item = [u32; 2]>,
     reserved: &[u32],
     visited: &mut [u8],
     nodes: &mut impl PairStorage,
@@ -2036,6 +2040,9 @@ fn traverse_filesystem<'a, D: BlockDevice>(
     };
     queue_pair(nodes, [0, 1], count)?;
     queue_pair(nodes, directory.pair, count)?;
+    for pair in directory_pairs {
+        queue_pair(nodes, pair, count)?;
+    }
     let mut index = 0;
     while index < nodes.nodes().len() {
         let pair = nodes.nodes()[index].pair;

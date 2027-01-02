@@ -4976,6 +4976,183 @@ fn partial_overwrite_retries_with_original_suffix_like_c() {
     }
 }
 
+#[test]
+fn mounted_directory_cursors_follow_mutations_like_c() {
+    use littlefs_rust::c_port::open_files::DirectorySlot;
+    let image = c_format();
+    let expected = oracle("directory-fixups", Some("/"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut files = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 32];
+    let mut directories = [DirectorySlot::empty(), DirectorySlot::empty()];
+    let mut mount = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        213,
+    )
+    .unwrap();
+    mount.attach_directory_slots(&mut directories).unwrap();
+    mount.mkdir_path(b"/a").unwrap();
+    mount.mkdir_path(b"/c").unwrap();
+    let d1 = mount.open_directory(b"/").unwrap();
+    let d2 = mount.open_directory(b"/").unwrap();
+    assert!(matches!(mount.open_directory(b"/"), Err(Error::NoMemory)));
+    let mut name = [0; 256];
+    for _ in 0..3 {
+        mount.read_directory_into(d1, &mut name).unwrap().unwrap();
+    }
+    for _ in 0..2 {
+        mount.read_directory_into(d2, &mut name).unwrap().unwrap();
+    }
+    mount.mkdir_path(b"/b").unwrap();
+    let mut actual = vec![
+        mount.tell_directory(d1).unwrap() as u8,
+        mount.tell_directory(d2).unwrap() as u8,
+    ];
+    actual.push(
+        mount
+            .read_directory_into(d1, &mut name)
+            .unwrap()
+            .unwrap()
+            .name[0],
+    );
+    actual.push(
+        mount
+            .read_directory_into(d2, &mut name)
+            .unwrap()
+            .unwrap()
+            .name[0],
+    );
+    mount.rename_path(b"/c", b"/z").unwrap();
+    actual.push(mount.tell_directory(d1).unwrap() as u8);
+    actual.push(mount.tell_directory(d2).unwrap() as u8);
+    actual.push(
+        mount
+            .read_directory_into(d2, &mut name)
+            .unwrap()
+            .unwrap()
+            .name[0],
+    );
+    mount.remove_path(b"/a").unwrap();
+    actual.push(mount.tell_directory(d2).unwrap() as u8);
+    actual.push(
+        mount
+            .read_directory_into(d2, &mut name)
+            .unwrap()
+            .unwrap()
+            .name[0],
+    );
+    mount.seek_directory(d2, 2).unwrap();
+    actual.push(
+        mount
+            .read_directory_into(d2, &mut name)
+            .unwrap()
+            .unwrap()
+            .name[0],
+    );
+    actual.push(mount.tell_directory(d2).unwrap() as u8);
+    assert_eq!(actual, expected);
+    let mut mount = mount
+        .try_unmount()
+        .err()
+        .expect("open directories must prevent unmount");
+    mount.close_directory(d1).unwrap();
+    mount.close_directory(d2).unwrap();
+    assert_eq!(mount.close_directory(d1), Err(Error::BadFile));
+    assert!(mount.try_unmount().is_ok());
+}
+
+#[test]
+fn unlinked_open_directory_stays_pinned_until_close() {
+    use littlefs_rust::c_port::open_files::DirectorySlot;
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &c_format()).unwrap();
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut files = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 32];
+    let mut directories = [DirectorySlot::empty()];
+    let mut mount = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        214,
+    )
+    .unwrap();
+    mount.attach_directory_slots(&mut directories).unwrap();
+    mount.mkdir_path(b"/gone").unwrap();
+    let dir = mount.open_directory(b"/gone").unwrap();
+    mount.remove_path(b"/gone").unwrap();
+    for path in [b"/a", b"/b", b"/c", b"/d"] {
+        mount.mkdir_path(path).unwrap();
+    }
+    let mut name = [0; 32];
+    assert_eq!(
+        mount
+            .read_directory_into(dir, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"."
+    );
+    assert_eq!(
+        mount
+            .read_directory_into(dir, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b".."
+    );
+    assert!(mount.read_directory_into(dir, &mut name).unwrap().is_none());
+    mount.seek_directory(dir, 0).unwrap();
+    assert_eq!(
+        mount
+            .read_directory_into(dir, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"."
+    );
+    mount.close_directory(dir).unwrap();
+    assert!(mount.try_unmount().is_ok());
+}
+
 struct PublishCut {
     device: MemoryBlockDevice,
     cut: std::rc::Rc<std::cell::Cell<Option<usize>>>,
