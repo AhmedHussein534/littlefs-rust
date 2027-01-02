@@ -404,6 +404,28 @@ pub struct DirCursor {
 }
 
 impl DirCursor {
+    pub(crate) fn validate_for_mount<D: BlockDevice>(
+        &self,
+        io: &mut BlockIo<'_, D>,
+        cache: &mut Cache<'_>,
+        namespace: Namespace,
+        seed: &mut u32,
+    ) -> Result<()> {
+        if self.namespace.root != namespace.root
+            || self.namespace.disk_version != namespace.disk_version
+            || self.namespace.global != namespace.global
+            || self.detached
+            || self.refresh
+        {
+            return Err(Error::Unsupported);
+        }
+        if namespace.fetch(io, cache, self.dir.pair, seed)? != self.dir {
+            return Err(Error::Unsupported);
+        }
+        namespace.fetch(io, cache, self.head, seed)?;
+        Ok(())
+    }
+
     pub(crate) fn pinned_pairs(&self) -> [[u32; 2]; 2] {
         [self.head, self.dir.pair]
     }

@@ -265,11 +265,35 @@ struct TrackedFile<'cache> {
 pub struct DirectoryId(FileId);
 
 /// Caller-owned storage for one tracked directory cursor.
-pub struct DirectorySlot {
-    cursor: Option<(DirectoryId, super::namespace::DirCursor)>,
+pub struct DirectorySlot<'cursor> {
+    cursor: Option<(DirectoryId, DirectoryStorage<'cursor>)>,
 }
 
-impl DirectorySlot {
+enum DirectoryStorage<'cursor> {
+    Owned(super::namespace::DirCursor),
+    Borrowed(&'cursor mut super::namespace::DirCursor),
+}
+
+impl core::ops::Deref for DirectoryStorage<'_> {
+    type Target = super::namespace::DirCursor;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(cursor) => cursor,
+            Self::Borrowed(cursor) => cursor,
+        }
+    }
+}
+
+impl core::ops::DerefMut for DirectoryStorage<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(cursor) => cursor,
+            Self::Borrowed(cursor) => cursor,
+        }
+    }
+}
+
+impl DirectorySlot<'_> {
     pub const fn empty() -> Self {
         Self { cursor: None }
     }
@@ -309,7 +333,7 @@ pub(super) enum AppendProgress {
 pub struct Registry<'slots, 'cache> {
     files: &'slots mut [FileSlot<'cache>],
     reservations: &'slots mut [ReservationSlot],
-    directories: &'slots mut [DirectorySlot],
+    directories: &'slots mut [DirectorySlot<'slots>],
     block_count: u32,
     revision: u64,
     incarnation: u64,
@@ -351,7 +375,10 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
     }
 
     /// Attach caller-owned slots before opening tracked directory cursors.
-    pub fn attach_directory_slots(&mut self, slots: &'slots mut [DirectorySlot]) -> Result<()> {
+    pub fn attach_directory_slots(
+        &mut self,
+        slots: &'slots mut [DirectorySlot<'slots>],
+    ) -> Result<()> {
         self.check()?;
         if self.metadata_active
             || !self.directories.is_empty()
@@ -366,6 +393,20 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
     pub(crate) fn register_directory(
         &mut self,
         cursor: super::namespace::DirCursor,
+    ) -> Result<DirectoryId> {
+        self.register_directory_storage(DirectoryStorage::Owned(cursor))
+    }
+
+    pub(crate) fn register_borrowed_directory(
+        &mut self,
+        cursor: &'slots mut super::namespace::DirCursor,
+    ) -> Result<DirectoryId> {
+        self.register_directory_storage(DirectoryStorage::Borrowed(cursor))
+    }
+
+    fn register_directory_storage(
+        &mut self,
+        cursor: DirectoryStorage<'slots>,
     ) -> Result<DirectoryId> {
         self.check()?;
         if self.metadata_active {
@@ -396,7 +437,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .iter_mut()
             .filter_map(|slot| slot.cursor.as_mut())
             .find(|(key, _)| *key == id)
-            .map(|(_, cursor)| cursor)
+            .map(|(_, cursor)| &mut **cursor)
             .ok_or(Error::BadFile)
     }
 
@@ -665,7 +706,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .iter()
             .filter_map(|slot| slot.cursor.as_ref())
         {
-            let mut cursor = *cursor;
+            let mut cursor = **cursor;
             cursor.apply_metadata_changes(changes)?;
         }
         self.metadata_reported_transaction(|registry| {
@@ -719,7 +760,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             .iter()
             .filter_map(|slot| slot.cursor.as_ref())
         {
-            let mut cursor = *cursor;
+            let mut cursor = **cursor;
             cursor.apply_metadata_changes(changes_slice)?;
         }
         guard.registry.bump()?;
