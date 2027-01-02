@@ -307,6 +307,7 @@ pub struct Registry<'slots, 'cache> {
     revision: u64,
     incarnation: u64,
     next_id: u64,
+    append_progress: Option<u32>,
     poisoned: bool,
     metadata_active: bool,
 }
@@ -334,6 +335,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             revision: 0,
             incarnation,
             next_id: 1,
+            append_progress: None,
             poisoned: false,
             metadata_active: false,
         })
@@ -413,6 +415,15 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
 
     pub(crate) fn has_open_directories(&self) -> bool {
         self.directories.iter().any(|slot| slot.cursor.is_some())
+    }
+
+    pub(super) fn set_append_progress(&mut self, progress: Option<u32>) {
+        self.append_progress = progress;
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn take_append_progress(&mut self) -> Option<u32> {
+        self.append_progress.take()
     }
 
     pub fn revision(&self) -> u64 {
