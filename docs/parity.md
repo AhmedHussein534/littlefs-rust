@@ -348,8 +348,8 @@ attach caller-owned `DirectorySlot` storage, open directory IDs, and read,
 seek, tell and close them without allocation. Ordered splices, renames, splits
 and relocations update registered cursors; their head and current pairs are
 pinned during allocation even after unlink. C comparisons cover concurrent
-cursors across mkdir, rename and removal, and an unlinked-cursor test checks
-pinning. Detached cursors fail closed on reads requiring their old pair; seek
+cursors across mkdir, rename and removal; another test keeps a cursor open
+across a split and hard-tail relocation. An unlinked-cursor test checks pinning. Detached cursors fail closed on reads requiring their old pair; seek
 can rewind to a still-pinned head. Unregistered standalone `DirCursor`, legacy
 file handles and unflushed inline caches cannot be used concurrently with tracked
 mutations. Arbitrary external writes and full C mlist/error parity remain

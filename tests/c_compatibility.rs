@@ -205,6 +205,7 @@ fn mounted_writer_syncs_after_tracked_split_and_relocation() {
     let mut lookahead = [0; 8];
     let mut slots = [const { FileSlot::empty() }; 2];
     let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut directories = [littlefs_rust::c_port::open_files::DirectorySlot::empty()];
     let mut mounted = lifecycle::mount_managed_writable(
         &mut device,
         options,
@@ -216,6 +217,15 @@ fn mounted_writer_syncs_after_tracked_split_and_relocation() {
         113,
     )
     .unwrap();
+    mounted.attach_directory_slots(&mut directories).unwrap();
+    let directory = mounted.open_directory(b"/").unwrap();
+    let mut name = [0; 32];
+    for _ in 0..3 {
+        mounted
+            .read_directory_into(directory, &mut name)
+            .unwrap()
+            .unwrap();
+    }
     let mut cache = [0; 128];
     let mut contents = [0; 64];
     let mut handle = mounted
@@ -266,6 +276,32 @@ fn mounted_writer_syncs_after_tracked_split_and_relocation() {
             Ok(())
         })
         .unwrap();
+    assert_eq!(
+        mounted
+            .read_directory_into(directory, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"zulu"
+    );
+    mounted.seek_directory(directory, 2).unwrap();
+    assert_eq!(
+        mounted
+            .read_directory_into(directory, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"alpha"
+    );
+    assert_eq!(
+        mounted
+            .read_directory_into(directory, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"zulu"
+    );
+    mounted.close_directory(directory).unwrap();
     mounted.registry_mut().published(file_id).unwrap();
     let mut reserved = [0; 8];
     let mut bitmap = [0; 8];
