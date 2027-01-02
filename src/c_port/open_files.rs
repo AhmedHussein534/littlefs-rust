@@ -421,6 +421,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.append_progress = progress;
     }
 
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub(super) fn take_append_progress(&mut self) -> Option<u32> {
         self.append_progress.take()
     }
