@@ -3890,6 +3890,105 @@ fn relocation_splits_expanded_root_and_recovers_cuts() {
 }
 
 #[test]
+fn relocation_splits_fixed_root_and_recovers_cuts() {
+    for prefix in ["a", "f"] {
+        let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+        let image = oracle("write", Some("record"), &image, b"keeper");
+        let mut image = image;
+        for i in 0..8 {
+            image = oracle("write", Some(&format!("{prefix}{i:02}")), &image, b"v");
+        }
+        image = mounted_relocation_fixture(image);
+        let mut probe = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let initial =
+            lifecycle::mount(&mut probe, recovery_options(), &mut [0; 128], &mut [0; 128])
+                .unwrap()
+                .root;
+        assert!(!initial.split);
+        let make = |cut, torn| RecoveryCut {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            cut,
+            operations: 0,
+            torn,
+        };
+        let mut complete = make(None, false);
+        mounted_child_with_expanded_root_preparation(&mut complete, false).unwrap();
+        let mut probe = MemoryBlockDevice::from_bytes(CONFIG, complete.device.as_bytes()).unwrap();
+        let root = lifecycle::mount(&mut probe, recovery_options(), &mut [0; 128], &mut [0; 128])
+            .unwrap()
+            .root;
+        assert!(root.split, "fixed root did not split");
+        let mut read = [0; 128];
+        let mut cache = Cache::new(&mut read);
+        let mut io = BlockIo::new(&mut probe, GEOMETRY).unwrap();
+        let ns = Namespace {
+            root: root.pair,
+            disk_version: FILE_CONFIG.disk_version,
+            global: Some(GlobalState::default()),
+        };
+        let parent = identity_for_path(&ns, &mut io, &mut cache, b"dir").pair;
+        assert_eq!(parent.contains(&0) && parent.contains(&1), prefix == "f");
+        assert_eq!(
+            oracle("read", Some("dir/record"), complete.device.as_bytes(), &[]),
+            b"Xested"
+        );
+        for mode in [MetadataFailure::Erase, MetadataFailure::SilentProgram] {
+            let mut bad = BadMetadataDevice {
+                inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                mode,
+                bad: None,
+                failed: false,
+                erases: Vec::new(),
+            };
+            mounted_child_with_expanded_root_preparation(&mut bad, false).unwrap();
+            assert!(bad.failed);
+            assert_eq!(
+                oracle("read", Some("dir/record"), bad.inner.as_bytes(), &[]),
+                b"Xested"
+            );
+        }
+        for torn in [false, true] {
+            for cut in 0..complete.operations {
+                let mut failed = make(Some(cut), torn);
+                assert!(mounted_child_with_expanded_root_preparation(&mut failed, false).is_err());
+                let repaired = oracle("mkconsistent", Some("-"), failed.device.as_bytes(), &[]);
+                let content = oracle("read", Some("dir/record"), &repaired, &[]);
+                assert!(
+                    content == b"nested" || content == b"Xested",
+                    "cut {cut} torn {torn}"
+                );
+                assert_eq!(oracle("read", Some("record"), &repaired, &[]), b"keeper");
+                assert_eq!(
+                    oracle("read", Some(&format!("{prefix}07")), &repaired, &[]),
+                    b"v"
+                );
+                admin::mkconsistent(
+                    &mut failed.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                let content = oracle("read", Some("dir/record"), failed.device.as_bytes(), &[]);
+                assert!(
+                    content == b"nested" || content == b"Xested",
+                    "cut {cut} torn {torn}"
+                );
+                assert_eq!(
+                    oracle(
+                        "read",
+                        Some(&format!("{prefix}07")),
+                        failed.device.as_bytes(),
+                        &[]
+                    ),
+                    b"v"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn expanded_root_relocates_and_recovers_each_cut() {
     let image = oracle("write", Some("record"), &c_format(), b"original");
     let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
