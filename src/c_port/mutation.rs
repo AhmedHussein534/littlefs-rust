@@ -375,10 +375,37 @@ pub fn rename_automatically<const N: usize, D: BlockDevice>(
                 },
                 replace: destination.entry_type.is_some(),
             };
-            return super::allocator::rename_path_registered::<N, D>(
+            let attempt = super::allocator::rename_path_registered::<N, D>(
                 &active_ns, io, pcache, cache, old, new, config, seed, lookahead, registry,
                 scratch, change,
-            );
+            )?;
+            if let Some(directory) = attempt {
+                return Ok(directory);
+            }
+            let old_after = tracked_lookup(&active_ns, io, cache, old, config, *seed)?;
+            let new_after = tracked_lookup(&active_ns, io, cache, new, config, *seed)?;
+            match (old_after.entry_type, new_after.entry_type) {
+                (None, Some(after_kind)) if after_kind == kind => {
+                    return registry.metadata_transaction(&[change], |_| Ok(new_after.directory));
+                }
+                (Some(before_kind), None) if before_kind == kind => {
+                    let (_, _, root) =
+                        super::allocator::compact_directory_discovering_with_root::<N, D>(
+                            io,
+                            pcache,
+                            cache,
+                            &old_after.directory,
+                            ns.global.unwrap(),
+                            config,
+                            *seed,
+                            lookahead,
+                            registry,
+                            scratch,
+                        )?;
+                    active_ns.root = root.pair;
+                }
+                _ => return Err(Error::Corrupt),
+            }
         }
         Err(Error::Unsupported)
     })
@@ -1374,7 +1401,25 @@ pub fn rename<D: BlockDevice>(
     new: &[u8],
     config: FileConfig,
     seed: &mut u32,
+    allocator: impl BlockAllocator<D>,
+) -> Result<Directory> {
+    rename_signalling(
+        ns, io, pcache, cache, old, new, config, seed, allocator, false, &mut false,
+    )
+}
+
+pub(super) fn rename_signalling<D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    cache: &mut Cache<'_>,
+    old: &[u8],
+    new: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
     mut allocator: impl BlockAllocator<D>,
+    retry_enabled: bool,
+    needs_relocation: &mut bool,
 ) -> Result<Directory> {
     check(ns, config)?;
     let (head, name) = parent(ns, io, cache, old, seed)?;
@@ -1596,9 +1641,23 @@ pub fn rename<D: BlockDevice>(
                 Source::Memory(&share_bytes),
             ));
         }
-        let mut updated = file::commit_metadata_attrs(
-            io, pcache, cache, &target, ns.global, config, *seed, &updates,
-        )?;
+        let mut updated = if retry_enabled && same && destination.entry_type.is_none() {
+            file::commit_metadata_attrs_signalling(
+                io,
+                pcache,
+                cache,
+                &target,
+                ns.global,
+                config,
+                *seed,
+                &updates,
+                needs_relocation,
+            )
+        } else {
+            file::commit_metadata_attrs(
+                io, pcache, cache, &target, ns.global, config, *seed, &updates,
+            )
+        }?;
         if !same {
             file::commit_tail_and_state(
                 io,
@@ -1648,7 +1707,7 @@ pub fn rename<D: BlockDevice>(
         allocator.committed();
         Ok(updated)
     })();
-    if result.is_err() {
+    if result.is_err() && !*needs_relocation {
         allocator.failed();
     }
     result
