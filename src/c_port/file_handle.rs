@@ -188,6 +188,8 @@ pub struct FileHandle<'a, 'b> {
     len: usize,
     pos: u32,
     dirty: bool,
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    tracked: Option<super::open_files::FileId>,
 }
 
 impl<'a, 'b> FileHandle<'a, 'b> {
@@ -365,7 +367,73 @@ impl<'a, 'b> FileHandle<'a, 'b> {
             config,
             len,
             pos: 0,
+            #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+            tracked: None,
         })
+    }
+
+    /// Register this exact handle before any tracked mutation can occur.
+    /// Once attached, publish and close only through the tracked methods.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn register_tracked<'cache, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, 'cache, D>,
+        cache: &'cache mut [u8],
+    ) -> Result<()> {
+        if self.tracker.poisoned || self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.tracked =
+            Some(mount.register_legacy_snapshot(self.directory, self.file, self.config, cache)?);
+        Ok(())
+    }
+
+    /// Publish this handle using its current registered identity.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn sync_tracked<const N: usize, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        scratch: &mut [u8],
+        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        if self.tracker.poisoned {
+            return Err(Error::Unsupported);
+        }
+        let id = self.tracked.ok_or(Error::BadFile)?;
+        let mut view = super::lifecycle::BufferedManagedFile {
+            id,
+            buffer: self.buffer,
+            attrs: self.attrs.as_deref_mut().unwrap_or(&mut []),
+            flags: self.flags,
+            max: self.config.file_max,
+            len: self.len,
+            pos: self.pos,
+            dirty: self.dirty,
+            erred: false,
+            closed: false,
+        };
+        let result = mount.sync_buffered_file::<N>(&mut view, scratch, traversal);
+        self.dirty = view.dirty;
+        if view.erred {
+            self.tracker.poisoned = true;
+        }
+        result
+    }
+
+    /// Sync and unregister this handle from its mount.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn close_tracked<const N: usize, D: BlockDevice>(
+        mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        scratch: &mut [u8],
+        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        self.sync_tracked::<N, D>(mount, scratch, traversal)?;
+        mount
+            .registry_mut()
+            .unregister(self.tracked.ok_or(Error::BadFile)?)?;
+        self.tracked = None;
+        Ok(())
     }
 
     pub fn tell(&self) -> u32 {
@@ -471,6 +539,10 @@ impl<'a, 'b> FileHandle<'a, 'b> {
         mut allocate: impl BlockAllocator<D>,
     ) -> Result<()> {
         if self.tracker.poisoned {
+            return Err(Error::Unsupported);
+        }
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if self.tracked.is_some() {
             return Err(Error::Unsupported);
         }
         if !self.dirty {

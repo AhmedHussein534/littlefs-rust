@@ -880,6 +880,39 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 .is_ok()
     }
 
+    /// Attach an already-open serialized snapshot before any concurrent mutation.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn register_legacy_snapshot(
+        &mut self,
+        directory: &metadata::Directory,
+        file: super::file::File,
+        config: super::file::FileConfig,
+        cache: &'cache mut [u8],
+    ) -> Result<super::open_files::FileId> {
+        if config != self.managed.config.file
+            || cache.len() != self.managed.config.geometry().cache_size as usize
+        {
+            return Err(Error::Invalid);
+        }
+        let global = self.managed.mounted.global_state;
+        self.with_read(|io, rcache| {
+            let current = metadata::fetch(io, rcache, directory.pair, config.disk_version, &mut 0)?;
+            if current != *directory
+                || super::file::File::open(io, rcache, &current, Some(global), file.id())? != file
+            {
+                return Err(Error::Unsupported);
+            }
+            Ok(())
+        })?;
+        self.registry.register(
+            super::open_files::Identity {
+                pair: directory.pair,
+                id: file.id(),
+            },
+            Cache::new(cache),
+        )
+    }
+
     pub fn registry_mut(&mut self) -> &mut super::open_files::Registry<'slots, 'cache> {
         &mut self.registry
     }
@@ -1061,16 +1094,16 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
 pub struct BufferedManagedFile<'data, 'attrs> {
-    id: super::open_files::FileId,
-    buffer: &'data mut [u8],
-    attrs: &'data mut [super::attributes::OpenAttribute<'attrs>],
-    flags: super::file_handle::OpenFlags,
-    max: u32,
-    len: usize,
-    pos: u32,
-    dirty: bool,
-    erred: bool,
-    closed: bool,
+    pub(super) id: super::open_files::FileId,
+    pub(super) buffer: &'data mut [u8],
+    pub(super) attrs: &'data mut [super::attributes::OpenAttribute<'attrs>],
+    pub(super) flags: super::file_handle::OpenFlags,
+    pub(super) max: u32,
+    pub(super) len: usize,
+    pub(super) pos: u32,
+    pub(super) dirty: bool,
+    pub(super) erred: bool,
+    pub(super) closed: bool,
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]

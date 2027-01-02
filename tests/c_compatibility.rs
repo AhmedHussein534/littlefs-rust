@@ -184,6 +184,130 @@ fn c_reads_concurrent_buffered_mounted_file_and_attributes() {
 }
 
 #[test]
+fn legacy_buffered_handles_follow_tracked_rename_and_remove() {
+    let image = oracle("write", Some("alpha"), &c_format(), b"first");
+    let image = oracle("write", Some("zulu"), &image, b"last");
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        114,
+    )
+    .unwrap();
+    let root = mounted.managed().root();
+    let config = mounted.managed().config().file;
+    let global = mounted.managed().global_state();
+    let mut first_dir = root;
+    let mut second_dir = root;
+    let mut first_tracker = HandleTracker::new();
+    let mut second_tracker = HandleTracker::new();
+    let mut first_buffer = [0; 64];
+    let mut second_buffer = [0; 64];
+    let mut first = mounted
+        .with_write(|io, rcache, pcache, _, _| {
+            FileHandle::open(
+                &mut first_tracker,
+                io,
+                pcache,
+                rcache,
+                &mut first_dir,
+                global,
+                b"alpha",
+                OpenFlags::RDWR,
+                &mut first_buffer,
+                &mut [0; 128],
+                config,
+                0,
+                || Err(Error::NoSpace),
+            )
+        })
+        .unwrap();
+    let mut second = mounted
+        .with_write(|io, rcache, pcache, _, _| {
+            FileHandle::open(
+                &mut second_tracker,
+                io,
+                pcache,
+                rcache,
+                &mut second_dir,
+                global,
+                b"zulu",
+                OpenFlags::RDWR,
+                &mut second_buffer,
+                &mut [0; 128],
+                config,
+                0,
+                || Err(Error::NoSpace),
+            )
+        })
+        .unwrap();
+    let mut first_cache = [0; 128];
+    let mut second_cache = [0; 128];
+    first
+        .register_tracked(&mut mounted, &mut first_cache)
+        .unwrap();
+    second
+        .register_tracked(&mut mounted, &mut second_cache)
+        .unwrap();
+    first.write(b"new!!").unwrap();
+    second.write(b"lost").unwrap();
+    mounted.rename_path(b"/alpha", b"/omega").unwrap();
+    mounted.remove_path(b"/zulu").unwrap();
+    let mut reserved = [0; 8];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    first
+        .close_tracked::<4, _>(
+            &mut mounted,
+            &mut [0; 128],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    second
+        .close_tracked::<4, _>(
+            &mut mounted,
+            &mut [0; 128],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )
+        .unwrap();
+    let device = mounted.try_unmount().ok().unwrap();
+    assert_eq!(
+        oracle("read", Some("omega"), device.as_bytes(), &[]),
+        b"new!!"
+    );
+}
+
+#[test]
 fn mounted_writer_syncs_after_tracked_split_and_relocation() {
     let image = oracle("write", Some("alpha"), &c_format(), b"first");
     let image = oracle("write", Some("zulu"), &image, b"last");

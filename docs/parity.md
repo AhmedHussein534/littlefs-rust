@@ -233,8 +233,12 @@ and attribute buffers together; changing a buffer after a successful sync
 does not dirty it again. Close syncs before removing the handle. Metadata
 commits also fix up all open identities, including insertion, removal, split,
 and relocation, and deleted handles do not publish their dirty metadata.
-The older buffered `FileHandle` supports serialized sync/close visibility but
-does not participate in the registry or these concurrent fixups.
+The older buffered `FileHandle` normally requires serialized access. In
+allocation-enabled builds, `register_tracked` can attach an existing handle
+before concurrent mutation; `sync_tracked` and `close_tracked` then resolve
+its current identity through the mount. Stale snapshots are rejected, and
+regular untracked sync is disabled after attachment. Direct and legacy
+read-only handles remain serialized and do not receive concurrent fixups.
 `TrackedManaged::open_buffered_file` additionally supports multiple caller-
 buffered read/write handles. Sync and close resolve current registry identities,
 keep deleted files detached, and atomically publish configured attributes with
