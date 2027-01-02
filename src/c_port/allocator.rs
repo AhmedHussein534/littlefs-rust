@@ -670,7 +670,7 @@ fn allocate_from_registry_snapshot<const N: usize, D: BlockDevice>(
     LookaheadAllocator::new(lookahead, traversal).allocate(io, rcache, directory)
 }
 
-fn commit_lookahead(lookahead: &mut Lookahead<'_>) {
+pub(super) fn commit_lookahead(lookahead: &mut Lookahead<'_>) {
     if !lookahead.failed {
         lookahead.start = ((lookahead.start as u64 + lookahead.next as u64)
             % lookahead.block_count as u64) as u32;
@@ -952,6 +952,22 @@ pub(super) fn split_segment_registered<const N: usize, D: BlockDevice>(
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) enum MkdirAttempt {
+    Published(Directory),
+    Relocate([u32; 2]),
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+struct MkdirChange(Option<MetadataChange>);
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+impl AsRef<[MetadataChange]> for MkdirChange {
+    fn as_ref(&self) -> &[MetadataChange] {
+        self.0.as_slice()
+    }
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn mkdir_path_registered<const N: usize, D: BlockDevice>(
     ns: &super::namespace::Namespace,
     io: &mut BlockIo<'_, D>,
@@ -964,16 +980,43 @@ pub(super) fn mkdir_path_registered<const N: usize, D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     scratch: &mut RegisteredTraversalScratch<'_>,
     change: MetadataChange,
-) -> Result<Directory> {
-    registry.metadata_transaction(&[change], |registry| {
-        let allocator = MetadataSnapshotAllocator::<N> {
-            lookahead,
-            registry,
-            scratch,
-            version: config.disk_version,
-        };
-        super::mutation::mkdir(ns, io, pcache, rcache, path, config, seed, allocator)
-    })
+) -> Result<MkdirAttempt> {
+    registry
+        .metadata_reported_transaction(|registry| {
+            let allocator = MetadataSnapshotAllocator::<N> {
+                lookahead,
+                registry,
+                scratch,
+                version: config.disk_version,
+            };
+            let mut needs_relocation = false;
+            let mut created_pair = None;
+            let result = super::mutation::mkdir_signalling(
+                ns,
+                io,
+                pcache,
+                rcache,
+                path,
+                config,
+                seed,
+                allocator,
+                true,
+                &mut needs_relocation,
+                &mut created_pair,
+            );
+            match result {
+                Ok(directory) => Ok((
+                    MkdirAttempt::Published(directory),
+                    MkdirChange(Some(change)),
+                )),
+                Err(Error::Unsupported) if needs_relocation => Ok((
+                    MkdirAttempt::Relocate(created_pair.ok_or(Error::Corrupt)?),
+                    MkdirChange(None),
+                )),
+                Err(error) => Err(error),
+            }
+        })
+        .map(|(attempt, _)| attempt)
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
