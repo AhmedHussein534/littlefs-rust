@@ -599,10 +599,72 @@ pub fn mkdir_automatically<const N: usize, D: BlockDevice>(
                 pair: current.directory.pair,
                 id: current.id,
             };
-            super::allocator::mkdir_path_registered::<N, D>(
+            let original_tail = current.directory.tail;
+            let attempt = super::allocator::mkdir_path_registered::<N, D>(
                 &active_ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch,
                 change,
-            )
+            )?;
+            match attempt {
+                super::allocator::MkdirAttempt::Published(directory) => Ok(directory),
+                super::allocator::MkdirAttempt::Relocate(child_pair) => registry
+                    .after_metadata_commit(|registry| {
+                        let found = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+                        if found.entry_type.is_some() {
+                            let entry = active_ns.resolve(io, rcache, path, seed)?;
+                            let actual_pair = active_ns.entry_pair(io, rcache, &entry)?;
+                            let child = metadata::fetch(
+                                io,
+                                rcache,
+                                actual_pair,
+                                config.disk_version,
+                                seed,
+                            )?;
+                            if found.entry_type != Some(LFS_TYPE_DIR)
+                                || !same_pair(child_pair, actual_pair)
+                                || found.directory.split
+                                || !same_pair(found.directory.tail, child_pair)
+                                || child.split
+                                || child.count != 0
+                                || !same_pair(child.tail, original_tail)
+                            {
+                                return Err(Error::Corrupt);
+                            }
+                            super::allocator::commit_lookahead(lookahead);
+                            return registry
+                                .metadata_transaction(&[change], |_| Ok(found.directory));
+                        }
+                        super::allocator::commit_lookahead(lookahead);
+                        let (_, _, root) =
+                            super::allocator::compact_directory_discovering_with_root::<N, D>(
+                                io,
+                                pcache,
+                                rcache,
+                                &found.directory,
+                                global,
+                                config,
+                                *seed,
+                                lookahead,
+                                registry,
+                                scratch,
+                            )?;
+                        active_ns.root = root.pair;
+                        let current = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+                        if current.entry_type.is_some() {
+                            return Err(Error::Corrupt);
+                        }
+                        let change = MetadataChange::Insert {
+                            pair: current.directory.pair,
+                            id: current.id,
+                        };
+                        match super::allocator::mkdir_path_registered::<N, D>(
+                            &active_ns, io, pcache, rcache, path, config, seed, lookahead,
+                            registry, scratch, change,
+                        )? {
+                            super::allocator::MkdirAttempt::Published(directory) => Ok(directory),
+                            super::allocator::MkdirAttempt::Relocate(_) => Err(Error::Unsupported),
+                        }
+                    }),
+            }
         };
         if split.is_some() {
             registry.after_metadata_commit(create)
@@ -1010,7 +1072,25 @@ pub fn mkdir<D: BlockDevice>(
     path: &[u8],
     config: FileConfig,
     seed: &mut u32,
+    allocator: impl BlockAllocator<D>,
+) -> Result<Directory> {
+    mkdir_signalling(
+        ns, io, pcache, rcache, path, config, seed, allocator, false, &mut false, &mut None,
+    )
+}
+
+pub(super) fn mkdir_signalling<D: BlockDevice>(
+    ns: &Namespace,
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    path: &[u8],
+    config: FileConfig,
+    seed: &mut u32,
     mut allocator: impl BlockAllocator<D>,
+    retry_enabled: bool,
+    needs_relocation: &mut bool,
+    created_pair: &mut Option<[u32; 2]>,
 ) -> Result<Directory> {
     check(ns, config)?;
     let (head, name) = parent(ns, io, rcache, path, seed)?;
@@ -1159,34 +1239,44 @@ pub fn mkdir<D: BlockDevice>(
         } else {
             (Tag::new(LFS_TYPE_SOFTTAIL, 0x3ff, 8), &pair)
         };
-        let updated = file::commit_metadata_attrs(
-            io,
-            pcache,
-            rcache,
-            &dir,
-            ns.global,
-            config,
-            *seed,
-            &[
-                (
-                    Tag::new(LFS_TYPE_CREATE, found.id, 0).0,
-                    Source::Memory(&[]),
-                ),
-                (
-                    Tag::new(LFS_TYPE_DIR, found.id, name.len() as u16).0,
-                    Source::Memory(name),
-                ),
-                (
-                    Tag::new(LFS_TYPE_DIRSTRUCT, found.id, 8).0,
-                    Source::Memory(&pair),
-                ),
-                (extra_tag.0, Source::Memory(extra_data)),
-            ],
-        )?;
+        let attrs = [
+            (
+                Tag::new(LFS_TYPE_CREATE, found.id, 0).0,
+                Source::Memory(&[]),
+            ),
+            (
+                Tag::new(LFS_TYPE_DIR, found.id, name.len() as u16).0,
+                Source::Memory(name),
+            ),
+            (
+                Tag::new(LFS_TYPE_DIRSTRUCT, found.id, 8).0,
+                Source::Memory(&pair),
+            ),
+            (extra_tag.0, Source::Memory(extra_data)),
+        ];
+        let updated = if dir.split || !retry_enabled {
+            file::commit_metadata_attrs(io, pcache, rcache, &dir, ns.global, config, *seed, &attrs)
+        } else {
+            let result = file::commit_metadata_attrs_signalling(
+                io,
+                pcache,
+                rcache,
+                &dir,
+                ns.global,
+                config,
+                *seed,
+                &attrs,
+                needs_relocation,
+            );
+            if *needs_relocation {
+                *created_pair = Some([a, b]);
+            }
+            result
+        }?;
         allocator.committed();
         Ok(updated)
     })();
-    if result.is_err() {
+    if result.is_err() && !*needs_relocation {
         allocator.failed();
     }
     result
