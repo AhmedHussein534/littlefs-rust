@@ -2200,11 +2200,17 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let partial_append = file
                 .chain
                 .filter(|chain| start >= old_size && chain.size > old_size);
-            let partial_overwrite = file
-                .chain
-                .filter(|chain| original.is_some() && start < old_size && chain.size > start);
-            file.retry_data =
-                file.chain == prefix || partial_append.is_some() || partial_overwrite.is_some();
+            let partial_overwrite = file.chain.filter(|chain| {
+                start < old_size
+                    && chain.size > start
+                    && (original.is_some() || chain.size >= old_size)
+            });
+            let inline_prefix =
+                original.is_none() && file.chain.is_some_and(|chain| chain.size == prefix_size);
+            file.retry_data = file.chain == prefix
+                || inline_prefix
+                || partial_append.is_some()
+                || partial_overwrite.is_some();
             if let Some(chain) = partial_append {
                 file.position = chain.size;
             } else if let Some(chain) = partial_overwrite {
@@ -2214,7 +2220,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.chain = original;
                 file.inline = inline;
                 file.dirty = was_dirty;
-                if filling_gap && original.is_some() {
+                if filling_gap {
                     file.position = old_size;
                 }
             }

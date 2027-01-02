@@ -5001,8 +5001,8 @@ fn partial_gap_fill_retries_at_c_position() {
 
 #[test]
 fn partial_overwrite_retries_with_original_suffix_like_c() {
-    for restoring_failure in [0, 1, 2, 4] {
-        let old: Vec<u8> = (0..1500).map(|i| (i % 251) as u8).collect();
+    for (length, restoring_failure) in [(20, 0), (1500, 0), (1500, 1), (1500, 2), (1500, 4)] {
+        let old: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
         let image = c_write(&c_format(), &old);
         let c_image = oracle("overwrite-erase-retry", Some("record"), &image, &[]);
         let fail = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -5060,7 +5060,7 @@ fn partial_overwrite_retries_with_original_suffix_like_c() {
             Err(Error::Io)
         );
         assert_eq!(file.tell(), 512);
-        assert_eq!(file.size(), 1500);
+        assert_eq!(file.size(), 512.max(length as u32));
         assert_eq!(mount.sync_append_file(&mut file), Ok(()));
         if restoring_failure != 0 {
             fail.set(restoring_failure);
@@ -5085,6 +5085,7 @@ fn partial_overwrite_retries_with_original_suffix_like_c() {
         mount.close_append_file(&mut reader).unwrap();
         let device = mount.try_unmount().ok().unwrap();
         let mut expected = old;
+        expected.resize(expected.len().max(516), 0);
         expected[..512].fill(b'W');
         expected[512..516].copy_from_slice(b"tail");
         assert_eq!(c_read(device.device.as_bytes()), expected);
@@ -5267,6 +5268,75 @@ fn unlinked_open_directory_stays_pinned_until_close() {
     );
     mount.close_directory(dir).unwrap();
     assert!(mount.try_unmount().is_ok());
+}
+
+#[test]
+fn inline_prefix_conversion_failure_can_retry_on_same_handle() {
+    for failure in [4, 6] {
+        let old = vec![0x31; 20];
+        let image = c_write(&c_format(), &old);
+        let fail = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut device = RetryFault {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            fail: fail.clone(),
+        };
+        let options = littlefs_rust::c_port::config::Options {
+            geometry: GEOMETRY,
+            lookahead_size: 8,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 0,
+            file_max: 0,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: 0,
+            disk_version: 0,
+        };
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut lookahead = [0; 8];
+        let mut files = [const { FileSlot::empty() }; 1];
+        let mut reservations = [const { ReservationSlot::empty() }; 32];
+        let mut mount = lifecycle::mount_managed_writable(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut files,
+            &mut reservations,
+            215,
+        )
+        .unwrap();
+        let mut cache = [0; 128];
+        let mut file = mount
+            .open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)
+            .unwrap();
+        let mut reserved = [0; 32];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        fail.set(failure);
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, &vec![b'W'; 900], &mut scratch),
+            Err(Error::Io)
+        );
+        assert_eq!(file.tell(), 20);
+        assert_eq!(file.size(), 20);
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
+            Ok(4)
+        );
+        mount.close_append_file(&mut file).unwrap();
+        let device = mount.try_unmount().ok().unwrap();
+        let mut expected = old;
+        expected.extend_from_slice(b"tail");
+        assert_eq!(c_read(device.device.as_bytes()), expected);
+    }
 }
 
 struct PublishCut {
