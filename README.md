@@ -483,8 +483,14 @@ cargo build --no-default-features --features no-alloc --example no_alloc --targe
 cargo test
 ```
 
-For the C v2.9/disk v2.1 parity inventory and the opt-in standalone C
-interoperability harness, see [docs/parity.md](docs/parity.md).
+Remaining C v2.9/disk v2.1 parity work is listed in
+[docs/parity.md](docs/parity.md). The opt-in C interoperability tests are
+described in [AGENTS.md](AGENTS.md#c-oracles).
+
+After any v1 migration error, discard caches and probe for a v2 mount before
+trying v1: publication may have completed although a program or sync reported
+failure. If v2 is absent, retrying from v1 is supported. Never mount or write
+the stale v1 view after v2 is published.
 
 `tests/c_v2_9_3.img` was produced by `tests/c_oracle.c` built against upstream
 littlefs v2.9.3 (`lfs.c`, `lfs.h`, `lfs_util.c`, and `lfs_util.h`). The fixture

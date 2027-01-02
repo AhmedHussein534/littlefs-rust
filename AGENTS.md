@@ -2,8 +2,8 @@
 
 Read this before changing the crate. It covers how one or more agents port
 littlefs C v2.9 behavior here. The C reference is
-`tests/c_oracle/littlefs/lfs.c`; [docs/parity.md](docs/parity.md) records what
-is ported and what is not.
+`tests/c_oracle/littlefs/lfs.c`; [docs/parity.md](docs/parity.md) lists only
+the remaining work. Remove an item there when you finish it.
 
 ## Rules
 

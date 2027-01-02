@@ -15,7 +15,7 @@ use littlefs_rust::{
 const DISK_VERSION: u32 = 0x0002_0001;
 
 #[test]
-#[ignore = "requires LFS_C_ORACLE; see docs/parity.md"]
+#[ignore = "requires LFS_C_ORACLE; see AGENTS.md"]
 fn c_and_rust_read_each_others_images() {
     for (block_size, block_count) in [(256, 96), (512, 64), (1024, 32)] {
         exchange_images(block_size, block_count);
