@@ -316,10 +316,60 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
     })
 }
 
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+fn split_growth_root<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    root: &metadata::Directory,
+    global: GlobalState,
+    config: file::FileConfig,
+    seed: u32,
+    at: u16,
+) -> Result<metadata::Directory> {
+    use super::allocator::{self, RegisteredTraversalScratch, TraversalPair};
+    use alloc::vec::Vec;
+    fn scratch<T: Clone>(len: usize, value: T) -> Result<Vec<T>> {
+        let mut result = Vec::new();
+        result.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+        result.resize(len, value);
+        Ok(result)
+    }
+    let count = u32::try_from(io.device.config().block_count).map_err(|_| Error::InvalidConfig)?;
+    let mut reserved = scratch(count as usize, 0)?;
+    let mut bitmap = scratch((count as usize).div_ceil(8), 0)?;
+    let mut pairs = scratch(count as usize, TraversalPair::default())?;
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    let mut files = [];
+    let mut reservations = [];
+    let mut registry = Registry::new(&mut files, &mut reservations, count, 1)?;
+    let mut window = [0; 16];
+    let mut lookahead = Lookahead::new(count, seed, &mut window)?;
+    allocator::split_segment_registered::<0, D>(
+        io,
+        pcache,
+        rcache,
+        root,
+        global,
+        at,
+        config,
+        seed,
+        &mut lookahead,
+        &mut registry,
+        &mut scratch,
+    )?;
+    metadata::fetch(io, rcache, root.pair, config.disk_version, &mut 0)
+}
+
 /// Grow to the device's current physical block count, compacting the root in
-/// its existing pair if needed. Supported v2.9 metadata without extension tags
-/// and a consistent, non-overlapping tail list are required. Relocation
-/// and recovery are unsupported. On v2.0 and v2.1, compaction preserves local MOVESTATE
+/// its existing pair if needed. Allocation-enabled builds can split a full root
+/// using blocks from the old geometry before publishing the larger block count.
+/// Supported metadata and a consistent, non-overlapping tail list are required.
+/// Relocation and recovery are unsupported. On v2.0 and v2.1, compaction preserves local MOVESTATE
 /// shares on a clean filesystem.
 /// Discard old allocation windows after growth. On any write or verification
 /// error, discard caches and remount before further operations; either geometry
@@ -361,6 +411,14 @@ pub fn grow<D: BlockDevice>(
         return Ok(());
     }
     let mut pcache = Cache::new(prog);
+    let config = file::FileConfig {
+        disk_version: superblock.version,
+        file_max: limits.file_max,
+        name_max: limits.name_max,
+        inline_max: 0,
+        metadata_max: None,
+        block_cycles: -1,
+    };
     if !root.erased
         || file::metadata_capacity(
             io.device.config().block_size,
@@ -368,21 +426,30 @@ pub fn grow<D: BlockDevice>(
             superblock.version,
         ) < 28
     {
-        root = compact_clean_directory(
-            &mut io,
-            &mut pcache,
-            &mut rcache,
-            &root,
-            file::FileConfig {
-                disk_version: superblock.version,
-                file_max: limits.file_max,
-                name_max: limits.name_max,
-                inline_max: 0,
-                metadata_max: None,
-                block_cycles: -1,
-            },
-            seed,
-        )?;
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(at) =
+            file::split_point_for_insert(&mut io, &mut pcache, &mut rcache, &root, 0, 28, config)?
+        {
+            root = split_growth_root(
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &root,
+                global,
+                config,
+                seed,
+                at,
+            )?;
+        }
+        if !root.erased
+            || file::metadata_capacity(
+                io.device.config().block_size,
+                root.offset,
+                superblock.version,
+            ) < 28
+        {
+            root = compact_clean_directory(&mut io, &mut pcache, &mut rcache, &root, config, seed)?;
+        }
         if !root.erased
             || file::metadata_capacity(
                 io.device.config().block_size,

@@ -173,7 +173,8 @@ int main(int argc, char **argv) {
                     && !(argc == 4 && !strcmp(argv[1], "open-flags"))
                     && !(argc == 6 && !strcmp(argv[1], "fault-write")))
                 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
-        if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count")) config.block_count = 0;
+        if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count") ||
+                !strcmp(argv[1], "read-auto") || !strcmp(argv[1], "getattr-auto")) config.block_count = 0;
         if (!strcmp(argv[1], "write-small") ||
                 !strcmp(argv[1], "write-nested-small")) config.block_count = 32;
         if (!strcmp(argv[1], "gc")) config.compact_thresh = (lfs_size_t)-1;
@@ -374,7 +375,7 @@ int main(int argc, char **argv) {
                 if (lfs_file_write(&lfs, &file, "d", 1) != 1) return 24;
                 if (lfs_file_close(&lfs, &file) < 0) return 25;
             }
-        } else if (!strcmp(argv[1], "read")) {
+        } else if (!strcmp(argv[1], "read") || !strcmp(argv[1], "read-auto")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDONLY) < 0) return 10;
             lfs_ssize_t n = lfs_file_read(&lfs, &file, data, sizeof(data));
             if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 11;
@@ -417,7 +418,7 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[1], "setattr")) {
             size_t n = fread(data, 1, sizeof(data), stdin);
             if (!feof(stdin) || lfs_setattr(&lfs, argv[2], 7, data, (lfs_size_t)n) < 0) return 21;
-        } else if (!strcmp(argv[1], "getattr") || !strcmp(argv[1], "getattr-mtime")) {
+        } else if (!strcmp(argv[1], "getattr") || !strcmp(argv[1], "getattr-auto") || !strcmp(argv[1], "getattr-mtime")) {
             uint8_t kind = !strcmp(argv[1], "getattr-mtime") ? 't' : 7;
             lfs_ssize_t n = lfs_getattr(&lfs, argv[2], kind, data, sizeof(data));
             if (n < 0 || fwrite(data, 1, (size_t)n, stdout) != (size_t)n) return 21;
@@ -457,7 +458,7 @@ int main(int argc, char **argv) {
         result = lfs_unmount(&lfs);
         if (result < 0) return 14;
     }
-    if (strcmp(argv[1], "read") && strcmp(argv[1], "getattr")
+    if (strcmp(argv[1], "read") && strcmp(argv[1], "read-auto") && strcmp(argv[1], "getattr") && strcmp(argv[1], "getattr-auto")
             && strcmp(argv[1], "getattr-mtime")
             && strcmp(argv[1], "stat") && strcmp(argv[1], "exists")
             && strcmp(argv[1], "size") && strcmp(argv[1], "count")
