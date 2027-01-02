@@ -61,6 +61,94 @@ fn c_fixture_is_readable_without_alloc_through_write_rejecting_view() {
     assert_eq!(image, original);
 }
 
+#[test]
+fn tracked_directory_reads_use_caller_owned_slots_without_alloc() {
+    use littlefs_rust::c_port::{
+        config,
+        open_files::{DirectorySlot, FileSlot, ReservationSlot},
+    };
+    let mut image = *include_bytes!("c_v2_9_3.img");
+    let mut device = SliceBlockDevice::new(
+        Config {
+            block_size: 512,
+            block_count: 16,
+        },
+        &mut image,
+    )
+    .unwrap();
+    let options = config::Options {
+        geometry: Geometry {
+            read_size: 16,
+            prog_size: 16,
+            cache_size: 64,
+        },
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 64];
+    let mut program = [0; 64];
+    let mut lookahead = [0; 8];
+    let mut files = [FileSlot::empty()];
+    let mut reservations = [ReservationSlot::empty()];
+    let mut directories = [DirectorySlot::empty()];
+    let mut mount = lifecycle::mount_managed_tracked(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        77,
+    )
+    .unwrap();
+    mount.attach_directory_slots(&mut directories).unwrap();
+    let dir = mount.open_directory(b"/dir").unwrap();
+    let mut name = [0; 32];
+    assert_eq!(
+        mount
+            .read_directory_into(dir, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"."
+    );
+    assert_eq!(
+        mount
+            .read_directory_into(dir, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b".."
+    );
+    assert_eq!(
+        mount
+            .read_directory_into(dir, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"data"
+    );
+    mount.seek_directory(dir, 2).unwrap();
+    assert_eq!(
+        mount
+            .read_directory_into(dir, &mut name)
+            .unwrap()
+            .unwrap()
+            .name,
+        b"data"
+    );
+    mount.close_directory(dir).unwrap();
+    assert!(mount.try_unmount().is_ok());
+}
+
 fn migrate_v1_with_workspace(image: &mut [u8], short: Option<usize>) -> littlefs_rust::Result<()> {
     use littlefs_rust::c_port::migration_no_alloc::{
         self, DirectorySlot, EntrySlot, Scratch, SegmentSlot,
