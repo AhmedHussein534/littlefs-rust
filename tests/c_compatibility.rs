@@ -9521,6 +9521,88 @@ fn duplicate_half_orphan_parent_references_match_c_or_fail_closed() {
 }
 
 #[test]
+fn remount_resolver_verifies_old_and_recovered_relocation() {
+    use littlefs_rust::c_port::allocator::resolve_relocation_after_remount;
+    use littlefs_rust::c_port::open_files::MetadataChange;
+    let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let (image, old, new) = (0..40)
+        .find_map(|cut| {
+            let image = oracle("relocate-cut", Some(&cut.to_string()), &setup, &[]);
+            let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+            if mounted_state(&mut device).orphan_count() == 0 {
+                return None;
+            }
+            let (old, new) = src_half_orphan(&mut device)?;
+            Some((image, old, new))
+        })
+        .expect("C relocation did not produce a half-orphan");
+    let change = MetadataChange::Relocate { from: old, to: new };
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    assert!(matches!(
+        resolve_relocation_after_remount(
+            &mut device,
+            recovery_options(),
+            &mut [0; 128],
+            &mut [0; 128],
+            change
+        ),
+        Err(Error::Unsupported)
+    ));
+    let clean = oracle("mkconsistent", Some("-"), &image, &[]);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &clean).unwrap();
+    let resolved = resolve_relocation_after_remount(
+        &mut device,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        change,
+    )
+    .unwrap();
+    assert_eq!(resolved.change, Some(change));
+    let mut original = MemoryBlockDevice::from_bytes(CONFIG, &setup).unwrap();
+    let resolved = resolve_relocation_after_remount(
+        &mut original,
+        recovery_options(),
+        &mut [0; 128],
+        &mut [0; 128],
+        change,
+    )
+    .unwrap();
+    assert_eq!(resolved.change, None);
+    for cut in 0..40 {
+        let interrupted = oracle("relocate-cut", Some(&cut.to_string()), &setup, &[]);
+        let repaired = oracle("mkconsistent", Some("-"), &interrupted, &[]);
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &repaired).unwrap();
+        let resolved = resolve_relocation_after_remount(
+            &mut device,
+            recovery_options(),
+            &mut [0; 128],
+            &mut [0; 128],
+            change,
+        )
+        .unwrap();
+        assert!(
+            resolved.change.is_none() || resolved.change == Some(change),
+            "cut {cut}"
+        );
+        assert_eq!(
+            oracle("read", Some("src/file"), device.as_bytes(), &[]),
+            b"move data"
+        );
+    }
+    assert!(matches!(
+        resolve_relocation_after_remount(
+            &mut original,
+            recovery_options(),
+            &mut [0; 128],
+            &mut [0; 128],
+            MetadataChange::Relocate { from: old, to: old }
+        ),
+        Err(Error::Invalid)
+    ));
+}
+
+#[test]
 fn recovery_traversal_reserves_overlapping_half_orphan_pairs() {
     let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
     let setup = oracle("write", Some("/doomed"), &setup, &[0x5a; 200]);
