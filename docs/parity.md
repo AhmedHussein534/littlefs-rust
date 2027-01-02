@@ -93,9 +93,14 @@ if so it verifies the child and tail and applies the insertion fixup; otherwise
 it releases the unreachable child reservation, relocates the parent, and
 retries. Direct/silent bad programs, committed-then-corrupt writes and C/Rust
 recovery across cuts are tested with an open handle. Directory removal, empty
-non-head removal, split-parent mkdir and rename fallback relocations remain
-guarded: their in-flight splices, copied sources, move state and allocations
-must be rebound before replay.
+non-head removal, split-parent mkdir and cross-pair or replacement rename
+fallback relocations remain guarded: their in-flight splices, copied sources,
+move state and allocations must be rebound before replay. A same-pair rename
+to an unused name now handles wear-due active-append corruption: it applies
+the registered identity fixup if the rename is already durable, or relocates,
+re-resolves and retries when the old entry remains. Direct/silent bad programs,
+committed-then-corrupt writes, C/Rust interruption recovery and disk-backed
+attribute copying are tested with open handles.
 
 Discovered child relocation prepares a full referring parent by same-pair
 compaction before publishing the replacement, for both co-located and distinct
