@@ -1264,6 +1264,34 @@ pub fn commit_tail_and_state<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
 ) -> Result<Directory> {
+    commit_tail_and_state_signalling(
+        io,
+        pcache,
+        rcache,
+        directory,
+        tail,
+        delete_id,
+        share_delta,
+        config,
+        seed,
+        false,
+        &mut false,
+    )
+}
+
+pub(super) fn commit_tail_and_state_signalling<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    directory: &Directory,
+    tail: Option<([u32; 2], bool)>,
+    delete_id: Option<u16>,
+    share_delta: GlobalState,
+    config: FileConfig,
+    seed: u32,
+    retry_enabled: bool,
+    needs_relocation: &mut bool,
+) -> Result<Directory> {
     let block_size = io.device.config().block_size;
     let limit = config.metadata_max.unwrap_or(block_size);
     io.check_cache(pcache)?;
@@ -1411,6 +1439,10 @@ pub fn commit_tail_and_state<D: BlockDevice>(
         Err(Error::Corrupt) if attempt.can_retry_active() => {
             pcache.zero();
             rcache.drop_contents();
+            if retry_enabled && config.metadata_relocation_due(directory)? {
+                *needs_relocation = true;
+                return Err(Error::Unsupported);
+            }
             let mut updated = *directory;
             if let Some((tail, split)) = tail {
                 updated.tail = tail;
