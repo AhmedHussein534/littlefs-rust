@@ -47,6 +47,15 @@ pending move and CTZ data, verify all live blocks stay allocated; insufficient
 pair scratch fails closed. Normal traversal retains its overlap rejection.
 This traversal alone does not make pending-state splitting or relocation safe.
 
+The alloc-enabled `*_reported` allocator wrappers return `RelocationFailure` with
+ordered changes from completed registered transactions and an uncertainty flag.
+An in-flight transaction, including one whose fixups cannot be recorded, may
+have committed without appearing in that list; a poisoned registry remains
+unusable. `resolve_relocation_after_remount` verifies only one candidate relocation
+on an already recovered, clean filesystem and returns its root and optional
+fixup. C relocation interruption cuts exercise both results. It does not resolve
+splits or multiple ambiguous changes, rebind handles, or authorize retry.
+
 The upstream `lfs_fs_deorphan` calls `lfs_fs_parent`, which finds the first
 overlapping directory reference; it does not prove that all matching parents
 identify the same pair. In the synthetic conflicting-parent case in

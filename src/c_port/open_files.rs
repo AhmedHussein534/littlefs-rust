@@ -12,6 +12,8 @@
 
 use super::{Cache, allocator::InFlightChain};
 use crate::types::{Error, Result};
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+use alloc::vec::Vec;
 
 /// An opaque, generation-checked identifier, scoped to one registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,6 +342,8 @@ pub struct Registry<'slots, 'cache> {
     next_id: u64,
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     append_progress: Option<AppendProgress>,
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    metadata_journal: Option<Vec<MetadataChange>>,
     poisoned: bool,
     metadata_active: bool,
 }
@@ -369,6 +373,8 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             next_id: 1,
             #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
             append_progress: None,
+            #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+            metadata_journal: None,
             poisoned: false,
             metadata_active: false,
         })
@@ -715,6 +721,21 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         .map(|(result, _)| result)
     }
 
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn begin_metadata_journal(&mut self) -> Result<()> {
+        self.check()?;
+        if self.metadata_active || self.metadata_journal.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.metadata_journal = Some(Vec::new());
+        Ok(())
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn finish_metadata_journal(&mut self) -> Vec<MetadataChange> {
+        self.metadata_journal.take().unwrap_or_default()
+    }
+
     // The changes may only become known after allocation. If reporting or
     // preflight fails after the callback, the guard poisons the registry.
     pub(crate) fn metadata_reported_transaction<T, S: AsRef<[MetadataChange]>>(
@@ -724,6 +745,10 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.check()?;
         if self.metadata_active {
             return Err(Error::Unsupported);
+        }
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(journal) = &mut self.metadata_journal {
+            journal.try_reserve(2).map_err(|_| Error::NoMemory)?;
         }
         struct Guard<'a, 'slots, 'cache> {
             registry: &'a mut Registry<'slots, 'cache>,
@@ -776,6 +801,13 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             if let Some(file) = &mut slot.file {
                 file.identity = apply_metadata_changes(file.identity, changes_slice)?;
             }
+        }
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(journal) = &mut guard.registry.metadata_journal {
+            journal
+                .try_reserve(changes_slice.len())
+                .map_err(|_| Error::NoMemory)?;
+            journal.extend_from_slice(changes_slice);
         }
         guard.completed = true;
         Ok((result, changes))
