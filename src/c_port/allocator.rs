@@ -958,10 +958,10 @@ pub(super) enum MkdirAttempt {
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-struct MkdirChange(Option<MetadataChange>);
+struct OptionalChange(Option<MetadataChange>);
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-impl AsRef<[MetadataChange]> for MkdirChange {
+impl AsRef<[MetadataChange]> for OptionalChange {
     fn as_ref(&self) -> &[MetadataChange] {
         self.0.as_slice()
     }
@@ -1007,11 +1007,11 @@ pub(super) fn mkdir_path_registered<const N: usize, D: BlockDevice>(
             match result {
                 Ok(directory) => Ok((
                     MkdirAttempt::Published(directory),
-                    MkdirChange(Some(change)),
+                    OptionalChange(Some(change)),
                 )),
                 Err(Error::Unsupported) if needs_relocation => Ok((
                     MkdirAttempt::Relocate(created_pair.ok_or(Error::Corrupt)?),
-                    MkdirChange(None),
+                    OptionalChange(None),
                 )),
                 Err(error) => Err(error),
             }
@@ -1033,16 +1033,36 @@ pub(super) fn rename_path_registered<const N: usize, D: BlockDevice>(
     registry: &mut Registry<'_, '_>,
     scratch: &mut RegisteredTraversalScratch<'_>,
     change: MetadataChange,
-) -> Result<Directory> {
-    registry.metadata_transaction(&[change], |registry| {
-        let allocator = MetadataSnapshotAllocator::<N> {
-            lookahead,
-            registry,
-            scratch,
-            version: config.disk_version,
-        };
-        super::mutation::rename(ns, io, pcache, rcache, old, new, config, seed, allocator)
-    })
+) -> Result<Option<Directory>> {
+    registry
+        .metadata_reported_transaction(|registry| {
+            let allocator = MetadataSnapshotAllocator::<N> {
+                lookahead,
+                registry,
+                scratch,
+                version: config.disk_version,
+            };
+            let mut needs_relocation = false;
+            let result = super::mutation::rename_signalling(
+                ns,
+                io,
+                pcache,
+                rcache,
+                old,
+                new,
+                config,
+                seed,
+                allocator,
+                true,
+                &mut needs_relocation,
+            );
+            match result {
+                Ok(directory) => Ok((Some(directory), OptionalChange(Some(change)))),
+                Err(Error::Unsupported) if needs_relocation => Ok((None, OptionalChange(None))),
+                Err(error) => Err(error),
+            }
+        })
+        .map(|(directory, _)| directory)
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
