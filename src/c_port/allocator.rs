@@ -1569,13 +1569,7 @@ fn select_relocation_preparation<D: BlockDevice>(
                         offset: 0,
                     },
                 ) {
-                    Ok(_)
-                        if !allow_root
-                            || reference.pair.contains(&0)
-                            || reference.pair.contains(&1) =>
-                    {
-                        return Err(Error::Unsupported);
-                    }
+                    Ok(_) if !allow_root => return Err(Error::Unsupported),
                     Ok(_) | Err(Error::NotFound) => {}
                     Err(error) => return Err(error),
                 }
