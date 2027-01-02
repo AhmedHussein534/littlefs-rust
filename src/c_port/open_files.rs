@@ -295,6 +295,7 @@ pub struct Snapshot<'scratch, 'files> {
 
 /// Tracks file cache overlays, both C dirty/writing chains, and reservations.
 ///
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[derive(Clone, Copy)]
 pub(super) enum AppendProgress {
     Data(u32),
@@ -313,6 +314,7 @@ pub struct Registry<'slots, 'cache> {
     revision: u64,
     incarnation: u64,
     next_id: u64,
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     append_progress: Option<AppendProgress>,
     poisoned: bool,
     metadata_active: bool,
@@ -341,6 +343,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             revision: 0,
             incarnation,
             next_id: 1,
+            #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
             append_progress: None,
             poisoned: false,
             metadata_active: false,
@@ -423,6 +426,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.directories.iter().any(|slot| slot.cursor.is_some())
     }
 
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub(super) fn set_append_progress(&mut self, progress: Option<AppendProgress>) {
         self.append_progress = progress;
     }
