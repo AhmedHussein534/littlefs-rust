@@ -470,7 +470,6 @@ impl<'a, D: BlockDevice> Managed<'a, D> {
         result
     }
 
-    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     fn namespace(&self) -> Result<super::namespace::Namespace> {
         self.mounted.global_state.require_no_pending_state()?;
         Ok(super::namespace::Namespace {
@@ -974,6 +973,67 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             Err(error) => Err(error),
         }
     }
+    /// Attach caller-owned storage for tracked directory cursors.
+    pub fn attach_directory_slots(
+        &mut self,
+        slots: &'slots mut [super::open_files::DirectorySlot],
+    ) -> Result<()> {
+        self.registry.attach_directory_slots(slots)
+    }
+
+    /// Open a directory cursor that receives subsequent tracked metadata fixups.
+    pub fn open_directory(&mut self, path: &[u8]) -> Result<super::open_files::DirectoryId> {
+        let namespace = self.managed.namespace()?;
+        let mut seed = self.managed.mounted.seed;
+        let cursor = self
+            .managed
+            .with_read(|io, cache| namespace.open_dir(io, cache, path, &mut seed))?;
+        self.managed.mounted.seed = seed;
+        self.registry.register_directory(cursor)
+    }
+
+    /// Read the next entry from a registered directory cursor.
+    pub fn read_directory_into<'a>(
+        &mut self,
+        id: super::open_files::DirectoryId,
+        buffer: &'a mut [u8],
+    ) -> Result<Option<super::namespace::InfoRef<'a>>> {
+        let namespace = self.managed.namespace()?;
+        let mut seed = self.managed.mounted.seed;
+        let cursor = self.registry.directory_mut(id)?;
+        cursor.set_namespace(namespace);
+        let result = self.managed.with_read(|io, cache| {
+            cursor.refresh(io, cache, &mut seed)?;
+            cursor.read_into(io, cache, &mut seed, buffer)
+        });
+        self.managed.mounted.seed = seed;
+        result
+    }
+
+    pub fn tell_directory(&mut self, id: super::open_files::DirectoryId) -> Result<u32> {
+        Ok(self.registry.directory_mut(id)?.tell())
+    }
+
+    pub fn seek_directory(
+        &mut self,
+        id: super::open_files::DirectoryId,
+        offset: u32,
+    ) -> Result<()> {
+        let namespace = self.managed.namespace()?;
+        let mut seed = self.managed.mounted.seed;
+        let cursor = self.registry.directory_mut(id)?;
+        cursor.set_namespace(namespace);
+        let result = self
+            .managed
+            .with_read(|io, cache| cursor.seek(io, cache, offset, &mut seed));
+        self.managed.mounted.seed = seed;
+        result
+    }
+
+    pub fn close_directory(&mut self, id: super::open_files::DirectoryId) -> Result<()> {
+        self.registry.unregister_directory(id)
+    }
+
     /// Unmount only when all registered read handles have been closed.
     /// An error returns the still-owned mount, including its registry.
     pub fn try_unmount(self) -> core::result::Result<&'device mut D, Self> {
@@ -982,7 +1042,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             .identities()
             .map(|mut files| files.next().is_none())
             .unwrap_or(false);
-        if !clear {
+        if !clear || self.registry.has_open_directories() {
             return Err(self);
         }
         Ok(self.managed.unmount())
@@ -996,7 +1056,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 /// the current directory using its registry identity. When metadata changes,
 /// every open handle must satisfy [`super::open_files::Registry::metadata_transaction`]'s snapshot
 /// requirements; unregistered files and directory cursors are not
-/// supported. Drop does not sync or unregister: a dropped handle keeps the
+/// supported. Registered directory cursors use caller-provided slots. Drop does not sync or unregister: a dropped handle keeps the
 /// mount from unmounting, so close every handle explicitly.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]

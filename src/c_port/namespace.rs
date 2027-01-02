@@ -384,11 +384,14 @@ impl Namespace {
             id: 0,
             pos: 0,
             pairs_seen: 1,
+            detached: false,
+            refresh: false,
         })
     }
 }
 
 /// Directory positions are littlefs entry offsets, including `.` and `..`.
+#[derive(Clone, Copy)]
 pub struct DirCursor {
     namespace: Namespace,
     head: [u32; 2],
@@ -396,9 +399,103 @@ pub struct DirCursor {
     id: u16,
     pos: u32,
     pairs_seen: usize,
+    detached: bool,
+    refresh: bool,
 }
 
 impl DirCursor {
+    pub(crate) fn pinned_pairs(&self) -> [[u32; 2]; 2] {
+        [self.head, self.dir.pair]
+    }
+
+    pub(crate) fn set_namespace(&mut self, namespace: Namespace) {
+        self.namespace = namespace;
+    }
+
+    pub(crate) fn apply_metadata_changes(
+        &mut self,
+        changes: &[super::open_files::MetadataChange],
+    ) -> Result<()> {
+        use super::open_files::MetadataChange;
+        fn same(a: [u32; 2], b: [u32; 2]) -> bool {
+            a == b || a == [b[1], b[0]]
+        }
+        fn splice(cursor: &mut DirCursor, pair: [u32; 2], id: u16, insert: bool) -> Result<()> {
+            if cursor.detached || !same(cursor.dir.pair, pair) {
+                return Ok(());
+            }
+            if insert && cursor.id >= id {
+                cursor.id = cursor.id.checked_add(1).ok_or(Error::Invalid)?;
+                cursor.pos = cursor.pos.checked_add(1).ok_or(Error::Invalid)?;
+            } else if !insert && cursor.id == id {
+                cursor.detached = true;
+            } else if !insert && cursor.id > id {
+                cursor.id -= 1;
+                cursor.pos = cursor.pos.checked_sub(1).ok_or(Error::Invalid)?;
+            }
+            Ok(())
+        }
+        for &change in changes {
+            match change {
+                MetadataChange::Insert { pair, id } => splice(self, pair, id, true)?,
+                MetadataChange::Remove { pair, id } => splice(self, pair, id, false)?,
+                MetadataChange::Split { pair, tail, at } => {
+                    if !self.detached && same(self.dir.pair, pair) && self.id >= at {
+                        self.dir.pair = tail;
+                        self.id -= at;
+                    }
+                }
+                MetadataChange::Relocate { from, to } => {
+                    if same(self.head, from) {
+                        self.head = to;
+                    }
+                    if !self.detached && same(self.dir.pair, from) {
+                        self.dir.pair = to;
+                    }
+                }
+                MetadataChange::Rename {
+                    source,
+                    destination,
+                    replace,
+                } => {
+                    let same_dir = same(source.pair, destination.pair);
+                    if same_dir && source.id == destination.id && replace {
+                        continue;
+                    }
+                    if replace {
+                        splice(self, destination.pair, destination.id, false)?;
+                    }
+                    splice(self, destination.pair, destination.id, true)?;
+                    let old_id =
+                        source.id + u16::from(same_dir && !replace && destination.id <= source.id);
+                    splice(self, source.pair, old_id, false)?;
+                }
+            }
+        }
+        self.refresh = true;
+        Ok(())
+    }
+
+    pub(crate) fn refresh<D: BlockDevice>(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        cache: &mut Cache<'_>,
+        seed: &mut u32,
+    ) -> Result<()> {
+        if self.detached {
+            return if self.pos < 2 {
+                Ok(())
+            } else {
+                Err(Error::Unsupported)
+            };
+        }
+        if self.refresh {
+            self.dir = self.namespace.fetch(io, cache, self.dir.pair, seed)?;
+            self.refresh = false;
+        }
+        Ok(())
+    }
+
     pub fn tell(&self) -> u32 {
         self.pos
     }
@@ -413,6 +510,8 @@ impl DirCursor {
         self.id = 0;
         self.pos = 0;
         self.pairs_seen = 1;
+        self.detached = false;
+        self.refresh = false;
         Ok(())
     }
 }

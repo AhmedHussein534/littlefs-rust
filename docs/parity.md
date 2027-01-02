@@ -346,9 +346,17 @@ ordered insert, remove, split, relocation and rename identity changes to every
 registered file and poisons on callback error or unwind. Tracked namespace
 create/mkdir/remove/rename, direct file create/remove, split-on-create, and
 explicit split/relocation APIs derive and return these changes automatically; other APIs still require caller-supplied plans. It
-preflights identity overflow and ambiguous pair overlaps, but does not manage
-directory handles, permit unregistered handles or unflushed inline caches,
-authorize arbitrary mounted writes, or replace C's mlist semantics.
+preflights identity overflow and ambiguous pair overlaps. A tracked mount can
+attach caller-owned `DirectorySlot` storage, open directory IDs, and read,
+seek, tell and close them without allocation. Ordered splices, renames, splits
+and relocations update registered cursors; their head and current pairs are
+pinned during allocation even after unlink. C comparisons cover concurrent
+cursors across mkdir, rename and removal; another test keeps a cursor open
+across a split and hard-tail relocation. An unlinked-cursor test checks pinning. Detached cursors fail closed on reads requiring their old pair; seek
+can rewind to a still-pinned head. Unregistered standalone `DirCursor`, legacy
+file handles and unflushed inline caches cannot be used concurrently with tracked
+mutations. Arbitrary external writes and full C mlist/error parity remain
+unsupported.
 
 ## Running the differential baseline
 

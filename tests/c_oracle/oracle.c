@@ -385,6 +385,27 @@ int main(int argc, char **argv) {
             unsigned char encoded[4] = {(unsigned char)value, (unsigned char)(value >> 8),
                 (unsigned char)(value >> 16), (unsigned char)(value >> 24)};
             if (fwrite(encoded, 1, sizeof(encoded), stdout) != sizeof(encoded)) return 17;
+        } else if (!strcmp(argv[1], "directory-fixups")) {
+            lfs_dir_t d1, d2;
+            struct lfs_info info;
+            if (lfs_mkdir(&lfs, "/a") < 0 || lfs_mkdir(&lfs, "/c") < 0 ||
+                    lfs_dir_open(&lfs, &d1, "/") < 0 || lfs_dir_open(&lfs, &d2, "/") < 0) return 40;
+            for (int i = 0; i < 3; i++) if (lfs_dir_read(&lfs, &d1, &info) != 1) return 41;
+            for (int i = 0; i < 2; i++) if (lfs_dir_read(&lfs, &d2, &info) != 1) return 42;
+            if (lfs_mkdir(&lfs, "/b") < 0) return 43;
+            fputc(lfs_dir_tell(&lfs, &d1), stdout); fputc(lfs_dir_tell(&lfs, &d2), stdout);
+            if (lfs_dir_read(&lfs, &d1, &info) != 1) return 44; fputc(info.name[0], stdout);
+            if (lfs_dir_read(&lfs, &d2, &info) != 1) return 45; fputc(info.name[0], stdout);
+            if (lfs_rename(&lfs, "/c", "/z") < 0) return 46;
+            fputc(lfs_dir_tell(&lfs, &d1), stdout); fputc(lfs_dir_tell(&lfs, &d2), stdout);
+            if (lfs_dir_read(&lfs, &d2, &info) != 1) return 47; fputc(info.name[0], stdout);
+            if (lfs_remove(&lfs, "/a") < 0) return 48;
+            fputc(lfs_dir_tell(&lfs, &d2), stdout);
+            if (lfs_dir_read(&lfs, &d2, &info) != 1) return 49; fputc(info.name[0], stdout);
+            if (lfs_dir_seek(&lfs, &d2, 2) < 0 || lfs_dir_read(&lfs, &d2, &info) != 1) return 50;
+            fputc(info.name[0], stdout); fputc(lfs_dir_tell(&lfs, &d2), stdout);
+            if (lfs_dir_close(&lfs, &d1) < 0 || lfs_dir_close(&lfs, &d2) < 0 || lfs_unmount(&lfs) < 0) return 51;
+            return 0;
         } else if (!strcmp(argv[1], "mkdir")) {
             if (lfs_mkdir(&lfs, argv[2]) < 0) return 16;
         } else if (!strcmp(argv[1], "remove")) {

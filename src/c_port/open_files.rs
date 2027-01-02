@@ -260,6 +260,21 @@ struct TrackedFile<'cache> {
     cache: Cache<'cache>,
 }
 
+/// Opaque identifier for a mounted directory cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryId(FileId);
+
+/// Caller-owned storage for one tracked directory cursor.
+pub struct DirectorySlot {
+    cursor: Option<(DirectoryId, super::namespace::DirCursor)>,
+}
+
+impl DirectorySlot {
+    pub const fn empty() -> Self {
+        Self { cursor: None }
+    }
+}
+
 /// Caller-owned reservation slot.
 pub struct ReservationSlot {
     reservation: Option<(FileId, u32)>,
@@ -287,6 +302,7 @@ pub struct Snapshot<'scratch, 'files> {
 pub struct Registry<'slots, 'cache> {
     files: &'slots mut [FileSlot<'cache>],
     reservations: &'slots mut [ReservationSlot],
+    directories: &'slots mut [DirectorySlot],
     block_count: u32,
     revision: u64,
     incarnation: u64,
@@ -313,6 +329,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         Ok(Self {
             files,
             reservations,
+            directories: &mut [],
             block_count,
             revision: 0,
             incarnation,
@@ -320,6 +337,82 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
             poisoned: false,
             metadata_active: false,
         })
+    }
+
+    /// Attach caller-owned slots before opening tracked directory cursors.
+    pub fn attach_directory_slots(&mut self, slots: &'slots mut [DirectorySlot]) -> Result<()> {
+        self.check()?;
+        if self.metadata_active
+            || !self.directories.is_empty()
+            || slots.iter().any(|slot| slot.cursor.is_some())
+        {
+            return Err(Error::Invalid);
+        }
+        self.directories = slots;
+        Ok(())
+    }
+
+    pub(crate) fn register_directory(
+        &mut self,
+        cursor: super::namespace::DirCursor,
+    ) -> Result<DirectoryId> {
+        self.check()?;
+        if self.metadata_active {
+            return Err(Error::Unsupported);
+        }
+        let index = self
+            .directories
+            .iter()
+            .position(|slot| slot.cursor.is_none())
+            .ok_or(Error::NoMemory)?;
+        let next = self.next_id.checked_add(1).ok_or(Error::Unsupported)?;
+        self.bump()?;
+        let id = DirectoryId(FileId {
+            incarnation: self.incarnation,
+            sequence: self.next_id,
+        });
+        self.next_id = next;
+        self.directories[index].cursor = Some((id, cursor));
+        Ok(id)
+    }
+
+    pub(crate) fn directory_mut(
+        &mut self,
+        id: DirectoryId,
+    ) -> Result<&mut super::namespace::DirCursor> {
+        self.check()?;
+        self.directories
+            .iter_mut()
+            .filter_map(|slot| slot.cursor.as_mut())
+            .find(|(key, _)| *key == id)
+            .map(|(_, cursor)| cursor)
+            .ok_or(Error::BadFile)
+    }
+
+    pub(crate) fn unregister_directory(&mut self, id: DirectoryId) -> Result<()> {
+        self.check()?;
+        if self.metadata_active {
+            return Err(Error::Unsupported);
+        }
+        let index = self
+            .directories
+            .iter()
+            .position(|slot| slot.cursor.as_ref().is_some_and(|(key, _)| *key == id))
+            .ok_or(Error::BadFile)?;
+        self.bump()?;
+        self.directories[index].cursor = None;
+        Ok(())
+    }
+
+    pub(crate) fn directory_pairs(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        self.directories
+            .iter()
+            .filter_map(|slot| slot.cursor.as_ref())
+            .flat_map(|(_, cursor)| cursor.pinned_pairs())
+    }
+
+    pub(crate) fn has_open_directories(&self) -> bool {
+        self.directories.iter().any(|slot| slot.cursor.is_some())
     }
 
     pub fn revision(&self) -> u64 {
@@ -470,7 +563,7 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
     /// A failed or incomplete fixup after a commit requires poisoning.
     pub fn fixup(&mut self, updates: &[(FileId, Option<Identity>)]) -> Result<()> {
         self.check()?;
-        if self.metadata_active {
+        if self.metadata_active || self.has_open_directories() {
             return Err(Error::Unsupported);
         }
         for (i, (id, identity)) in updates.iter().enumerate() {
@@ -546,6 +639,14 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         for file in self.files.iter().filter_map(|slot| slot.file.as_ref()) {
             apply_metadata_changes(file.identity, changes)?;
         }
+        for (_, cursor) in self
+            .directories
+            .iter()
+            .filter_map(|slot| slot.cursor.as_ref())
+        {
+            let mut cursor = *cursor;
+            cursor.apply_metadata_changes(changes)?;
+        }
         self.metadata_reported_transaction(|registry| {
             commit(registry).map(|result| (result, changes))
         })
@@ -591,7 +692,24 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         {
             apply_metadata_changes(file.identity, changes_slice)?;
         }
+        for (_, cursor) in guard
+            .registry
+            .directories
+            .iter()
+            .filter_map(|slot| slot.cursor.as_ref())
+        {
+            let mut cursor = *cursor;
+            cursor.apply_metadata_changes(changes_slice)?;
+        }
         guard.registry.bump()?;
+        for (_, cursor) in guard
+            .registry
+            .directories
+            .iter_mut()
+            .filter_map(|slot| slot.cursor.as_mut())
+        {
+            cursor.apply_metadata_changes(changes_slice)?;
+        }
         for slot in guard.registry.files.iter_mut() {
             if let Some(file) = &mut slot.file {
                 file.identity = apply_metadata_changes(file.identity, changes_slice)?;
