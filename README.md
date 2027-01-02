@@ -350,7 +350,9 @@ device without open handles or uncommitted allocations. Serialize access.
   does not prove general consistency.
 - `gc` first repairs supported state, then compacts qualifying metadata pairs
   in place using C's threshold rules, and populates the caller-owned lookahead
-  using the supplied complete traversal, including reserved blocks.
+  using the supplied complete traversal, including reserved blocks. Pass the
+  mounted `block_cycles` (`-1` if disabled): pairs due for wear relocation are
+  left for a mounted write, which can move them.
 - `grow` accepts a device whose physical block count has already increased,
   compacts the root in the same pair if needed, and publishes exactly that
   count. It does not relocate, upgrade, shrink, or recover. Discard old

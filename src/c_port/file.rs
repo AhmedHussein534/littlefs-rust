@@ -47,10 +47,16 @@ impl FileConfig {
     /// superblock pair. Call before compaction or splitting; a `true` result
     /// requires reference-safe relocation before retrying the mutation.
     pub fn metadata_relocation_due(self, directory: &Directory) -> Result<bool> {
+        let due = self.wear_revision_due(directory)?;
+        Ok(due && directory.pair != [0, 1] && directory.pair != [1, 0])
+    }
+
+    /// The revision trigger alone, which also drives fixed-root expansion.
+    pub(super) fn wear_revision_due(self, directory: &Directory) -> Result<bool> {
         if self.block_cycles == 0 {
             return Err(Error::InvalidConfig);
         }
-        if self.block_cycles < 0 || directory.pair == [0, 1] || directory.pair == [1, 0] {
+        if self.block_cycles < 0 {
             return Ok(false);
         }
         let period = ((self.block_cycles as u32) + 1) | 1;

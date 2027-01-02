@@ -1322,6 +1322,7 @@ fn mount_reports_pending_global_state() {
             &mut [0; 64],
             &mut [0; 64],
             DISABLED,
+            -1,
             &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
             &mut FilesystemTraversal::new(DISK_VERSION)
         ),
@@ -1424,6 +1425,7 @@ fn administration_clean_upgrade_and_growth() {
             &mut [0; 64],
             &mut [0; 64],
             0,
+            -1,
             &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
             &mut FilesystemTraversal::new(DISK_VERSION)
         ),
@@ -1438,6 +1440,7 @@ fn administration_clean_upgrade_and_growth() {
         &mut [0; 64],
         &mut [0; 64],
         DISABLED,
+        -1,
         &mut lookahead,
         &mut traversal,
     )
@@ -1588,6 +1591,7 @@ fn gc_thresholds_and_local_move_share() {
                 &mut [0; 64],
                 &mut [0; 64],
                 threshold,
+                -1,
                 &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
                 &mut FilesystemTraversal::new(DISK_VERSION),
             ),
@@ -1595,12 +1599,27 @@ fn gc_thresholds_and_local_move_share() {
         );
         assert_eq!(device.as_bytes(), before);
     }
+    // A pair due for wear relocation is left for a mounted write.
+    assert_eq!(dir.revision, 2);
     admin::gc(
         &mut device,
         options(),
         &mut [0; 64],
         &mut [0; 64],
         256,
+        2,
+        &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
+        &mut FilesystemTraversal::new(DISK_VERSION),
+    )
+    .unwrap();
+    assert_eq!(device.as_bytes(), before);
+    admin::gc(
+        &mut device,
+        options(),
+        &mut [0; 64],
+        &mut [0; 64],
+        256,
+        -1,
         &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
         &mut FilesystemTraversal::new(DISK_VERSION),
     )
@@ -1672,6 +1691,7 @@ fn gc_compacts_v20_local_move_share() {
             &mut [0; 64],
             &mut [0; 64],
             256,
+            -1,
             &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
             &mut FilesystemTraversal::new(old_options.disk_version),
         ),
@@ -1731,6 +1751,7 @@ fn gc_rejects_extensions_before_compacting_local_move_share() {
             &mut [0; 64],
             &mut [0; 64],
             256,
+            -1,
             &mut Lookahead::new(16, 0, &mut [0; 2]).unwrap(),
             &mut FilesystemTraversal::new(DISK_VERSION),
         ),
@@ -1757,6 +1778,7 @@ fn gc_scan_errors_poison_lookahead_until_discarded() {
             &mut [0; 64],
             &mut [0; 64],
             DISABLED,
+            -1,
             &mut lookahead,
             &mut failing
         ),
@@ -1769,6 +1791,7 @@ fn gc_scan_errors_poison_lookahead_until_discarded() {
             &mut [0; 64],
             &mut [0; 64],
             DISABLED,
+            -1,
             &mut lookahead,
             &mut FilesystemTraversal::new(DISK_VERSION)
         ),
@@ -1782,6 +1805,7 @@ fn gc_scan_errors_poison_lookahead_until_discarded() {
             &mut [0; 64],
             &mut [0; 64],
             DISABLED,
+            -1,
             &mut lookahead,
             &mut FilesystemTraversal::new(DISK_VERSION)
         ),

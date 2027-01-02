@@ -253,6 +253,10 @@ pub fn mkconsistent<D: BlockDevice>(
 /// metadata without extension tags and a consistent, non-overlapping tail list.
 /// On v2.0 and v2.1, compaction preserves local MOVESTATE shares on a clean filesystem.
 /// Relocation and bad-block retries are unsupported.
+///
+/// `block_cycles` is the mounted wear-leveling interval; negative disables it
+/// and zero is invalid. Pairs whose next compaction would relocate them (or
+/// expand the root) are left for a mounted write, which can do so.
 /// The traversal must reserve every live and externally held block, and the
 /// lookahead must not contain allocations from an uncommitted transaction.
 /// On error after a write, discard caches and remount before further operations.
@@ -262,10 +266,14 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
     read: &mut [u8],
     prog: &mut [u8],
     compact_thresh: u32,
+    block_cycles: i32,
     lookahead: &mut Lookahead<'_>,
     traversal: &mut T,
 ) -> Result<()> {
     let block_size = device.config().block_size;
+    if block_cycles == 0 {
+        return Err(Error::InvalidConfig);
+    }
     if compact_thresh != 0
         && compact_thresh != super::config::DISABLED
         && ((compact_thresh as usize) < block_size / 2 || compact_thresh as usize > block_size)
@@ -299,12 +307,12 @@ pub fn gc<D: BlockDevice, T: BlockTraversal<D>>(
             name_max: limits.name_max,
             inline_max: 0,
             metadata_max: None,
-            block_cycles: -1,
+            block_cycles,
         };
         let mut pair = [0, 1];
         while pair != [LFS_NULL; 2] {
             let dir = metadata::fetch(&mut io, &mut cache, pair, version, &mut 0)?;
-            if !dir.erased || dir.offset > threshold {
+            if (!dir.erased || dir.offset > threshold) && !config.wear_revision_due(&dir)? {
                 compact_clean_directory(&mut io, &mut pcache, &mut cache, &dir, config, seed)?;
             }
             pair = dir.tail;

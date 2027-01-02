@@ -7743,6 +7743,7 @@ fn c_interrupted_move_and_rust_recovery_survive_commit_cuts() {
         &mut [0; 128],
         &mut [0; 128],
         DISABLED,
+        -1,
         &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
         &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
     )
@@ -7848,6 +7849,7 @@ fn c_gc_and_growth_compact_full_roots() {
         &mut [0; 128],
         &mut [0; 128],
         0,
+        -1,
         &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
         &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
     )
@@ -7873,6 +7875,7 @@ fn c_gc_and_growth_compact_full_roots() {
                     &mut [0; 128],
                     &mut [0; 128],
                     0,
+                    -1,
                     &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
                     &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
                 ),
@@ -8016,6 +8019,7 @@ fn c_gc_and_growth_preserve_cancelled_local_shares_through_interruptions() {
         &mut [0; 128],
         &mut [0; 128],
         0,
+        -1,
         &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
         &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
     )
@@ -8035,6 +8039,7 @@ fn c_gc_and_growth_preserve_cancelled_local_shares_through_interruptions() {
                     &mut [0; 128],
                     &mut [0; 128],
                     0,
+                    -1,
                     &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
                     &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
                 ),
@@ -8177,6 +8182,7 @@ fn c_gc_preserves_shares_created_by_completed_rename() {
         &mut [0; 128],
         &mut [0; 128],
         0,
+        -1,
         &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
         &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
     )
@@ -8201,6 +8207,7 @@ fn c_gc_preserves_shares_created_by_completed_rename() {
                     &mut [0; 128],
                     &mut [0; 128],
                     0,
+                    -1,
                     &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
                     &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
                 ),
@@ -11812,6 +11819,7 @@ fn c_filesystem_size_and_growth_agree() {
         &mut [0; 128],
         &mut [0; 128],
         DISABLED,
+        -1,
         &mut lookahead,
         &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
     )
@@ -12098,6 +12106,7 @@ fn c_gc_compacts_each_eligible_directory_at_configured_threshold() {
         &mut [0; 128],
         &mut [0; 128],
         512,
+        -1,
         &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
         &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
     )
@@ -12109,6 +12118,7 @@ fn c_gc_compacts_each_eligible_directory_at_configured_threshold() {
         &mut [0; 128],
         &mut [0; 128],
         256,
+        -1,
         &mut Lookahead::new(64, 0, &mut [0; 16]).unwrap(),
         &mut FilesystemTraversal::new(FILE_CONFIG.disk_version),
     )
