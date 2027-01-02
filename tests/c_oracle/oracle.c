@@ -257,17 +257,19 @@ int main(int argc, char **argv) {
             if (lfs_file_close(&lfs, &file) < 0) return 22;
         } else if (!strcmp(argv[1], "gap-erase-retry") ||
                 !strcmp(argv[1], "gap-first-erase-retry") ||
+                !strcmp(argv[1], "gap-inline-first-erase-retry") ||
                 !strcmp(argv[1], "gap-program-retry")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR) < 0) return 17;
             if (lfs_file_seek(&lfs, &file, 1400, LFS_SEEK_SET) != 1400) return 18;
             int program = !strcmp(argv[1], "gap-program-retry");
             fault_kind = program ? 'p' : 'e';
-            fault_at = program ? 3 : (!strcmp(argv[1], "gap-first-erase-retry") ? 0 : 1);
+            int inline_first = !strcmp(argv[1], "gap-inline-first-erase-retry");
+            fault_at = program ? 3 : (inline_first || !strcmp(argv[1], "gap-first-erase-retry") ? 0 : 1);
             fault_count = 0;
             fault_tripped = 0;
             if (lfs_file_write(&lfs, &file, "target", 6) != LFS_ERR_IO ||
                     !(file.flags & LFS_F_ERRED) || lfs_file_tell(&lfs, &file) !=
-                    (program ? 511 : (!strcmp(argv[1], "gap-first-erase-retry") ? 400 : 512))) return 19;
+                    (program ? 511 : (inline_first ? 64 : (!strcmp(argv[1], "gap-first-erase-retry") ? 400 : 512)))) return 19;
             if (lfs_file_sync(&lfs, &file) < 0 || !(file.flags & LFS_F_ERRED)) return 20;
             fault_kind = 0;
             fault_tripped = 0;

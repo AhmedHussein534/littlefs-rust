@@ -295,6 +295,12 @@ pub struct Snapshot<'scratch, 'files> {
 
 /// Tracks file cache overlays, both C dirty/writing chains, and reservations.
 ///
+#[derive(Clone, Copy)]
+pub(super) enum AppendProgress {
+    Data(u32),
+    BeforeData,
+}
+
 /// The storage and cache buffers must remain owned by this mount. On uncertain
 /// writes call [`Self::poison`]; create a new registry only after remount and
 /// recovery, never by resetting this one. The owner must use a distinct,
@@ -307,7 +313,7 @@ pub struct Registry<'slots, 'cache> {
     revision: u64,
     incarnation: u64,
     next_id: u64,
-    append_progress: Option<u32>,
+    append_progress: Option<AppendProgress>,
     poisoned: bool,
     metadata_active: bool,
 }
@@ -417,12 +423,12 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         self.directories.iter().any(|slot| slot.cursor.is_some())
     }
 
-    pub(super) fn set_append_progress(&mut self, progress: Option<u32>) {
+    pub(super) fn set_append_progress(&mut self, progress: Option<AppendProgress>) {
         self.append_progress = progress;
     }
 
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-    pub(super) fn take_append_progress(&mut self) -> Option<u32> {
+    pub(super) fn take_append_progress(&mut self) -> Option<AppendProgress> {
         self.append_progress.take()
     }
 

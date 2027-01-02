@@ -5110,6 +5110,7 @@ fn partial_append_retries_with_pinned_chains_like_c() {
 fn partial_gap_fill_retries_at_c_position() {
     for (size, failure, position, command) in [
         (400, 1, 400, "gap-first-erase-retry"),
+        (20, 1, 64, "gap-inline-first-erase-retry"),
         (400, 20, 511, "gap-program-retry"),
         (400, 4, 512, "gap-erase-retry"),
         (20, 11, 512, "gap-erase-retry"),

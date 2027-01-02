@@ -293,9 +293,10 @@ fn append_registered_inner<D: BlockDevice>(
             } else {
                 registry.reserve(file, block)?;
             }
+            progress = None;
             let attempt = {
                 let pcache = registry.cache_mut(file)?;
-                (|| {
+                let outcome = (|| {
                     let off = prepare_extension(io, pcache, rcache, head, size, block)?;
                     let count = core::cmp::min(data.len(), geometry.block_size - off);
                     if count == 0 {
@@ -310,14 +311,20 @@ fn append_registered_inner<D: BlockDevice>(
                     if let Err(error) = io.prog(pcache, rcache, true, block, off, &data[..count]) {
                         if error != Error::Corrupt && pcache.block == Some(block) {
                             let end = pcache.off.saturating_add(pcache.size);
-                            progress = Some(end.saturating_sub(off).saturating_sub(1) as u32);
+                            progress = Some(super::open_files::AppendProgress::Data(
+                                end.saturating_sub(off).saturating_sub(1) as u32,
+                            ));
                         }
                         return Err(WriteFailure::Target(error));
                     }
                     io.flush(pcache, rcache, true)
                         .map_err(WriteFailure::Target)?;
                     Ok((block, new_size, count))
-                })()
+                })();
+                if outcome.is_err() && size == 0 && pcache.block.is_none() {
+                    progress = Some(super::open_files::AppendProgress::BeforeData);
+                }
+                outcome
             };
             match attempt {
                 Ok(value) => return Ok(value),
