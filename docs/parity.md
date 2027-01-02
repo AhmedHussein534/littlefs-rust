@@ -87,9 +87,15 @@ cuts and direct/silent bad programs with open handles. Regular-file removal
 also handles wear-due fallback when deletion does not unlink an empty non-head
 segment: it recognizes an already-durable deletion, applies the handle fixup,
 or relocates and retries if the old entry remains. C/Rust cut and bad-block
-tests cover both outcomes. Directory removal, empty non-head removal, mkdir and
-rename fallback relocations remain guarded: their in-flight splices, copied
-sources, move state and allocations must be rebound before replay.
+tests cover both outcomes. For mkdir in a non-split parent segment, a wear-due
+active-append failure now checks whether the child publication became durable:
+if so it verifies the child and tail and applies the insertion fixup; otherwise
+it releases the unreachable child reservation, relocates the parent, and
+retries. Direct/silent bad programs, committed-then-corrupt writes and C/Rust
+recovery across cuts are tested with an open handle. Directory removal, empty
+non-head removal, split-parent mkdir and rename fallback relocations remain
+guarded: their in-flight splices, copied sources, move state and allocations
+must be rebound before replay.
 
 Discovered child relocation prepares a full referring parent by same-pair
 compaction before publishing the replacement, for both co-located and distinct
