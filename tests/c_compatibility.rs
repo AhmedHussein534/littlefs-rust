@@ -10,7 +10,8 @@ use littlefs_rust::{
         BlockIo, Cache, Geometry, admin,
         allocator::{
             BlockAllocator, BlockTraversal, FilesystemTraversal, Lookahead, LookaheadAllocator,
-            RegisteredTraversalScratch, TraversalPair, allocate_registered,
+            RecoveryFilesystemTraversal, RegisteredTraversalScratch, TraversalPair,
+            allocate_registered,
         },
         attributes,
         commit::{Commit, Source},
@@ -9516,6 +9517,128 @@ fn duplicate_half_orphan_parent_references_match_c_or_fail_closed() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn recovery_traversal_reserves_overlapping_half_orphan_pairs() {
+    let setup = oracle("move-setup", Some("-1"), &c_format(), &[]);
+    let setup = oracle("write", Some("/doomed"), &setup, &[0x5a; 200]);
+    let (image, old, new) = (0..40)
+        .find_map(|cut| {
+            let image = oracle("relocate-cut", Some(&cut.to_string()), &setup, &[]);
+            let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+            if mounted_state(&mut device).orphan_count() == 0 {
+                return None;
+            }
+            let (old, new) = src_half_orphan(&mut device)?;
+            Some((image, old, new))
+        })
+        .expect("C relocation did not produce a half-orphan");
+    assert!(old.iter().any(|block| new.contains(block)));
+    assert_ne!(old, new);
+    for pending_move in [false, true] {
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        if pending_move {
+            let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+            let mut read = [0; 128];
+            let mut prog = [0; 128];
+            let mut rc = Cache::new(&mut read);
+            let mut pc = Cache::new(&mut prog);
+            let ns = Namespace {
+                root: [0, 1],
+                disk_version: FILE_CONFIG.disk_version,
+                global: None,
+            };
+            let entry = ns.resolve(&mut io, &mut rc, b"/doomed", &mut 0).unwrap();
+            let root = entry.parent.unwrap();
+            let delta = GlobalState {
+                tag: (0x4ff << 20) | (u32::from(entry.id) << 10),
+                pair: root.pair,
+            };
+            commit_tail_and_state(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                &root,
+                None,
+                None,
+                delta,
+                FILE_CONFIG,
+                0,
+            )
+            .unwrap();
+        }
+        assert_eq!(mounted_state(&mut device).has_move(), pending_move);
+        let mut read = [0; 128];
+        let mut cache = Cache::new(&mut read);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let root = metadata::fetch(
+            &mut io,
+            &mut cache,
+            [0, 1],
+            FILE_CONFIG.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        let mut normal = FilesystemTraversal::new(FILE_CONFIG.disk_version);
+        assert!(
+            normal
+                .traverse(&mut io, &mut cache, &root, &mut |_| Ok(()))
+                .is_err()
+        );
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 128];
+        let mut recovery = RecoveryFilesystemTraversal {
+            disk_version: FILE_CONFIG.disk_version,
+            in_flight: &[],
+            reserved: &[],
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let mut visited = Vec::new();
+        recovery
+            .traverse(&mut io, &mut cache, &root, &mut |block| {
+                visited.push(block);
+                Ok(())
+            })
+            .unwrap();
+        for block in old.into_iter().chain(new) {
+            assert!(visited.contains(&block), "missing {block}");
+        }
+        let mut lookahead_bitmap = [0; 8];
+        let mut lookahead =
+            Lookahead::new(CONFIG.block_count as u32, 0, &mut lookahead_bitmap).unwrap();
+        let mut allocator = LookaheadAllocator::new(&mut lookahead, recovery);
+        loop {
+            match allocator.allocate(&mut io, &mut cache, &root) {
+                Ok(block) => assert!(!visited.contains(&block), "allocated live block {block}"),
+                Err(Error::NoSpace) => break,
+                Err(error) => panic!("unexpected allocation error: {error:?}"),
+            }
+        }
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 1];
+        let mut recovery = RecoveryFilesystemTraversal {
+            disk_version: FILE_CONFIG.disk_version,
+            in_flight: &[],
+            reserved: &[],
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        assert_eq!(
+            recovery.traverse(&mut io, &mut cache, &root, &mut |_| Ok(())),
+            Err(Error::NoMemory)
+        );
+        let mut lookahead_bitmap = [0; 8];
+        let mut lookahead =
+            Lookahead::new(CONFIG.block_count as u32, 0, &mut lookahead_bitmap).unwrap();
+        let mut allocator = LookaheadAllocator::new(&mut lookahead, recovery);
+        assert_eq!(
+            allocator.allocate(&mut io, &mut cache, &root),
+            Err(Error::NoMemory)
+        );
+        assert!(allocator.allocate(&mut io, &mut cache, &root).is_err());
     }
 }
 
