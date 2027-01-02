@@ -108,8 +108,11 @@ update after compaction, preparation can now split it: each split commits its
 registered handle fixups before rediscovering the child, parent ID and tail
 predecessor. Erase and silent-program bad-block retry, C interoperability and
 erase/program/torn-program/sync cuts are tested with the child record on each
-side of the split. Splitting superblock-bearing referring segments remains
-guarded. Expanded-root wear relocation during preparation is now supported by
+side of the split. Root-aware preparation can also split an expanded-root
+referring segment while retaining its superblock and rebasing open identities;
+C/Rust cut and bad-block tests verify the resulting root and both split sides.
+Splitting the fixed superblock pair during preparation remains guarded.
+Expanded-root wear relocation during preparation is supported by
 `compact_directory_discovering_with_root`: it returns the rediscovered mounted
 root, and automatic namespace operations replace their cached root before
 resolving another path. Buffered and append publication remount after their
@@ -125,8 +128,8 @@ for the fixed superblock pair. `lfs_dir_orphaningcommit` propagates a relocation
 through parent and predecessor commits in a loop; a relocating referring pair
 is itself propagated. `lfs_dir_splittingcompact` splits referring directories
 and expands a full superblock before retrying. Rust handles non-superblock
-referring splits, but guarded superblock cases and the filesystem-sized iteration
-bounds are not full C parity. Non-corruption errors are returned by C rather than
+referring splits, including expanded roots, but guarded fixed-root cases and the
+filesystem-sized iteration bounds are not full C parity. Non-corruption errors are returned by C rather than
 retried; Rust also conservatively rejects ambiguous sync and source-read errors.
 Mounted file creation also retries an unpublished split pair after corrupt erase,
 program or verification when its allocator retains all attempted blocks. Once the
