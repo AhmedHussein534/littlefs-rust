@@ -883,6 +883,161 @@ fn mounted_file_creation_automatically_splits_and_recovers_cuts() {
     }
 }
 
+fn mounted_automatic_grow<D: BlockDevice>(
+    device: &mut D,
+    name: &[u8],
+    data: &[u8],
+    append: bool,
+) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        117,
+    )?;
+    let mut cache = [0; 128];
+    if append {
+        let mut file = mount.open_append_file(name, OpenFlags::RDWR, &mut cache)?;
+        let mut reserved = [0; 8];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        mount.write_append_file::<4>(
+            &mut file,
+            data,
+            &mut RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )?;
+        mount.close_append_file(&mut file)?;
+    } else {
+        let mut contents = [0; 64];
+        let mut file =
+            mount.open_buffered_file(name, OpenFlags::RDWR, &mut contents, &mut cache, &mut [])?;
+        file.write(data)?;
+        let mut reserved = [0; 8];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        mount.close_buffered_file::<4>(
+            &mut file,
+            &mut [0; 128],
+            RegisteredTraversalScratch {
+                reserved: &mut reserved,
+                bitmap: &mut bitmap,
+                pairs: &mut pairs,
+            },
+        )?;
+    }
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+#[test]
+fn mounted_sync_splits_full_directory_and_recovers_cuts() {
+    // Tail of the chain segment that holds `path`, the directory's first entry.
+    let segment_tail = |device: &MemoryBlockDevice, path: &str| {
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, device.as_bytes()).unwrap();
+        let mut read = [0; 128];
+        let mut cache = Cache::new(&mut read);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let ns = Namespace {
+            root: [0, 1],
+            disk_version: FILE_CONFIG.disk_version,
+            global: Some(GlobalState::default()),
+        };
+        let pair = identity_for_path(&ns, &mut io, &mut cache, path.as_bytes()).pair;
+        metadata::fetch(&mut io, &mut cache, pair, FILE_CONFIG.disk_version, &mut 0)
+            .unwrap()
+            .tail
+    };
+    // 30 bytes stays inline, 60 bytes moves to a CTZ chain.
+    for (dir, append, data) in [
+        ("", false, [b'a'; 30].as_slice()),
+        ("", true, &[b'b'; 60]),
+        ("dir/", false, &[b'c'; 30]),
+        ("dir/", true, &[b'd'; 60]),
+    ] {
+        let mut image = c_format();
+        if !dir.is_empty() {
+            image = oracle("mkdir", Some("dir"), &image, &[]);
+        }
+        let entry = |i: usize| format!("{dir}entry-{i:02}");
+        for i in 0..10 {
+            image = oracle("write", Some(&entry(i)), &image, b"value");
+        }
+        let mut splits = 0;
+        for i in 0..10 {
+            let name = entry(i);
+            let mut complete = RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                cut: None,
+                operations: 0,
+                torn: false,
+            };
+            let before = segment_tail(&complete.device, &entry(0));
+            mounted_automatic_grow(&mut complete, name.as_bytes(), data, append).unwrap();
+            let split = segment_tail(&complete.device, &entry(0)) != before;
+            if split {
+                splits += 1;
+                let neighbor = entry(if i == 0 { 9 } else { 0 });
+                let neighbor_data = oracle("read", Some(&neighbor), &image, &[]);
+                for torn in [false, true] {
+                    for cut in 0..complete.operations {
+                        let mut failed = RecoveryCut {
+                            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                            cut: Some(cut),
+                            operations: 0,
+                            torn,
+                        };
+                        assert!(
+                            mounted_automatic_grow(&mut failed, name.as_bytes(), data, append)
+                                .is_err()
+                        );
+                        let bytes = failed.device.as_bytes();
+                        let target = oracle("read", Some(&name), bytes, &[]);
+                        assert!(
+                            target == b"value" || target == data,
+                            "cut {cut}, torn {torn}"
+                        );
+                        assert_eq!(
+                            oracle("read", Some(&neighbor), bytes, &[]),
+                            neighbor_data,
+                            "cut {cut}, torn {torn}"
+                        );
+                    }
+                }
+            }
+            image = complete.device.as_bytes().to_vec();
+        }
+        assert!(splits > 0);
+        for i in 0..10 {
+            assert_eq!(oracle("read", Some(&entry(i)), &image, &[]), data);
+        }
+    }
+}
+
 fn mounted_relocation_fixture(mut image: Vec<u8>) -> Vec<u8> {
     let config = FileConfig {
         block_cycles: 1,

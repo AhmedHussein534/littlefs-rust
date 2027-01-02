@@ -1168,6 +1168,47 @@ pub struct BufferedManagedFile<'data, 'attrs> {
     pub(super) closed: bool,
 }
 
+/// Split the file's directory segment when `needed` bytes cannot be appended
+/// even after compaction. Returns whether metadata moved.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+fn split_for_publish<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    pcache: &mut Cache<'_>,
+    rcache: &mut Cache<'_>,
+    registry: &mut super::open_files::Registry<'_, '_>,
+    file: super::open_files::FileId,
+    needed: usize,
+    global: GlobalState,
+    config: super::file::FileConfig,
+    seed: u32,
+    lookahead: &mut Lookahead<'_>,
+    traversal: &mut super::allocator::RegisteredTraversalScratch<'_>,
+) -> Result<bool> {
+    let identity = registry.identity(file)?.ok_or(Error::Unsupported)?;
+    let directory = metadata::fetch(io, rcache, identity.pair, config.disk_version, &mut 0)?;
+    let point = super::file::split_point_for_insert(
+        io,
+        pcache,
+        rcache,
+        &directory,
+        identity.id,
+        needed,
+        config,
+    );
+    match point {
+        Ok(Some(at)) => {
+            super::allocator::split_segment_registered::<N, D>(
+                io, pcache, rcache, &directory, global, at, config, seed, lookahead, registry,
+                traversal,
+            )?;
+            Ok(true)
+        }
+        // Publication reports NoSpace itself if nothing else fits either.
+        Ok(None) | Err(Error::NoSpace) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 impl BufferedManagedFile<'_, '_> {
     pub fn size(&self) -> u32 {
@@ -1700,6 +1741,22 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     &mut traversal,
                 )?;
             }
+            let needed =
+                super::file::rewrite_commit_size(file.len, scratch.len(), file.attrs, config)?;
+            let split = compact
+                && split_for_publish::<N, _>(
+                    io,
+                    pcache,
+                    rcache,
+                    registry,
+                    file.id,
+                    needed,
+                    global,
+                    config,
+                    seed,
+                    lookahead,
+                    &mut traversal,
+                )?;
             let finish = |registry: &mut super::open_files::Registry<'_, '_>| {
                 let identity = registry.identity(file.id)?.ok_or(Error::Unsupported)?;
                 let directory =
@@ -1730,7 +1787,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 )?;
                 Ok(())
             };
-            if prepare || expand {
+            if prepare || expand || split {
                 registry.metadata_transaction(&[], finish)
             } else {
                 finish(registry)
@@ -2489,7 +2546,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     io.device.config().block_size,
                 )?;
                 let fixed_root = directory.pair == [0, 1] || directory.pair == [1, 0];
-                if compact && (!fixed_root || config.block_cycles > 0) {
+                if compact {
                     use super::allocator::{RegisteredTraversalScratch, TraversalPair};
                     fn scratch<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
                         let mut result = alloc::vec::Vec::new();
@@ -2506,14 +2563,16 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                         bitmap: &mut bitmap,
                         pairs: &mut pairs,
                     };
-                    if super::allocator::root_expansion_due::<0, _>(
-                        io,
-                        rcache,
-                        &directory,
-                        config,
-                        registry,
-                        &mut traversal,
-                    )? {
+                    if (!fixed_root || config.block_cycles > 0)
+                        && super::allocator::root_expansion_due::<0, _>(
+                            io,
+                            rcache,
+                            &directory,
+                            config,
+                            registry,
+                            &mut traversal,
+                        )?
+                    {
                         super::allocator::expand_root_registered::<0, _>(
                             io,
                             pcache,
@@ -2540,6 +2599,24 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                             &mut traversal,
                         )?;
                     }
+                    let needed = super::file::File::snapshot_commit_size(
+                        chain,
+                        file.inline.len(),
+                        file.attrs.as_deref().unwrap_or(&[]),
+                    )?;
+                    split_for_publish::<0, _>(
+                        io,
+                        pcache,
+                        rcache,
+                        registry,
+                        file.id,
+                        needed,
+                        global,
+                        config,
+                        seed,
+                        lookahead,
+                        &mut traversal,
+                    )?;
                 }
                 registry.metadata_transaction(&[], |registry| {
                     let identity = registry.identity(file.id)?.ok_or(Error::Unsupported)?;

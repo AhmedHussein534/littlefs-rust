@@ -18,8 +18,10 @@ be incomplete.
    cross-pair or replacement rename.
 3. **Unsupported topologies:** some predecessor relocations and commits, and
    layouts treated as ambiguous.
-4. **Automatic handling does not cover every write.** Not every metadata change
-   splits automatically. Some low-level APIs need caller-supplied references
+4. **Automatic handling does not cover every write.** Mounted creation, sync,
+   attribute and path operations split full segments, but standalone
+   `HandleTracker` handles and low-level `File` and `attributes` writes fail
+   with `NoSpace` instead. Some low-level APIs need caller-supplied references
    and reserved blocks. Standalone CTZ writes, explicit split primitives and
    custom allocators that do not opt in do not retry bad blocks.
 5. **Wear relocation is disabled during lifecycle admin and recovery

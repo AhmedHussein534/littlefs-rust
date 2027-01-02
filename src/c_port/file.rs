@@ -999,7 +999,7 @@ impl File {
     }
 
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-    fn snapshot_commit_size(
+    pub(super) fn snapshot_commit_size(
         chain: Option<super::open_files::Chain>,
         inline_len: usize,
         attrs: &[OpenAttribute<'_>],
@@ -2536,6 +2536,19 @@ pub(super) fn rewrite_requires_compaction(
     config: FileConfig,
     block_size: usize,
 ) -> Result<bool> {
+    let needed = rewrite_commit_size(size, scratch_len, attrs, config)?;
+    let limit = config.metadata_max.unwrap_or(block_size);
+    Ok(!directory.erased
+        || needed > metadata_capacity(limit, directory.offset, config.disk_version))
+}
+
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn rewrite_commit_size(
+    size: usize,
+    scratch_len: usize,
+    attrs: &[OpenAttribute<'_>],
+    config: FileConfig,
+) -> Result<usize> {
     if size > config.file_max as usize {
         return Err(Error::FileTooLarge);
     }
@@ -2547,15 +2560,12 @@ pub(super) fn rewrite_requires_compaction(
         .ok_or(Error::NoSpace)?;
     let inline =
         size == 0 || (size <= config.inline_max.min(MAX_TAG_PAYLOAD) && size <= scratch_len);
-    let needed = if inline {
+    if inline {
         attrs.checked_add(4).and_then(|n| n.checked_add(size))
     } else {
         attrs.checked_add(12)
     }
-    .ok_or(Error::NoSpace)?;
-    let limit = config.metadata_max.unwrap_or(block_size);
-    Ok(!directory.erased
-        || needed > metadata_capacity(limit, directory.offset, config.disk_version))
+    .ok_or(Error::NoSpace)
 }
 
 fn publish_inner<D: BlockDevice>(

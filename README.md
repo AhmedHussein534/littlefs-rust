@@ -137,7 +137,9 @@ Cross-pair rename returns the modified destination segment and uses littlefs mov
 after any error discard caches, remount and rebuild allocation state. A pending
 move may need C recovery if Rust's bounded recovery cannot complete it.
 
-Automatic splitting for other mutations, C's split-size policy, general
+Sync and close of mounted buffered and append files split a directory segment
+that cannot hold the new entry even after compaction. Automatic splitting for
+other mutations, C's split-size policy, general
 orphan recovery, metadata relocation, and
 production firmware integration remain incomplete. Mount does not perform
 recovery or upgrade older superblocks. Separate bounded recovery primitives
