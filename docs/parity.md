@@ -3,7 +3,7 @@
 Only open work is listed here. Remove an item when it is finished and tested.
 The reference is `tests/c_oracle/littlefs/lfs.c`.
 
-This list reflects main at `a4314fd`. It comes from the previous parity
+This list reflects main as of the split-directory handle opens. It comes from the previous parity
 inventory and porting reports, not a line-by-line audit of `lfs.c`, so it may
 be incomplete.
 
@@ -12,7 +12,7 @@ be incomplete.
 1. **Recover from a failed multi-commit split or relocation.**
    `resolve_relocation_after_remount` checks only one candidate relocation. It
    does not resolve splits or several uncertain changes, rebind open handles or
-   allow a retry. Items 2, 8 and 11 depend partly on this.
+   allow a retry. Items 2, 7 and 10 depend partly on this.
 2. **Relocate when a failed active append needs it** during directory removal,
    removal that empties a non-head segment, `mkdir` with a split parent, and
    cross-pair or replacement rename.
@@ -30,24 +30,23 @@ be incomplete.
 6. **Automatic handle tracking.** `FileHandle`, `DirectFileHandle`,
    `ReadFileHandle` and standalone `DirCursor` must be registered explicitly,
    or access serialized by the caller.
-7. **Low-level handle opens work only in unsplit directories.**
-8. **Same-handle retry** after failures during relocation or other
+7. **Same-handle retry** after failures during relocation or other
    identity-changing commits, and in some file conversion states.
-9. **Write-error behavior:** error timing and file position match C only in the
+8. **Write-error behavior:** error timing and file position match C only in the
    tested cases.
-10. **Handle semantics differ from C:** `FileHandle` buffers the whole file, and
-    an unregistered `DirectFileHandle` publishes each write immediately.
+9. **Handle semantics differ from C:** `FileHandle` buffers the whole file, and
+   an unregistered `DirectFileHandle` publishes each write immediately.
 
 ## Recovery, growth and migration
 
-11. **Half-orphan repair that needs splitting or relocation.**
+10. **Half-orphan repair that needs splitting or relocation.**
     `RecoveryFilesystemTraversal` exists, but does not make this safe by itself.
-12. **Growth that needs relocation.** Growth also fails when the old geometry
+11. **Growth that needs relocation.** Growth also fails when the old geometry
     has too few usable blocks (not compared with C), and `no-alloc` builds only
     compact the same pair.
-13. **Migration free space.** Extra output segments need two free blocks each;
+12. **Migration free space.** Extra output segments need two free blocks each;
     this is not proven to be C's minimum.
-14. **Migration layouts.** Cyclic or multiply referenced directories and
+13. **Migration layouts.** Cyclic or multiply referenced directories and
     metadata/data overlap are rejected. Check which of these C migrates
     correctly and port those.
 

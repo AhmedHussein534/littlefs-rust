@@ -606,7 +606,7 @@ fn path_handles_open_nested_files_and_bound_memory() {
 }
 
 #[test]
-fn path_handles_reject_unsafe_mount_state_and_split_parents() {
+fn path_handles_reject_unsafe_mount_state_and_bad_paths() {
     let (mut device, mut ns) = setup();
     let mut r = [0; 128];
     let mut p = [0; 128];
@@ -704,23 +704,22 @@ fn path_handles_reject_unsafe_mount_state_and_split_parents() {
         seed,
     )
     .unwrap();
-    assert!(matches!(
-        DirectFileHandle::open_path(
-            &mut tracker,
-            &mut io,
-            &mut pc,
-            &mut rc,
-            &ns,
-            &mut dir,
-            b"b",
-            OpenFlags::RDONLY,
-            &mut scratch,
-            FC,
-            &mut seed,
-            || Err(Error::NoSpace)
-        ),
-        Err(Error::Unsupported)
-    ));
+    let handle = DirectFileHandle::open_path(
+        &mut tracker,
+        &mut io,
+        &mut pc,
+        &mut rc,
+        &ns,
+        &mut dir,
+        b"b",
+        OpenFlags::RDONLY,
+        &mut scratch,
+        FC,
+        &mut seed,
+        || Err(Error::NoSpace),
+    )
+    .unwrap();
+    handle.close().unwrap();
 }
 
 #[test]

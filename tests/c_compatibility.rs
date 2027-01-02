@@ -16916,6 +16916,144 @@ fn rust_mutates_c_split_chain() {
 }
 
 #[test]
+fn handles_open_and_create_files_in_c_split_chain() {
+    let mut image = c_format();
+    for i in 0..30 {
+        image = oracle("write", Some(&format!("entry-{i:02}")), &image, b"old");
+    }
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    {
+        let mut read_buffer = [0; 128];
+        let mut prog_buffer = [0; 128];
+        let mut scratch = [0; 128];
+        let mut buffer = [0; 16];
+        let mut rcache = Cache::new(&mut read_buffer);
+        let mut pcache = Cache::new(&mut prog_buffer);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let mut tracker = HandleTracker::new();
+        let mut root = metadata::fetch(
+            &mut io,
+            &mut rcache,
+            [0, 1],
+            FILE_CONFIG.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        assert!(root.split);
+        let global = GlobalState::default();
+        let create = OpenFlags::RDWR | OpenFlags::CREATE;
+
+        // The same head snapshot serves every open, including after tail commits.
+        for name in [&b"entry-29"[..], b"entry-29x"] {
+            let mut handle = FileHandle::open(
+                &mut tracker,
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut root,
+                global,
+                name,
+                create,
+                &mut buffer,
+                &mut scratch,
+                FILE_CONFIG,
+                0,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+            handle.truncate(0).unwrap();
+            handle.write(b"buffered").unwrap();
+            handle
+                .close(&mut io, &mut pcache, &mut rcache, &mut scratch, 0, || {
+                    Err(Error::NoSpace)
+                })
+                .unwrap();
+        }
+        for name in [&b"entry-28"[..], b"entry-29y", b"aardvark"] {
+            let mut handle = DirectFileHandle::open(
+                &mut tracker,
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut root,
+                global,
+                name,
+                create | OpenFlags::TRUNC,
+                &mut scratch,
+                FILE_CONFIG,
+                0,
+                || Err(Error::NoSpace),
+            )
+            .unwrap();
+            handle
+                .write(
+                    &mut io,
+                    &mut pcache,
+                    &mut rcache,
+                    b"direct",
+                    &mut scratch,
+                    0,
+                    || Err(Error::NoSpace),
+                )
+                .unwrap();
+            handle.close().unwrap();
+        }
+        assert!(matches!(
+            DirectFileHandle::open(
+                &mut tracker,
+                &mut io,
+                &mut pcache,
+                &mut rcache,
+                &mut root,
+                global,
+                b"entry-29x",
+                create | OpenFlags::EXCL,
+                &mut scratch,
+                FILE_CONFIG,
+                0,
+                || Err(Error::NoSpace),
+            ),
+            Err(Error::AlreadyExists)
+        ));
+        let mut reader = ReadFileHandle::open(
+            &tracker,
+            &mut io,
+            &mut rcache,
+            &root,
+            global,
+            b"entry-29x",
+            FILE_CONFIG,
+        )
+        .unwrap();
+        let mut out = [0; 8];
+        assert_eq!(reader.read(&mut io, &mut rcache, &mut out), Ok(8));
+        assert_eq!(&out, b"buffered");
+        drop(reader);
+        assert_eq!(
+            root,
+            metadata::fetch(
+                &mut io,
+                &mut rcache,
+                [0, 1],
+                FILE_CONFIG.disk_version,
+                &mut 0,
+            )
+            .unwrap()
+        );
+    }
+    for (name, data) in [
+        ("aardvark", &b"direct"[..]),
+        ("entry-00", b"old"),
+        ("entry-28", b"direct"),
+        ("entry-29", b"buffered"),
+        ("entry-29x", b"buffered"),
+        ("entry-29y", b"direct"),
+    ] {
+        assert_eq!(oracle("read", Some(name), device.as_bytes(), &[]), data);
+    }
+}
+
+#[test]
 fn c_reads_namespace_mutations_in_split_chain() {
     let mut image = c_format();
     for i in 0..30 {

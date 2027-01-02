@@ -214,7 +214,8 @@ C. Low-level `File` mutations publish individually; callers must retain the
 returned descriptor and directory.
 
 `file_handle::FileHandle` adds flags, cursor, buffered writes, truncate,
-sync and explicit close for a single name in an unsplit directory. Supply a
+sync and explicit close for a single name in a directory, including split
+directories when given the head of the chain. Supply a
 buffer large enough for the **entire** file, a separate mutation scratch
 buffer, a complete normalized global state, and a safe allocator. Opening a
 new file publishes its empty entry immediately; truncation and writes publish
@@ -240,14 +241,15 @@ visibility. A failed mutation poisons the tracker and requires recovery.
 with independent cursors and bounded-memory reads. The shared tracker borrow
 excludes writers through these handle APIs while readers exist.
 All three handle types provide `open_path` with allocation-enabled namespace support,
-complete normalized state, current v2.1 disk version and an unsplit parent.
-The path API rejects unsupported final components and split parents.
+complete normalized state and current v2.1 disk version. The path API rejects
+unsupported final components.
 
-Use one `HandleTracker` for the whole filesystem and do not mutate it through
+Handle creation does not split a full directory segment; it fails with
+`NoSpace`. Use one `HandleTracker` for the whole filesystem and do not mutate it through
 other APIs or directory snapshots while a handle is open. The tracker allows
 multiple `ReadFileHandle`s or one exclusive writer/buffered handle; it does not track arbitrary low-level operations,
-other trackers or external writers. The caller must guarantee the pair is not
-any segment of a split directory, including its final segment. Full C
+other trackers or external writers. The caller must pass the head of a directory's
+split chain, not a later segment. Full C
 concurrent-handle tracking, incremental CTZ caching, automatic
 close on drop, and mounted recovery remain
 missing. `attributes::WritableOpen` is a separate, limited API.

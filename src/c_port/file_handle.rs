@@ -127,7 +127,7 @@ fn open_file<D: BlockDevice>(
     config: FileConfig,
     seed: u32,
     allocate: impl BlockAllocator<D>,
-) -> Result<File> {
+) -> Result<(Directory, File)> {
     if tracker.poisoned {
         return Err(Error::Unsupported);
     }
@@ -136,22 +136,34 @@ fn open_file<D: BlockDevice>(
         || flags.0 & !0xf03 != 0
         || (!flags.writable()
             && flags.0 & (OpenFlags::CREATE.0 | OpenFlags::TRUNC.0 | OpenFlags::APPEND.0) != 0)
-        || directory.split
     {
         return Err(Error::Unsupported);
     }
     validate_name(name, config.name_max)?;
-    let found = metadata::lookup_name(io, rcache, directory, Some(global), name)?;
+    let found = metadata::lookup_name_chain(
+        io,
+        rcache,
+        directory,
+        Some(global),
+        name,
+        config.disk_version,
+        &mut { seed },
+    )?;
+    let segment = found.directory;
     match found.entry_type {
         Some(_) if flags.contains(OpenFlags::CREATE | OpenFlags::EXCL) => Err(Error::AlreadyExists),
         Some(kind) if kind != LFS_TYPE_REG => Err(Error::IsDir),
-        Some(_) => File::open(io, rcache, directory, Some(global), found.id),
+        Some(_) => Ok((
+            segment,
+            File::open(io, rcache, &segment, Some(global), found.id)?,
+        )),
         None if !flags.contains(OpenFlags::CREATE) => Err(Error::NotFound),
-        None => match File::create(
+        None => match File::create_in_chain(
             io,
             pcache,
             rcache,
             directory,
+            global,
             name,
             &[],
             scratch,
@@ -160,8 +172,9 @@ fn open_file<D: BlockDevice>(
             allocate,
         ) {
             Ok((updated, file)) => {
-                *directory = updated;
-                Ok(file)
+                let mut segment = segment;
+                adopt(directory, &mut segment, updated);
+                Ok((segment, file))
             }
             Err(error) => {
                 tracker.poisoned = true;
@@ -169,6 +182,16 @@ fn open_file<D: BlockDevice>(
             }
         },
     }
+}
+
+/// Records a committed segment, refreshing the caller's snapshot only when it
+/// is the chain head so that the snapshot stays usable for later lookups.
+fn adopt(head: &mut Directory, segment: &mut Directory, updated: Directory) {
+    // Compaction swaps the pair order.
+    if head.pair == updated.pair || head.pair == [updated.pair[1], updated.pair[0]] {
+        *head = updated;
+    }
+    *segment = updated;
 }
 
 /// Entire file contents are held in caller storage, not a C-sized cache.
@@ -180,6 +203,8 @@ fn open_file<D: BlockDevice>(
 pub struct FileHandle<'a, 'b> {
     tracker: &'a mut HandleTracker,
     directory: &'a mut Directory,
+    /// The chain segment holding the file; equals `directory` when unsplit.
+    segment: Directory,
     buffer: &'a mut [u8],
     attrs: Option<&'a mut [OpenAttribute<'b>]>,
     file: File,
@@ -236,10 +261,11 @@ impl<'a, 'b> FileHandle<'a, 'b> {
         )
     }
 
-    /// Open a single name in an unsplit directory. `global` must be the
-    /// complete normalized mount-time state, not an individual pair's share.
-    /// The caller must additionally ensure mount/recovery and allocator safety,
-    /// and that the pair is not any segment of a split directory.
+    /// Open a single name in a directory. `global` must be the complete
+    /// normalized mount-time state, not an individual pair's share. The caller
+    /// must additionally ensure mount/recovery and allocator safety, and that
+    /// `directory` is the head of its split chain, not a later segment.
+    /// Creation does not split a full segment.
     pub fn open<D: BlockDevice>(
         tracker: &'a mut HandleTracker,
         io: &mut BlockIo<'_, D>,
@@ -320,7 +346,7 @@ impl<'a, 'b> FileHandle<'a, 'b> {
         seed: u32,
         allocate: impl BlockAllocator<D>,
     ) -> Result<Self> {
-        let file = open_file(
+        let (segment, file) = open_file(
             tracker, io, pcache, rcache, directory, global, name, flags, scratch, config, seed,
             allocate,
         )?;
@@ -331,7 +357,7 @@ impl<'a, 'b> FileHandle<'a, 'b> {
                     match attributes::read_attribute(
                         io,
                         rcache,
-                        directory,
+                        &segment,
                         Some(global),
                         file.id(),
                         attr.kind,
@@ -353,12 +379,13 @@ impl<'a, 'b> FileHandle<'a, 'b> {
         if len > buffer.len() {
             return Err(Error::NoSpace);
         }
-        if file.read_at(io, rcache, directory, 0, &mut buffer[..len])? != len {
+        if file.read_at(io, rcache, &segment, 0, &mut buffer[..len])? != len {
             return Err(Error::Corrupt);
         }
         Ok(Self {
             tracker,
             directory,
+            segment,
             buffer,
             dirty: trunc || (flags.writable() && attrs.as_ref().is_some_and(|a| !a.is_empty())),
             attrs,
@@ -384,7 +411,7 @@ impl<'a, 'b> FileHandle<'a, 'b> {
             return Err(Error::Unsupported);
         }
         self.tracked =
-            Some(mount.register_legacy_snapshot(self.directory, self.file, self.config, cache)?);
+            Some(mount.register_legacy_snapshot(&self.segment, self.file, self.config, cache)?);
         Ok(())
     }
 
@@ -555,11 +582,11 @@ impl<'a, 'b> FileHandle<'a, 'b> {
                 let current = metadata::fetch(
                     io,
                     rcache,
-                    self.directory.pair,
+                    self.segment.pair,
                     self.config.disk_version,
                     &mut current_seed,
                 )?;
-                if current != *self.directory {
+                if current != self.segment {
                     return Err(Error::Unsupported);
                 }
             }
@@ -567,7 +594,7 @@ impl<'a, 'b> FileHandle<'a, 'b> {
                 io,
                 pcache,
                 rcache,
-                self.directory,
+                &self.segment,
                 self.len,
                 scratch,
                 self.config,
@@ -583,7 +610,7 @@ impl<'a, 'b> FileHandle<'a, 'b> {
         })();
         match result {
             Ok((directory, file)) => {
-                *self.directory = directory;
+                adopt(self.directory, &mut self.segment, directory);
                 self.file = file;
                 self.dirty = false;
                 Ok(())
@@ -623,7 +650,9 @@ impl Drop for FileHandle<'_, '_> {
 /// enabled builds, attach with `register_tracked` before concurrent mutations.
 pub struct ReadFileHandle<'a> {
     _tracker: &'a HandleTracker,
-    directory: &'a Directory,
+    /// Holds the caller's snapshot borrowed while `segment` is in use.
+    _directory: &'a Directory,
+    segment: Directory,
     file: File,
     config: FileConfig,
     pos: u32,
@@ -632,7 +661,7 @@ pub struct ReadFileHandle<'a> {
 }
 
 impl<'a> ReadFileHandle<'a> {
-    /// Open a single name in an unsplit directory.
+    /// Open a single name in a directory, given the head of its split chain.
     pub fn open<D: BlockDevice>(
         tracker: &'a HandleTracker,
         io: &mut BlockIo<'_, D>,
@@ -642,23 +671,32 @@ impl<'a> ReadFileHandle<'a> {
         name: &[u8],
         config: FileConfig,
     ) -> Result<Self> {
-        if tracker.poisoned || directory.split {
+        if tracker.poisoned {
             return Err(Error::Unsupported);
         }
         global.require_no_pending_state()?;
         validate_name(name, config.name_max)?;
-        let found = metadata::lookup_name(io, rcache, directory, Some(global), name)?;
+        let found = metadata::lookup_name_chain(
+            io,
+            rcache,
+            directory,
+            Some(global),
+            name,
+            config.disk_version,
+            &mut 0,
+        )?;
         let file = match found.entry_type {
             None => return Err(Error::NotFound),
             Some(kind) if kind != LFS_TYPE_REG => return Err(Error::IsDir),
-            Some(_) => File::open(io, rcache, directory, Some(global), found.id)?,
+            Some(_) => File::open(io, rcache, &found.directory, Some(global), found.id)?,
         };
         if file.size() > config.file_max {
             return Err(Error::FileTooLarge);
         }
         Ok(Self {
             _tracker: tracker,
-            directory,
+            _directory: directory,
+            segment: found.directory,
             file,
             config,
             pos: 0,
@@ -667,7 +705,7 @@ impl<'a> ReadFileHandle<'a> {
         })
     }
 
-    /// Resolve a path, rejecting split parents.
+    /// Resolve a path and open its final name.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub fn open_path<D: BlockDevice>(
         tracker: &'a HandleTracker,
@@ -707,7 +745,7 @@ impl<'a> ReadFileHandle<'a> {
             return Err(Error::Unsupported);
         }
         self.tracked = Some(mount.register_legacy_direct(
-            self.directory,
+            &self.segment,
             self.file,
             self.config,
             OpenFlags::RDONLY,
@@ -793,7 +831,7 @@ impl<'a> ReadFileHandle<'a> {
         }
         let count = self
             .file
-            .read_at(io, rcache, self.directory, self.pos as usize, out)?;
+            .read_at(io, rcache, &self.segment, self.pos as usize, out)?;
         self.pos += count as u32;
         Ok(count)
     }
@@ -811,6 +849,7 @@ impl<'a> ReadFileHandle<'a> {
 pub struct DirectFileHandle<'a> {
     tracker: &'a mut HandleTracker,
     directory: &'a mut Directory,
+    segment: Directory,
     file: File,
     flags: OpenFlags,
     config: FileConfig,
@@ -820,7 +859,7 @@ pub struct DirectFileHandle<'a> {
 }
 
 impl<'a> DirectFileHandle<'a> {
-    /// Open a single name in an unsplit directory. Truncation is published
+    /// Open a single name in a directory. Truncation is published
     /// during open. The same allocator and serialization requirements as
     /// [`FileHandle::open`] apply.
     pub fn open<D: BlockDevice>(
@@ -837,7 +876,7 @@ impl<'a> DirectFileHandle<'a> {
         seed: u32,
         mut allocate: impl BlockAllocator<D>,
     ) -> Result<Self> {
-        let mut file = open_file(
+        let (mut segment, mut file) = open_file(
             tracker,
             io,
             pcache,
@@ -859,7 +898,7 @@ impl<'a> DirectFileHandle<'a> {
                 io,
                 pcache,
                 rcache,
-                directory,
+                &segment,
                 0,
                 scratch,
                 config,
@@ -867,7 +906,7 @@ impl<'a> DirectFileHandle<'a> {
                 BorrowedAllocator(&mut allocate),
             ) {
                 Ok((updated, truncated)) => {
-                    *directory = updated;
+                    adopt(directory, &mut segment, updated);
                     file = truncated;
                 }
                 Err(error) => {
@@ -879,6 +918,7 @@ impl<'a> DirectFileHandle<'a> {
         Ok(Self {
             tracker,
             directory,
+            segment,
             file,
             flags,
             config,
@@ -888,7 +928,7 @@ impl<'a> DirectFileHandle<'a> {
         })
     }
 
-    /// Resolve a path from the current namespace, rejecting split parents.
+    /// Resolve a path from the current namespace and open its final name.
     #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     pub fn open_path<D: BlockDevice>(
         tracker: &'a mut HandleTracker,
@@ -937,7 +977,7 @@ impl<'a> DirectFileHandle<'a> {
             return Err(Error::Unsupported);
         }
         self.tracked = Some(mount.register_legacy_direct(
-            self.directory,
+            &self.segment,
             self.file,
             self.config,
             self.flags,
@@ -1054,7 +1094,7 @@ impl<'a> DirectFileHandle<'a> {
         }
         let count = self
             .file
-            .read_at(io, rcache, self.directory, self.pos as usize, out)?;
+            .read_at(io, rcache, &self.segment, self.pos as usize, out)?;
         self.pos += count as u32;
         Ok(count)
     }
@@ -1094,7 +1134,7 @@ impl<'a> DirectFileHandle<'a> {
             io,
             pcache,
             rcache,
-            self.directory,
+            &self.segment,
             start as usize,
             data,
             scratch,
@@ -1103,7 +1143,7 @@ impl<'a> DirectFileHandle<'a> {
             allocate,
         ) {
             Ok((directory, file)) => {
-                *self.directory = directory;
+                adopt(self.directory, &mut self.segment, directory);
                 self.file = file;
                 self.pos = end as u32;
                 Ok(data.len())
@@ -1139,7 +1179,7 @@ impl<'a> DirectFileHandle<'a> {
             io,
             pcache,
             rcache,
-            self.directory,
+            &self.segment,
             size as usize,
             scratch,
             self.config,
@@ -1147,7 +1187,7 @@ impl<'a> DirectFileHandle<'a> {
             allocate,
         ) {
             Ok((directory, file)) => {
-                *self.directory = directory;
+                adopt(self.directory, &mut self.segment, directory);
                 self.file = file;
                 Ok(())
             }
