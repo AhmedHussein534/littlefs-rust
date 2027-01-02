@@ -39,6 +39,14 @@ Growth still fails closed when there are not enough usable old-geometry blocks;
 
 ### Recovery ambiguity boundaries
 
+`allocator::RecoveryFilesystemTraversal` is an explicit caller-scratch traversal
+for recovery allocation: it visits both overlapping old and new metadata pairs,
+including raw entries suppressed by pending move state, and reserves each
+physical block once. C-generated half-orphan fixtures, with and without a
+pending move and CTZ data, verify all live blocks stay allocated; insufficient
+pair scratch fails closed. Normal traversal retains its overlap rejection.
+This traversal alone does not make pending-state splitting or relocation safe.
+
 The upstream `lfs_fs_deorphan` calls `lfs_fs_parent`, which finds the first
 overlapping directory reference; it does not prove that all matching parents
 identify the same pair. In the synthetic conflicting-parent case in

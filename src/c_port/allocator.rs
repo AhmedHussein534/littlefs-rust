@@ -228,18 +228,24 @@ impl PairStorage for PairSlice<'_> {
     }
 }
 
-fn queue_pair(nodes: &mut impl PairStorage, pair: [u32; 2], count: usize) -> Result<usize> {
+fn queue_pair(
+    nodes: &mut impl PairStorage,
+    pair: [u32; 2],
+    count: usize,
+    allow_overlap: bool,
+) -> Result<usize> {
     if pair[0] == pair[1] || pair.iter().any(|&block| block as usize >= count) {
         return Err(Error::Corrupt);
     }
     for (index, node) in nodes.nodes().iter().enumerate() {
         let overlap = pair.iter().any(|block| node.pair.contains(block));
         if overlap {
-            return if node.pair.contains(&pair[0]) && node.pair.contains(&pair[1]) {
-                Ok(index)
-            } else {
-                Err(Error::Corrupt)
-            };
+            if node.pair.contains(&pair[0]) && node.pair.contains(&pair[1]) {
+                return Ok(index);
+            }
+            if !allow_overlap {
+                return Err(Error::Corrupt);
+            }
         }
     }
     let index = nodes.nodes().len();
@@ -254,6 +260,21 @@ fn queue_pair(nodes: &mut impl PairStorage, pair: [u32; 2], count: usize) -> Res
 /// `FilesystemTraversal`, all externally held in-flight chains and reserved
 /// blocks must be supplied, and filesystem mutation must be excluded.
 pub struct BufferedFilesystemTraversal<'a> {
+    pub disk_version: u32,
+    pub in_flight: &'a [InFlightChain<'a>],
+    pub reserved: &'a [u32],
+    pub bitmap: &'a mut [u8],
+    pub pairs: &'a mut [TraversalPair],
+}
+
+/// Conservative recovery traversal that retains both halves of overlapping
+/// metadata pairs, including half-orphans and pending-move references.
+///
+/// Both the old and new pairs are traversed independently and all visited
+/// blocks are reserved once. The caller must serialize recovery and supply
+/// every in-flight chain and reserved block. Unlike normal traversal, scratch
+/// can require more than one pair per two device blocks; exhaustion fails closed.
+pub struct RecoveryFilesystemTraversal<'a> {
     pub disk_version: u32,
     pub in_flight: &'a [InFlightChain<'a>],
     pub reserved: &'a [u32],
@@ -1984,6 +2005,34 @@ pub(crate) fn registered_traversal<'a, 'slots, 'cache>(
     })
 }
 
+impl<D: BlockDevice> BlockTraversal<D> for RecoveryFilesystemTraversal<'_> {
+    fn traverse(
+        &mut self,
+        io: &mut BlockIo<'_, D>,
+        rcache: &mut Cache<'_>,
+        directory: &Directory,
+        visit: &mut dyn FnMut(u32) -> Result<()>,
+    ) -> Result<()> {
+        let mut nodes = PairSlice {
+            storage: self.pairs,
+            len: 0,
+        };
+        traverse_filesystem(
+            io,
+            rcache,
+            directory,
+            visit,
+            self.disk_version,
+            self.in_flight.iter().copied(),
+            core::iter::empty(),
+            self.reserved,
+            self.bitmap,
+            &mut nodes,
+            true,
+        )
+    }
+}
+
 impl<D: BlockDevice> BlockTraversal<D> for RegisteredFilesystemTraversal<'_, '_, '_> {
     fn traverse(
         &mut self,
@@ -2007,6 +2056,7 @@ impl<D: BlockDevice> BlockTraversal<D> for RegisteredFilesystemTraversal<'_, '_,
             self.reserved,
             self.bitmap,
             &mut nodes,
+            false,
         )
     }
 }
@@ -2034,6 +2084,7 @@ impl<D: BlockDevice> BlockTraversal<D> for BufferedFilesystemTraversal<'_> {
             self.reserved,
             self.bitmap,
             &mut nodes,
+            false,
         )
     }
 }
@@ -2066,6 +2117,7 @@ impl<D: BlockDevice> BlockTraversal<D> for FilesystemTraversal<'_> {
             self.reserved,
             &mut visited,
             &mut nodes,
+            false,
         )
     }
 }
@@ -2081,6 +2133,7 @@ fn traverse_filesystem<'a, D: BlockDevice>(
     reserved: &[u32],
     visited: &mut [u8],
     nodes: &mut impl PairStorage,
+    allow_overlap: bool,
 ) -> Result<()> {
     let count = io.device.config().block_count;
     let bitmap_len = count / 8 + usize::from(count % 8 != 0);
@@ -2101,10 +2154,10 @@ fn traverse_filesystem<'a, D: BlockDevice>(
         }
         Ok(())
     };
-    queue_pair(nodes, [0, 1], count)?;
-    queue_pair(nodes, directory.pair, count)?;
+    queue_pair(nodes, [0, 1], count, allow_overlap)?;
+    queue_pair(nodes, directory.pair, count, allow_overlap)?;
     for pair in directory_pairs {
-        queue_pair(nodes, pair, count)?;
+        queue_pair(nodes, pair, count, allow_overlap)?;
     }
     let mut index = 0;
     while index < nodes.nodes().len() {
@@ -2116,7 +2169,7 @@ fn traverse_filesystem<'a, D: BlockDevice>(
             return Err(Error::Corrupt);
         }
         if dir.tail != [LFS_NULL; 2] {
-            let tail = queue_pair(nodes, dir.tail, count)?;
+            let tail = queue_pair(nodes, dir.tail, count, allow_overlap)?;
             nodes.set_tail(index, tail);
         } else if dir.split {
             return Err(Error::Corrupt);
@@ -2145,7 +2198,7 @@ fn traverse_filesystem<'a, D: BlockDevice>(
                     if Tag(found.tag).type3() == LFS_TYPE_CTZSTRUCT {
                         ctz::traverse(io, None, rcache, first, second, &mut visit_once)?;
                     } else {
-                        queue_pair(nodes, [first, second], count)?;
+                        queue_pair(nodes, [first, second], count, allow_overlap)?;
                     }
                 }
                 _ => return Err(Error::Unsupported),
