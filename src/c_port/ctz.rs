@@ -193,6 +193,7 @@ pub fn append_registered<D: BlockDevice>(
         size,
         data,
         false,
+        true,
         &mut allocate,
     )
 }
@@ -228,6 +229,48 @@ pub fn append_registered_with_lookahead<const N: usize, D: BlockDevice>(
         size,
         data,
         true,
+        true,
+        &mut |io, rcache, registry, file, _bad| {
+            allocate_registered::<N, D>(
+                io,
+                rcache,
+                directory,
+                disk_version,
+                lookahead,
+                registry,
+                file,
+                scratch,
+            )
+        },
+    )
+}
+
+/// [`append_registered_with_lookahead`] without the final flush, so the new
+/// head block stays open in the file's cache.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn append_buffered<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    registry: &mut Registry<'_, '_>,
+    file: FileId,
+    head: u32,
+    size: u32,
+    data: &[u8],
+    directory: &Directory,
+    disk_version: u32,
+    lookahead: &mut Lookahead<'_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<(u32, u32, usize)> {
+    append_registered_inner(
+        io,
+        rcache,
+        registry,
+        file,
+        head,
+        size,
+        data,
+        true,
+        false,
         &mut |io, rcache, registry, file, _bad| {
             allocate_registered::<N, D>(
                 io,
@@ -252,6 +295,7 @@ fn append_registered_inner<D: BlockDevice>(
     size: u32,
     data: &[u8],
     already_reserved: bool,
+    flush: bool,
     allocate: &mut impl FnMut(
         &mut BlockIo<'_, D>,
         &mut Cache<'_>,
@@ -324,8 +368,10 @@ fn append_registered_inner<D: BlockDevice>(
                         }
                         return Err(WriteFailure::Target(error));
                     }
-                    io.flush(pcache, rcache, true)
-                        .map_err(WriteFailure::Target)?;
+                    if flush {
+                        io.flush(pcache, rcache, true)
+                            .map_err(WriteFailure::Target)?;
+                    }
                     Ok((block, new_size, count))
                 })();
                 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
@@ -359,13 +405,85 @@ fn append_registered_inner<D: BlockDevice>(
     result
 }
 
-/// Whether extending a chain of `size` bytes keeps its head block instead of
-/// replacing it with a copy.
+/// Bytes used in the head block of a non-empty chain of `size` bytes.
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
-pub(super) fn tail_is_full(block_size: usize, size: u32) -> Result<bool> {
+pub(super) fn tail_end(block_size: usize, size: u32) -> Result<usize> {
     let mut off = size.checked_sub(1).ok_or(Error::Invalid)?;
     index(block_size, &mut off)?;
-    Ok(off as usize + 1 == block_size)
+    Ok(off as usize + 1)
+}
+
+/// Continue programming the head block still open in the file's cache. A
+/// `Corrupt` block leaves the registry usable so the caller can relocate it.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn append_open<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    registry: &mut Registry<'_, '_>,
+    file: FileId,
+    head: u32,
+    off: usize,
+    data: &[u8],
+) -> Result<()> {
+    registry.set_append_progress(None);
+    let pcache = registry.cache_mut(file)?;
+    let result = io.prog(pcache, rcache, true, head, off, data);
+    if let Err(error) = &result {
+        if *error != Error::Corrupt {
+            let progress = (pcache.block == Some(head)).then(|| {
+                let end = pcache.off.saturating_add(pcache.size);
+                super::open_files::AppendProgress::Data(
+                    end.saturating_sub(off).saturating_sub(1) as u32
+                )
+            });
+            registry.set_append_progress(progress);
+            registry.poison();
+        }
+    }
+    result
+}
+
+/// Move a head block's saved contents to a fresh block, leaving it open.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn relocate_open<const N: usize, D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    registry: &mut Registry<'_, '_>,
+    file: FileId,
+    data: &[u8],
+    directory: &Directory,
+    disk_version: u32,
+    lookahead: &mut Lookahead<'_>,
+    scratch: &mut RegisteredTraversalScratch<'_>,
+) -> Result<u32> {
+    for _ in 0..io.device.config().block_count {
+        let block = allocate_registered::<N, D>(
+            io,
+            rcache,
+            directory,
+            disk_version,
+            lookahead,
+            registry,
+            file,
+            scratch,
+        )?;
+        let pcache = registry.cache_mut(file)?;
+        let result = io
+            .erase_validate(rcache, block)
+            .and_then(|()| io.prog(pcache, rcache, true, block, 0, data));
+        match result {
+            Ok(()) => return Ok(block),
+            Err(Error::Corrupt) => {
+                pcache.zero();
+                rcache.drop_contents();
+            }
+            Err(error) => {
+                registry.poison();
+                return Err(error);
+            }
+        }
+    }
+    Err(Error::Corrupt)
 }
 
 /// Append to `output` the chain's blocks, newest first, for as long as
@@ -373,6 +491,7 @@ pub(super) fn tail_is_full(block_size: usize, size: u32) -> Result<bool> {
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 pub(super) fn unpublished_blocks<D: BlockDevice>(
     io: &mut BlockIo<'_, D>,
+    pcache: &Cache<'_>,
     rcache: &mut Cache<'_>,
     mut head: u32,
     size: u32,
@@ -391,7 +510,7 @@ pub(super) fn unpublished_blocks<D: BlockDevice>(
         }
         remaining -= 1;
         let mut pointer = [0; 4];
-        io.read(None, rcache, 4, head, 0, &mut pointer)?;
+        io.read(Some(pcache), rcache, 4, head, 0, &mut pointer)?;
         head = u32::from_le_bytes(pointer);
     }
     Ok(())

@@ -5679,6 +5679,10 @@ fn first_block_data_error_can_retry_with_other_open_handles() {
     );
     for size in [20, 400] {
         for cut in [0, 1] {
+            // A 4-byte append to 20 bytes only erases; the program waits for sync.
+            if (size, cut) == (20, 1) {
+                continue;
+            }
             for torn in [false, true] {
                 let old = vec![0x31; size];
                 let image = oracle("write", Some("other"), &c_write(&c_format(), &old), b"old");
@@ -5886,6 +5890,8 @@ fn data_retry_preserves_prior_unpublished_writes_and_renamed_handles() {
             .write_append_file::<2>(&mut file, b"before", &mut scratch)
             .unwrap();
         mount.rename_path(b"/record", b"/renamed").unwrap();
+        // Program the buffered tail so the next append has to copy it.
+        assert_eq!(mount.read_append_file(&mut file, &mut []), Ok(0));
         fail.set(kind);
         assert_eq!(
             mount.write_append_file::<2>(&mut file, b"tail", &mut scratch),
@@ -6053,8 +6059,8 @@ fn partial_append_retries_with_pinned_chains_like_c() {
     for (failure, renamed, inline) in [
         (4, false, false),
         (6, false, false),
-        (6, true, false),
-        (11, false, true),
+        (7, true, false),
+        (4, false, true),
     ] {
         let old = vec![0x31; if inline { 20 } else { 400 }];
         let image = c_write(&c_format(), &old);
@@ -6165,7 +6171,7 @@ fn partial_gap_fill_retries_at_c_position() {
         (20, 1, 20, "gap-inline-disabled-retry"),
         (400, 20, 511, "gap-program-retry"),
         (400, 4, 512, "gap-erase-retry"),
-        (20, 11, 512, "gap-erase-retry"),
+        (20, 4, 512, "gap-erase-retry"),
     ] {
         let old = vec![0x31; size];
         let image = c_write(&c_format(), &old);
@@ -6641,7 +6647,7 @@ fn unlinked_open_directory_stays_pinned_until_close() {
 
 #[test]
 fn inline_prefix_conversion_failure_can_retry_on_same_handle() {
-    for failure in [4, 6] {
+    for failure in [1, 2] {
         let old = vec![0x31; 20];
         let image = c_write(&c_format(), &old);
         let fail = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -6767,14 +6773,17 @@ fn inline_gap_program_failure_keeps_prefix_and_progress() {
         let position = file.tell();
         assert!(position > old.len() as u32 && position < 512);
         assert_eq!(file.size(), position);
+        let mut partial = 0;
         if retry_fault != 0 {
             fail.set(retry_fault);
             assert_eq!(
                 mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
                 Err(Error::Io)
             );
-            assert_eq!(file.tell(), position);
-            assert_eq!(file.size(), position);
+            // As in C, bytes buffered before the failure stay written.
+            partial = (file.tell() - position) as usize;
+            assert!(partial < 4);
+            assert_eq!(file.size(), file.tell());
         }
         assert_eq!(
             mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
@@ -6784,9 +6793,184 @@ fn inline_gap_program_failure_keeps_prefix_and_progress() {
         let device = mount.try_unmount().ok().unwrap();
         let mut expected = old;
         expected.resize(position as usize, 0);
+        expected.extend_from_slice(&b"tail"[..partial]);
         expected.extend_from_slice(b"tail");
         assert_eq!(c_read(device.device.as_bytes()), expected);
     }
+}
+
+/// Silently corrupts every program to the first block programmed after arming.
+struct BadProg {
+    device: MemoryBlockDevice,
+    armed: std::rc::Rc<std::cell::Cell<bool>>,
+    bad: Option<u32>,
+    erases: std::rc::Rc<std::cell::Cell<usize>>,
+}
+impl BlockDevice for BadProg {
+    fn config(&self) -> Config {
+        CONFIG
+    }
+    fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+        self.device.read(block, off, out)
+    }
+    fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+        if self.armed.replace(false) {
+            self.bad = Some(block);
+        }
+        if self.bad == Some(block) {
+            let flipped: Vec<u8> = data.iter().map(|byte| byte & 0x0f).collect();
+            return self.device.prog(block, off, &flipped);
+        }
+        self.device.prog(block, off, data)
+    }
+    fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+        self.erases.set(self.erases.get() + 1);
+        self.device.erase(block)
+    }
+    fn sync(&mut self) -> littlefs_rust::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn buffered_appends_limit_wear_and_survive_failed_programs() {
+    // Chunk length, and the append before which the open block goes bad.
+    for (length, bad_at) in [(10, None), (10, Some(5)), (10, Some(20)), (200, Some(2))] {
+        let image = c_write(&c_format(), b"");
+        let armed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let erases = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut device = BadProg {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            armed: armed.clone(),
+            bad: None,
+            erases: erases.clone(),
+        };
+        let options = littlefs_rust::c_port::config::Options {
+            geometry: GEOMETRY,
+            lookahead_size: 8,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 0,
+            file_max: 0,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: 0,
+            disk_version: 0,
+        };
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut lookahead = [0; 8];
+        let mut files = [const { FileSlot::empty() }; 1];
+        let mut reservations = [const { ReservationSlot::empty() }; 32];
+        let mut mount = lifecycle::mount_managed_writable(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut files,
+            &mut reservations,
+            217,
+        )
+        .unwrap();
+        let mut cache = [0; 128];
+        let mut file = mount
+            .open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)
+            .unwrap();
+        let mut reserved = [0; 32];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let mut expected = Vec::new();
+        for append in 0..100 {
+            if bad_at == Some(append) {
+                armed.set(true);
+            }
+            let chunk = vec![append as u8; length];
+            assert_eq!(
+                mount.write_append_file::<0>(&mut file, &chunk, &mut scratch),
+                Ok(length),
+                "append {append} of {length} bytes"
+            );
+            expected.extend_from_slice(&chunk);
+            if expected.len() > 8000 {
+                break;
+            }
+        }
+        mount.close_append_file(&mut file).unwrap();
+        let device = mount.try_unmount().ok().unwrap();
+        assert_eq!(c_read(device.device.as_bytes()), expected);
+        if length == 10 {
+            assert!(erases.get() <= 4, "{} erases", erases.get());
+        }
+    }
+}
+
+#[test]
+fn failed_flush_during_sync_errs_like_c_and_keeps_buffered_data() {
+    let image = c_write(&c_format(), b"old");
+    let fail = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut device = RetryFault {
+        device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+        fail: fail.clone(),
+    };
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut files = [const { FileSlot::empty() }; 1];
+    let mut reservations = [const { ReservationSlot::empty() }; 32];
+    let mut mount = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut files,
+        &mut reservations,
+        218,
+    )
+    .unwrap();
+    let mut cache = [0; 128];
+    let mut file = mount
+        .open_append_file(b"/record", OpenFlags::RDWR | OpenFlags::APPEND, &mut cache)
+        .unwrap();
+    let mut reserved = [0; 32];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    mount
+        .write_append_file::<0>(&mut file, b"buffered", &mut scratch)
+        .unwrap();
+    fail.set(2);
+    assert_eq!(mount.sync_append_file(&mut file), Err(Error::Io));
+    assert_eq!(mount.sync_append_file(&mut file), Ok(()));
+    assert_eq!(
+        mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
+        Ok(4)
+    );
+    mount.close_append_file(&mut file).unwrap();
+    let device = mount.try_unmount().ok().unwrap();
+    assert_eq!(c_read(device.device.as_bytes()), b"oldbufferedtail");
 }
 
 struct PublishCut {

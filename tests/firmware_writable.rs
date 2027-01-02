@@ -341,6 +341,8 @@ fn firmware_sync_retries_data_failure_but_poisoned_commit_requires_remount() {
     assert_eq!(fs.mtime(b"/file"), Ok(Some(8)));
 
     fs.write::<8>(&mut file, b"extra", &mut scratch).unwrap();
+    // Program the buffered data first so the failure hits the metadata commit.
+    assert_eq!(fs.read(&mut file, &mut []), Ok(0));
     fail.set(true);
     assert_eq!(fs.sync(&mut file, 9), Err(Error::Io));
     assert_eq!(fs.sync(&mut file, 10), Err(Error::Unsupported));

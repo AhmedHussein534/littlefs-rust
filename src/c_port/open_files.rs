@@ -853,6 +853,21 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         Ok(())
     }
 
+    /// The file's cache, readable even after the registry is poisoned.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn cache(&self, id: FileId) -> Result<&Cache<'cache>> {
+        let index = self.index(id)?;
+        Ok(&self.files[index].file.as_ref().unwrap().cache)
+    }
+
+    /// Drop buffered bytes that the caller has saved or abandoned.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn discard_cache(&mut self, id: FileId) -> Result<()> {
+        let index = self.index(id)?;
+        self.files[index].file.as_mut().unwrap().cache.zero();
+        Ok(())
+    }
+
     /// Mutable cache access invalidates allocator snapshots even if unchanged.
     /// Drop this borrow before taking a snapshot or allocating.
     pub fn cache_mut(&mut self, id: FileId) -> Result<&mut Cache<'cache>> {

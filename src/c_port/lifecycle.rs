@@ -949,6 +949,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             pending_suffix: None,
             pending_gap: 0,
             fresh: None,
+            tail: Tail::Closed,
             inline,
             attrs: None,
             position,
@@ -1827,7 +1828,22 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     }
 }
 
+/// State of the head block between consecutive appends.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+enum Tail {
+    /// Fully programmed; extending a partial block copies it.
+    Closed,
+    /// Partly in the file cache, and appends keep programming it.
+    Open,
+    /// Held in RAM after a failed program, until rewritten to a new block.
+    Saved(alloc::vec::Vec<u8>),
+    /// Could not be read back, so the buffered data is gone.
+    Lost,
+}
+
 /// A registered snapshot with copy-on-write CTZ writes and no whole-file buffer.
+/// Consecutive appends are buffered and programmed by the next read, sync,
+/// truncate or non-append write.
 ///
 /// Operations use the mount explicitly. New blocks remain reserved until sync,
 /// and the source chain remains pinned while the handle is open. Inline data
@@ -1842,6 +1858,7 @@ pub struct AppendManagedFile<'data, 'attrs> {
     pending_gap: u32,
     /// Head block created by the write in progress.
     fresh: Option<u32>,
+    tail: Tail,
     inline: alloc::vec::Vec<u8>,
     attrs: Option<&'data mut [super::attributes::OpenAttribute<'attrs>]>,
     position: u32,
@@ -2046,6 +2063,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             pending_suffix: None,
             pending_gap: 0,
             fresh: None,
+            tail: Tail::Closed,
             inline,
             attrs,
             position: 0,
@@ -2072,6 +2090,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         if !file.flags.readable() || file.pending_suffix.is_some() || file.pending_gap != 0 {
             return Err(Error::Unsupported);
         }
+        self.flush_tail(file)?;
         let Some(chain) = file.chain else {
             let start = core::cmp::min(file.position as usize, file.inline.len());
             let count = core::cmp::min(out.len(), file.inline.len() - start);
@@ -2110,13 +2129,53 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
     ) -> Result<()> {
         let mut written = 0;
+        let mut corrupt = 0;
         while written < data.len() {
+            if matches!(file.tail, Tail::Saved(_)) {
+                self.restore_tail(file)?;
+            }
+            if let (Tail::Open, Some(chain)) = (&file.tail, file.chain) {
+                let block_size = self.managed.mounted.device.config().block_size;
+                let off = super::ctz::tail_end(block_size, chain.size)?;
+                if off == block_size {
+                    self.flush_tail(file)?;
+                    continue;
+                }
+                let count = core::cmp::min(data.len() - written, block_size - off);
+                let size = chain.size.checked_add(count as u32).ok_or(Error::NoSpace)?;
+                let result = self.with_write(|io, rcache, _, _, registry| {
+                    super::ctz::append_open(
+                        io,
+                        rcache,
+                        registry,
+                        file.id,
+                        chain.head,
+                        off,
+                        &data[written..written + count],
+                    )
+                });
+                match result {
+                    Ok(()) => {
+                        file.chain = Some(super::open_files::Chain { size, ..chain });
+                        file.dirty = true;
+                        written += count;
+                    }
+                    Err(Error::Corrupt)
+                        if corrupt < self.managed.mounted.device.config().block_count =>
+                    {
+                        corrupt += 1;
+                        self.save_tail(file)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+                continue;
+            }
             let root = self.managed.root();
             let version = self.managed.config.file.disk_version;
             let chain = file.chain;
             self.registry.set_append_progress(None);
             let (head, size, count) = self.with_write(|io, rcache, _, lookahead, registry| {
-                super::ctz::append_registered_with_lookahead::<N, _>(
+                super::ctz::append_buffered::<N, _>(
                     io,
                     rcache,
                     registry,
@@ -2133,12 +2192,13 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let replaced = match chain {
                 Some(old) if file.fresh == Some(old.head) => {
                     let block_size = self.managed.mounted.device.config().block_size;
-                    (!super::ctz::tail_is_full(block_size, old.size)?).then_some(old.head)
+                    (super::ctz::tail_end(block_size, old.size)? < block_size).then_some(old.head)
                 }
                 _ => None,
             };
             file.chain = Some(super::open_files::Chain { head, size });
             file.fresh = Some(head);
+            file.tail = Tail::Open;
             file.dirty = true;
             if let Some(replaced) = replaced {
                 self.registry
@@ -2149,14 +2209,126 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         Ok(())
     }
 
+    /// Program the buffered head block, relocating it if the block is bad.
+    fn flush_tail(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
+        let block_count = self.managed.mounted.device.config().block_count;
+        for _ in 0..block_count {
+            match file.tail {
+                Tail::Closed => return Ok(()),
+                Tail::Lost => return Err(Error::Corrupt),
+                Tail::Saved(_) => self.restore_tail(file)?,
+                Tail::Open => {}
+            }
+            let result = self.with_write(|io, rcache, _, _, registry| {
+                io.flush(registry.cache_mut(file.id)?, rcache, true)
+            });
+            match result {
+                Ok(()) => {
+                    file.tail = Tail::Closed;
+                    return Ok(());
+                }
+                Err(Error::Corrupt) => self.save_tail(file)?,
+                Err(error) => {
+                    self.save_tail(file)?;
+                    return Err(error);
+                }
+            }
+        }
+        Err(Error::Corrupt)
+    }
+
+    /// Copy the open head block into RAM so its cache can be abandoned.
+    fn save_tail(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
+        let chain = file.chain.ok_or(Error::Corrupt)?;
+        let block_size = self.managed.mounted.device.config().block_size;
+        let len = super::ctz::tail_end(block_size, chain.size)?;
+        let registry = &self.registry;
+        let mut data = alloc::vec::Vec::new();
+        let result = if data.try_reserve_exact(len).is_err() {
+            Err(Error::NoMemory)
+        } else {
+            data.resize(len, 0);
+            self.managed.with_read(|io, rcache| {
+                rcache.drop_contents();
+                io.read(
+                    Some(registry.cache(file.id)?),
+                    rcache,
+                    len,
+                    chain.head,
+                    0,
+                    &mut data,
+                )
+            })
+        };
+        self.registry.discard_cache(file.id)?;
+        if let Err(error) = result {
+            file.tail = Tail::Lost;
+            file.erred = true;
+            file.retry_data = false;
+            self.registry.poison();
+            return Err(error);
+        }
+        file.tail = Tail::Saved(data);
+        Ok(())
+    }
+
+    /// Rewrite a saved head block into a newly allocated one, leaving it open.
+    fn restore_tail(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
+        use super::allocator::{RegisteredTraversalScratch, TraversalPair};
+        fn buffer<T: Clone>(len: usize, value: T) -> Result<alloc::vec::Vec<T>> {
+            let mut result = alloc::vec::Vec::new();
+            result.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+            result.resize(len, value);
+            Ok(result)
+        }
+        let Tail::Saved(data) = &file.tail else {
+            return Ok(());
+        };
+        let chain = file.chain.ok_or(Error::Corrupt)?;
+        let count = self.registry.block_count() as usize;
+        let mut reserved = buffer(count, 0)?;
+        let mut bitmap = buffer(count.div_ceil(8), 0)?;
+        let mut pairs = buffer(count, TraversalPair::default())?;
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        let root = self.managed.root();
+        let version = self.managed.config.file.disk_version;
+        let head = self.with_write(|io, rcache, _, lookahead, registry| {
+            super::ctz::relocate_open::<0, _>(
+                io,
+                rcache,
+                registry,
+                file.id,
+                data,
+                &root,
+                version,
+                lookahead,
+                &mut scratch,
+            )
+        })?;
+        file.chain = Some(super::open_files::Chain { head, ..chain });
+        file.fresh = Some(head);
+        file.tail = Tail::Open;
+        self.registry
+            .release_reservations(file.id, |block| block != chain.head)
+    }
+
     /// Free the unpublished blocks that the handle's chains no longer reach.
     fn release_superseded(&mut self, file: &AppendManagedFile<'_, '_>) -> Result<()> {
+        // A saved head cannot be walked, and publication frees everything anyway.
+        if matches!(file.tail, Tail::Saved(_) | Tail::Lost) {
+            return Ok(());
+        }
         let registry = &self.registry;
         let mut live = alloc::vec::Vec::new();
         self.managed.with_read(|io, rcache| {
             for chain in [file.chain, file.pending_suffix].into_iter().flatten() {
                 super::ctz::unpublished_blocks(
                     io,
+                    registry.cache(file.id)?,
                     rcache,
                     chain.head,
                     chain.size,
@@ -2212,6 +2384,12 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     fn recover_append_failure(&mut self, file: &mut AppendManagedFile<'_, '_>) -> Result<()> {
         if !(file.retry_data || file.retry_publish) || !self.registry.contains_file(file.id) {
             return Err(Error::Unsupported);
+        }
+        // Resuming discards the file cache.
+        match file.tail {
+            Tail::Open => self.save_tail(file)?,
+            Tail::Lost => return Err(Error::Unsupported),
+            Tail::Closed | Tail::Saved(_) => {}
         }
         let previous_root = self.managed.mounted.root;
         let previous_superblock = self.managed.mounted.superblock;
@@ -2365,8 +2543,12 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             file.erred = false;
             return Ok(0);
         }
-        let original = file.chain;
         let prefix_size = core::cmp::min(start, old_size);
+        // Anything but a plain append reads the existing chain from the device.
+        if start < old_size {
+            self.flush_tail(file)?;
+        }
+        let original = file.chain;
         let prefix = match (original, prefix_size) {
             (Some(source), n) if n != 0 => {
                 let block = self
@@ -2449,7 +2631,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             } else {
                 0
             };
-            // Completed append blocks are flushed and remain reserved.
+            // Bytes appended before the failure stay buffered or flushed.
             let partial_append = file
                 .chain
                 .filter(|chain| start >= old_size && chain.size > old_size);
@@ -2460,7 +2642,12 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             });
             let inline_prefix =
                 original.is_none() && file.chain.is_some_and(|chain| chain.size == prefix_size);
+            // An append leaves the old head in place, though relocation may move it.
+            let untouched_append = start >= old_size
+                && original.is_some()
+                && file.chain.is_some_and(|chain| chain.size == old_size);
             file.retry_data = file.chain == prefix
+                || untouched_append
                 || inline_prefix
                 || partial_append.is_some()
                 || partial_overwrite.is_some();
@@ -2471,7 +2658,11 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.position = core::cmp::min(chain.size, end);
                 file.pending_suffix = original.filter(|source| source.size > chain.size);
             } else if file.retry_data {
-                file.chain = original;
+                if !untouched_append {
+                    file.chain = original;
+                    file.tail = Tail::Closed;
+                    self.registry.discard_cache(file.id)?;
+                }
                 file.inline = inline;
                 file.dirty = was_dirty;
                 if filling_gap || inline_gap_failure {
@@ -2512,6 +2703,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         }
         let old_size = file.size();
         if size < old_size {
+            self.flush_tail(file)?;
             if let Some(chain) = file.chain {
                 file.chain = if size == 0 {
                     None
@@ -2569,6 +2761,11 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let identity = self.registry.identity(file.id)?;
         if !file.dirty {
             return Ok(());
+        }
+        if let Err(error) = self.flush_tail(file) {
+            // C marks the file errored; a later write retries the buffered data.
+            file.erred = true;
+            return Err(error);
         }
         let chain = file.chain;
         if let Some(identity) = identity {

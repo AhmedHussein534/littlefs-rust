@@ -32,16 +32,19 @@ be incomplete.
 6. **Same-handle retry** after failures during relocation or other
    identity-changing commits, and in some file conversion states.
 7. **Write errors.** A full disk during an `AppendManagedFile` data write or
-   truncate matches C. Still open:
-   - `NoSpace` while syncing either managed handle (including all buffered
-     file data) poisons the mount. C stays usable.
+   truncate matches C, and a failed data flush during sync leaves the handle
+   errored with its data intact. Still open:
+   - `NoSpace` while publishing metadata during sync of either managed handle
+     poisons the mount, as does `NoSpace` for a `FileHandle`'s buffered data.
+     C stays usable.
    - After a failed overwrite or gap write, `truncate` returns `Unsupported`
      until another write succeeds.
    - Other errors match C's timing and file position only in the tested cases.
 8. **Handle semantics differ from C:** `FileHandle` buffers the whole file, and
    an unregistered `DirectFileHandle` publishes each write immediately.
-   `AppendManagedFile` copies the tail block on every write call, while C
-   buffers consecutive writes in one block, so small writes erase far more.
+   `AppendManagedFile` buffers consecutive appends as C does, but it copies the
+   rest of the file on every overwrite call, and converts an inline file to a
+   block chain on its first write.
 
 ## Recovery and growth
 
