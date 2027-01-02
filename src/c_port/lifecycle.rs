@@ -1057,9 +1057,23 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     /// Attach caller-owned storage for tracked directory cursors.
     pub fn attach_directory_slots(
         &mut self,
-        slots: &'slots mut [super::open_files::DirectorySlot],
+        slots: &'slots mut [super::open_files::DirectorySlot<'slots>],
     ) -> Result<()> {
         self.registry.attach_directory_slots(slots)
+    }
+
+    /// Register the actual existing cursor before any concurrent mutation.
+    /// It remains mutably borrowed by the registry until the mount is released.
+    pub fn register_directory_cursor(
+        &mut self,
+        cursor: &'slots mut super::namespace::DirCursor,
+    ) -> Result<super::open_files::DirectoryId> {
+        let namespace = self.managed.namespace()?;
+        let mut seed = self.managed.mounted.seed;
+        self.managed
+            .with_read(|io, cache| cursor.validate_for_mount(io, cache, namespace, &mut seed))?;
+        self.managed.mounted.seed = seed;
+        self.registry.register_borrowed_directory(cursor)
     }
 
     /// Open a directory cursor that receives subsequent tracked metadata fixups.

@@ -97,56 +97,70 @@ fn tracked_directory_reads_use_caller_owned_slots_without_alloc() {
     let mut lookahead = [0; 8];
     let mut files = [FileSlot::empty()];
     let mut reservations = [ReservationSlot::empty()];
-    let mut directories = [DirectorySlot::empty()];
-    let mut mount = lifecycle::mount_managed_tracked(
-        &mut device,
-        options,
-        &mut read,
-        &mut program,
-        &mut lookahead,
-        &mut files,
-        &mut reservations,
-        77,
-    )
-    .unwrap();
-    mount.attach_directory_slots(&mut directories).unwrap();
-    let dir = mount.open_directory(b"/dir").unwrap();
-    let mut name = [0; 32];
-    assert_eq!(
-        mount
-            .read_directory_into(dir, &mut name)
-            .unwrap()
-            .unwrap()
-            .name,
-        b"."
-    );
-    assert_eq!(
-        mount
-            .read_directory_into(dir, &mut name)
-            .unwrap()
-            .unwrap()
-            .name,
-        b".."
-    );
-    assert_eq!(
-        mount
-            .read_directory_into(dir, &mut name)
-            .unwrap()
-            .unwrap()
-            .name,
-        b"data"
-    );
-    mount.seek_directory(dir, 2).unwrap();
-    assert_eq!(
-        mount
-            .read_directory_into(dir, &mut name)
-            .unwrap()
-            .unwrap()
-            .name,
-        b"data"
-    );
-    mount.close_directory(dir).unwrap();
-    assert!(mount.try_unmount().is_ok());
+    let mut existing_cursor;
+    {
+        let mut directories = [DirectorySlot::empty()];
+        let mut mount = lifecycle::mount_managed_tracked(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut files,
+            &mut reservations,
+            77,
+        )
+        .unwrap();
+        mount.attach_directory_slots(&mut directories).unwrap();
+        let namespace = Namespace {
+            root: mount.managed().root().pair,
+            disk_version: mount.managed().config().file.disk_version,
+            global: Some(mount.managed().global_state()),
+        };
+        existing_cursor = mount
+            .with_read(|io, cache| namespace.open_dir(io, cache, b"/dir", &mut 0))
+            .unwrap();
+        let dir = mount
+            .register_directory_cursor(&mut existing_cursor)
+            .unwrap();
+        let mut name = [0; 32];
+        assert_eq!(
+            mount
+                .read_directory_into(dir, &mut name)
+                .unwrap()
+                .unwrap()
+                .name,
+            b"."
+        );
+        assert_eq!(
+            mount
+                .read_directory_into(dir, &mut name)
+                .unwrap()
+                .unwrap()
+                .name,
+            b".."
+        );
+        assert_eq!(
+            mount
+                .read_directory_into(dir, &mut name)
+                .unwrap()
+                .unwrap()
+                .name,
+            b"data"
+        );
+        mount.seek_directory(dir, 2).unwrap();
+        assert_eq!(
+            mount
+                .read_directory_into(dir, &mut name)
+                .unwrap()
+                .unwrap()
+                .name,
+            b"data"
+        );
+        mount.close_directory(dir).unwrap();
+        assert!(mount.try_unmount().is_ok());
+    }
+    assert_eq!(existing_cursor.tell(), 3);
 }
 
 fn migrate_v1_with_workspace(image: &mut [u8], short: Option<usize>) -> littlefs_rust::Result<()> {
