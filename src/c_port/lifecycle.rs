@@ -2027,9 +2027,11 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         if let Some(source) = file.pending_suffix {
             let block_size = self.managed.mounted.device.config().block_size;
             let mut chunk = alloc::vec::Vec::new();
-            chunk
-                .try_reserve_exact(block_size)
-                .map_err(|_| Error::NoMemory)?;
+            if chunk.try_reserve_exact(block_size).is_err() {
+                file.retry_data = true;
+                self.registry.poison();
+                return Err(Error::NoMemory);
+            }
             chunk.resize(block_size, 0);
             let restored = (|| {
                 let mut offset = file.chain.map_or(0, |chain| chain.size);
@@ -2177,7 +2179,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::BadFile);
         }
         self.registry.identity(file.id)?;
-        if !file.flags.writable() {
+        if file.pending_suffix.is_some() || !file.flags.writable() {
             return Err(Error::Unsupported);
         }
         if size > file.max {
