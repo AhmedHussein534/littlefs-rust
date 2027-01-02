@@ -1603,6 +1603,28 @@ impl<'slots, 'cache> Registry<'slots, 'cache> {
         Ok(())
     }
 
+    /// Drop reservations for unpublished blocks that `keep` rejects. The caller
+    /// must know that no retained chain or metadata still needs them.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn release_reservations(
+        &mut self,
+        id: FileId,
+        mut keep: impl FnMut(u32) -> bool,
+    ) -> Result<()> {
+        self.check()?;
+        self.index(id)?;
+        self.bump()?;
+        for slot in self.reservations.iter_mut() {
+            if slot
+                .reservation
+                .is_some_and(|(owner, block)| owner == id && !keep(block))
+            {
+                slot.reservation = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Only call after successful sync and verified metadata publication.
     /// Clears both chain records and all reservations for this file together.
     /// On any uncertain outcome poison instead and retain every reservation.

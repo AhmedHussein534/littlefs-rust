@@ -948,6 +948,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             chain,
             pending_suffix: None,
             pending_gap: 0,
+            fresh: None,
             inline,
             attrs: None,
             position,
@@ -1839,6 +1840,8 @@ pub struct AppendManagedFile<'data, 'attrs> {
     chain: Option<super::open_files::Chain>,
     pending_suffix: Option<super::open_files::Chain>,
     pending_gap: u32,
+    /// Head block created by the write in progress.
+    fresh: Option<u32>,
     inline: alloc::vec::Vec<u8>,
     attrs: Option<&'data mut [super::attributes::OpenAttribute<'attrs>]>,
     position: u32,
@@ -2042,6 +2045,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             chain,
             pending_suffix: None,
             pending_gap: 0,
+            fresh: None,
             inline,
             attrs,
             position: 0,
@@ -2126,11 +2130,51 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     scratch,
                 )
             })?;
+            let replaced = match chain {
+                Some(old) if file.fresh == Some(old.head) => {
+                    let block_size = self.managed.mounted.device.config().block_size;
+                    (!super::ctz::tail_is_full(block_size, old.size)?).then_some(old.head)
+                }
+                _ => None,
+            };
             file.chain = Some(super::open_files::Chain { head, size });
+            file.fresh = Some(head);
             file.dirty = true;
+            if let Some(replaced) = replaced {
+                self.registry
+                    .release_reservations(file.id, |block| block != replaced)?;
+            }
             written += count;
         }
         Ok(())
+    }
+
+    /// Free the unpublished blocks that the handle's chains no longer reach.
+    fn release_superseded(&mut self, file: &AppendManagedFile<'_, '_>) -> Result<()> {
+        let registry = &self.registry;
+        let mut live = alloc::vec::Vec::new();
+        self.managed.with_read(|io, rcache| {
+            for chain in [file.chain, file.pending_suffix].into_iter().flatten() {
+                super::ctz::unpublished_blocks(
+                    io,
+                    rcache,
+                    chain.head,
+                    chain.size,
+                    |block| registry.is_reserved(file.id, block),
+                    &mut live,
+                )?;
+            }
+            Ok(())
+        })?;
+        self.registry
+            .release_reservations(file.id, |block| live.contains(&block))
+    }
+
+    /// A full disk leaves the mount usable; any other failure is uncertain.
+    fn poison_unless_full(&mut self, error: &Error) {
+        if *error != Error::NoSpace {
+            self.registry.poison();
+        }
     }
 
     fn read_chain_exact(
@@ -2246,7 +2290,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 if let Err(error) = self.append_bytes::<N>(file, &inline, scratch) {
                     file.inline = inline;
                     file.retry_data = true;
-                    self.registry.poison();
+                    self.poison_unless_full(&error);
                     return Err(error);
                 }
             }
@@ -2264,7 +2308,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.pending_gap -= completed;
                 if let Err(error) = result {
                     file.retry_data = true;
-                    self.registry.poison();
+                    self.poison_unless_full(&error);
                     return Err(error);
                 }
                 if completed != count as u32 {
@@ -2294,7 +2338,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             })();
             if let Err(error) = restored {
                 file.retry_data = true;
-                self.registry.poison();
+                self.poison_unless_full(&error);
                 return Err(error);
             }
             file.pending_suffix = None;
@@ -2357,6 +2401,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         let inline = core::mem::take(&mut file.inline);
         let was_dirty = file.dirty;
         file.chain = prefix;
+        // Blocks of `original` must survive for a retry.
+        file.fresh = None;
         let mut filling_gap = false;
         let result = (|| {
             if original.is_none() {
@@ -2433,13 +2479,17 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                     file.pending_gap = gap_progress;
                 }
             }
-            self.registry.poison();
+            self.poison_unless_full(&error);
             file.erred = true;
+            if error == Error::NoSpace {
+                self.release_superseded(file)?;
+            }
             return Err(error);
         }
         file.erred = false;
         file.retry_data = false;
         file.position = end;
+        self.release_superseded(file)?;
         Ok(data.len())
     }
 
@@ -2501,7 +2551,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             }
             file.position = position;
         }
-        Ok(())
+        self.release_superseded(file)
     }
 
     /// Sync data before publishing metadata, then keep the new chain pinned.
@@ -2667,6 +2717,11 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
     pub fn close_append_file(&mut self, file: &mut AppendManagedFile) -> Result<()> {
         self.sync_append_file(file)?;
         if file.erred {
+            if !self.registry.is_poisoned() {
+                // Nothing was committed, so the handle's blocks are free again.
+                self.registry.published(file.id)?;
+                self.registry.unregister(file.id)?;
+            }
             file.closed = true;
             return Ok(());
         }

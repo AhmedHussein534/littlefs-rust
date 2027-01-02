@@ -162,7 +162,8 @@ fn prepare_extension<D: BlockDevice>(
 /// All reservations, including bad blocks, remain held until publication. Source blocks must be fully flushed.
 /// The result is the new head, size and number of appended bytes. Data is
 /// flushed and validated, but not device-synced or published. Repeated calls
-/// can append more than one block. Any unrecoverable error poisons the registry.
+/// can append more than one block. Any unrecoverable error other than
+/// `NoSpace` poisons the registry.
 /// This primitive does not authorize mounted writes. On a device larger than
 /// the filesystem, use the bounded view returned by `Mounted::unmount_bounded`.
 /// `block_cycles` governs metadata relocation, not CTZ data allocation; this
@@ -347,12 +348,53 @@ fn append_registered_inner<D: BlockDevice>(
         }
         Err(Error::Corrupt)
     })();
-    if result.is_err() {
+    if let Err(error) = &result {
         #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
         registry.set_append_progress(progress);
-        registry.poison();
+        // A full disk is found before anything uncertain is written.
+        if *error != Error::NoSpace {
+            registry.poison();
+        }
     }
     result
+}
+
+/// Whether extending a chain of `size` bytes keeps its head block instead of
+/// replacing it with a copy.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn tail_is_full(block_size: usize, size: u32) -> Result<bool> {
+    let mut off = size.checked_sub(1).ok_or(Error::Invalid)?;
+    index(block_size, &mut off)?;
+    Ok(off as usize + 1 == block_size)
+}
+
+/// Append to `output` the chain's blocks, newest first, for as long as
+/// `unpublished` holds. Published blocks only point to older published ones.
+#[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+pub(super) fn unpublished_blocks<D: BlockDevice>(
+    io: &mut BlockIo<'_, D>,
+    rcache: &mut Cache<'_>,
+    mut head: u32,
+    size: u32,
+    mut unpublished: impl FnMut(u32) -> Result<bool>,
+    output: &mut alloc::vec::Vec<u32>,
+) -> Result<()> {
+    let Some(mut last) = size.checked_sub(1) else {
+        return Ok(());
+    };
+    let mut remaining = index(io.device.config().block_size, &mut last)?;
+    while unpublished(head)? {
+        output.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        output.push(head);
+        if remaining == 0 {
+            break;
+        }
+        remaining -= 1;
+        let mut pointer = [0; 4];
+        io.read(None, rcache, 4, head, 0, &mut pointer)?;
+        head = u32::from_le_bytes(pointer);
+    }
+    Ok(())
 }
 
 /// Resolves a logical position to a physical block and block offset.
@@ -1348,8 +1390,13 @@ mod tests {
                 })
             );
             assert_eq!(calls, if matches!(fault, Fault::Io) { 1 } else { 2 });
-            assert!(registry.is_poisoned());
-            assert_eq!(registry.published(file), Err(Error::Unsupported));
+            // Running out of blocks, unlike an I/O error, leaves nothing uncertain.
+            assert_eq!(registry.is_poisoned(), matches!(fault, Fault::Io));
+            if matches!(fault, Fault::Io) {
+                assert_eq!(registry.published(file), Err(Error::Unsupported));
+            } else {
+                assert_eq!(registry.is_reserved(file, 20), Ok(true));
+            }
         }
     }
 

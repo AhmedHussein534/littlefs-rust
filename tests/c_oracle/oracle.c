@@ -171,6 +171,7 @@ int main(int argc, char **argv) {
     } else {
         if ((argc != 3 && !(argc == 4 && !strcmp(argv[1], "rename"))
                     && !(argc == 4 && !strcmp(argv[1], "open-flags"))
+                    && !(argc == 4 && !strcmp(argv[1], "fill-write"))
                     && !(argc == 6 && !strcmp(argv[1], "fault-write")))
                 || fread(image, 1, sizeof(image), stdin) != sizeof(image)) return 4;
         if (!strcmp(argv[1], "grow") || !strcmp(argv[1], "count") ||
@@ -242,6 +243,25 @@ int main(int argc, char **argv) {
             fault_tripped = 0;
             if (lfs_file_write(&lfs, &file, "tail", 4) != 4 || (file.flags & LFS_F_ERRED)) return 20;
             if (lfs_file_close(&lfs, &file) < 0) return 21;
+        } else if (!strcmp(argv[1], "fill-write")) {
+            /* Overfill the disk at a position, then report how C behaves. */
+            if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR) < 0) return 17;
+            if (lfs_file_seek(&lfs, &file, atol(argv[3]), LFS_SEEK_SET) < 0) return 18;
+            memset(data, 'F', 40000);
+            int written = (int)lfs_file_write(&lfs, &file, data, 40000);
+            int tell = (int)lfs_file_tell(&lfs, &file);
+            int size = (int)lfs_file_size(&lfs, &file);
+            int synced = lfs_file_sync(&lfs, &file);
+            int tail = (int)lfs_file_write(&lfs, &file, "tail", 4);
+            int tail_tell = (int)lfs_file_tell(&lfs, &file);
+            int tail_size = (int)lfs_file_size(&lfs, &file);
+            int closed = lfs_file_close(&lfs, &file);
+            int removed = lfs_remove(&lfs, "other");
+            if (lfs_unmount(&lfs) < 0) return 14;
+            if (printf("%d %d %d %d %d %d %d %d %d\n", written, tell, size, synced,
+                    tail, tail_tell, tail_size, closed, removed) < 0) return 18;
+            if (fwrite(image, 1, sizeof(image), stdout) != sizeof(image)) return 15;
+            return 0;
         } else if (!strcmp(argv[1], "overwrite-erase-retry")) {
             if (lfs_file_open(&lfs, &file, argv[2], LFS_O_RDWR) < 0) return 17;
             fault_kind = 'e';

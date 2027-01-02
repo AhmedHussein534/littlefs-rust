@@ -6347,6 +6347,106 @@ fn partial_overwrite_retries_with_original_suffix_like_c() {
 }
 
 #[test]
+fn full_disk_writes_stop_where_c_does_and_leave_the_mount_usable() {
+    for (old_len, seek, appends) in [
+        (400, 400, 0),
+        (400, 100, 0),
+        (20, 20, 0),
+        (20000, 100, 0),
+        (400, 3000, 0),
+        // Superseded copies of the tail block must not fill the disk.
+        (600, 600, 1000),
+    ] {
+        let image = c_write(&c_format(), &vec![b'r'; old_len]);
+        let image = oracle("write", Some("other"), &image, &[b'o'; 2000]);
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let options = littlefs_rust::c_port::config::Options {
+            geometry: GEOMETRY,
+            lookahead_size: 8,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 0,
+            file_max: 0,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: 0,
+            disk_version: 0,
+        };
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut lookahead = [0; 8];
+        let mut slots = [const { FileSlot::empty() }; 2];
+        let mut reservations = [const { ReservationSlot::empty() }; 80];
+        let mut mount = lifecycle::mount_managed_writable(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut slots,
+            &mut reservations,
+            213,
+        )
+        .unwrap();
+        let mut cache = [0; 128];
+        let mut file = mount
+            .open_append_file(b"/record", OpenFlags::RDWR, &mut cache)
+            .unwrap();
+        let mut reserved = [0; 80];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        file.seek(seek, SeekFrom::Start).unwrap();
+
+        if appends != 0 {
+            for _ in 0..appends {
+                mount
+                    .write_append_file::<0>(&mut file, b"0123456789", &mut scratch)
+                    .unwrap();
+            }
+            mount.close_append_file(&mut file).unwrap();
+            let mut expected = vec![b'r'; old_len];
+            expected.extend(b"0123456789".repeat(appends));
+            let device = mount.try_unmount().ok().unwrap();
+            assert_eq!(c_read(device.as_bytes()), expected);
+            continue;
+        }
+
+        let output = oracle_args("fill-write", &["record", &seek.to_string()], &image, &[]);
+        let (report, c_image) = output.split_at(output.len() - image.len());
+        let report: Vec<i64> = std::str::from_utf8(report)
+            .unwrap()
+            .split_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        let full = -28;
+        for (data, expected) in [
+            (vec![b'F'; 40000], &report[..3]),
+            (b"tail".to_vec(), &report[4..7]),
+        ] {
+            assert_eq!(expected[0], full);
+            assert_eq!(
+                mount.write_append_file::<0>(&mut file, &data, &mut scratch),
+                Err(Error::NoSpace)
+            );
+            assert_eq!(
+                [i64::from(file.tell()), i64::from(file.size())],
+                expected[1..]
+            );
+            assert_eq!(mount.sync_append_file(&mut file), Ok(()));
+        }
+        mount.close_append_file(&mut file).unwrap();
+        assert_eq!(mount.remove_path(b"/other"), Ok(()));
+        let device = mount.try_unmount().ok().unwrap();
+        assert_eq!(c_read(device.as_bytes()), c_read(c_image));
+    }
+}
+
+#[test]
 fn mounted_directory_cursors_follow_mutations_like_c() {
     use littlefs_rust::c_port::open_files::DirectorySlot;
     let image = c_format();
