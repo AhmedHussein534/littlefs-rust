@@ -188,6 +188,8 @@ pub struct FileHandle<'a, 'b> {
     len: usize,
     pos: u32,
     dirty: bool,
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    tracked: Option<super::open_files::FileId>,
 }
 
 impl<'a, 'b> FileHandle<'a, 'b> {
@@ -365,7 +367,73 @@ impl<'a, 'b> FileHandle<'a, 'b> {
             config,
             len,
             pos: 0,
+            #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+            tracked: None,
         })
+    }
+
+    /// Register this exact handle before any tracked mutation can occur.
+    /// Once attached, publish and close only through the tracked methods.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn register_tracked<'cache, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, 'cache, D>,
+        cache: &'cache mut [u8],
+    ) -> Result<()> {
+        if self.tracker.poisoned || self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.tracked =
+            Some(mount.register_legacy_snapshot(self.directory, self.file, self.config, cache)?);
+        Ok(())
+    }
+
+    /// Publish this handle using its current registered identity.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn sync_tracked<const N: usize, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        scratch: &mut [u8],
+        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        if self.tracker.poisoned {
+            return Err(Error::Unsupported);
+        }
+        let id = self.tracked.ok_or(Error::BadFile)?;
+        let mut view = super::lifecycle::BufferedManagedFile {
+            id,
+            buffer: self.buffer,
+            attrs: self.attrs.as_deref_mut().unwrap_or(&mut []),
+            flags: self.flags,
+            max: self.config.file_max,
+            len: self.len,
+            pos: self.pos,
+            dirty: self.dirty,
+            erred: false,
+            closed: false,
+        };
+        let result = mount.sync_buffered_file::<N>(&mut view, scratch, traversal);
+        self.dirty = view.dirty;
+        if view.erred {
+            self.tracker.poisoned = true;
+        }
+        result
+    }
+
+    /// Sync and unregister this handle from its mount.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn close_tracked<const N: usize, D: BlockDevice>(
+        mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        scratch: &mut [u8],
+        traversal: super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        self.sync_tracked::<N, D>(mount, scratch, traversal)?;
+        mount
+            .registry_mut()
+            .unregister(self.tracked.ok_or(Error::BadFile)?)?;
+        self.tracked = None;
+        Ok(())
     }
 
     pub fn tell(&self) -> u32 {
@@ -473,6 +541,10 @@ impl<'a, 'b> FileHandle<'a, 'b> {
         if self.tracker.poisoned {
             return Err(Error::Unsupported);
         }
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
         if !self.dirty {
             return Ok(());
         }
@@ -547,13 +619,16 @@ impl Drop for FileHandle<'_, '_> {
 /// A read-only handle that may coexist with other `ReadFileHandle`s using the
 /// same tracker. Safe Rust excludes the writable handle APIs until every
 /// reader is dropped. All other filesystem access must still be serialized
-/// externally, and every directory snapshot must remain current.
+/// externally, and every directory snapshot must remain current. In allocation-
+/// enabled builds, attach with `register_tracked` before concurrent mutations.
 pub struct ReadFileHandle<'a> {
     _tracker: &'a HandleTracker,
     directory: &'a Directory,
     file: File,
     config: FileConfig,
     pos: u32,
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    tracked: Option<super::lifecycle::AppendManagedFile<'static, 'static>>,
 }
 
 impl<'a> ReadFileHandle<'a> {
@@ -587,6 +662,8 @@ impl<'a> ReadFileHandle<'a> {
             file,
             config,
             pos: 0,
+            #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+            tracked: None,
         })
     }
 
@@ -619,17 +696,78 @@ impl<'a> ReadFileHandle<'a> {
         )
     }
 
+    /// Attach this open handle before any tracked mutation can occur.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn register_tracked<'cache, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, 'cache, D>,
+        cache: &'cache mut [u8],
+    ) -> Result<()> {
+        if self._tracker.poisoned || self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.tracked = Some(mount.register_legacy_direct(
+            self.directory,
+            self.file,
+            self.config,
+            OpenFlags::RDONLY,
+            self.pos,
+            cache,
+        )?);
+        Ok(())
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn read_tracked<D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        mount.read_append_file(self.tracked.as_mut().ok_or(Error::BadFile)?, out)
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn close_tracked<D: BlockDevice>(
+        mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+    ) -> Result<()> {
+        mount.close_append_file(self.tracked.as_mut().ok_or(Error::BadFile)?)
+    }
+
     pub fn tell(&self) -> u32 {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &self.tracked {
+            return file.tell();
+        }
         self.pos
     }
     pub fn size(&self) -> u32 {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &self.tracked {
+            return file.size();
+        }
         self.file.size()
     }
     pub fn rewind(&mut self) {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &mut self.tracked {
+            let _ = file.seek(0, SeekFrom::Start);
+            return;
+        }
         self.pos = 0;
     }
 
     pub fn seek(&mut self, offset: i32, whence: SeekFrom) -> Result<u32> {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &mut self.tracked {
+            return file.seek(offset, whence).map_err(|error| {
+                if error == Error::Invalid {
+                    Error::OutOfBounds
+                } else {
+                    error
+                }
+            });
+        }
         let base = match whence {
             SeekFrom::Start => 0,
             SeekFrom::Current => i64::from(self.pos),
@@ -649,6 +787,10 @@ impl<'a> ReadFileHandle<'a> {
         rcache: &mut Cache<'_>,
         out: &mut [u8],
     ) -> Result<usize> {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
         let count = self
             .file
             .read_at(io, rcache, self.directory, self.pos as usize, out)?;
@@ -663,7 +805,9 @@ impl<'a> ReadFileHandle<'a> {
 /// immediately, rebuilding the CTZ chain with bounded scratch. This is not an
 /// incremental CTZ writer and does not provide C's sync visibility semantics.
 /// The tracker and directory must be shared exclusively across all operations,
-/// including other APIs. A failed mutation poisons the tracker.
+/// including other APIs. A failed mutation poisons the tracker. In allocation-
+/// enabled builds, `register_tracked` switches this handle to registered COW
+/// operations that publish on sync or close rather than on each write.
 pub struct DirectFileHandle<'a> {
     tracker: &'a mut HandleTracker,
     directory: &'a mut Directory,
@@ -671,6 +815,8 @@ pub struct DirectFileHandle<'a> {
     flags: OpenFlags,
     config: FileConfig,
     pos: u32,
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    tracked: Option<super::lifecycle::AppendManagedFile<'static, 'static>>,
 }
 
 impl<'a> DirectFileHandle<'a> {
@@ -737,6 +883,8 @@ impl<'a> DirectFileHandle<'a> {
             flags,
             config,
             pos: 0,
+            #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+            tracked: None,
         })
     }
 
@@ -778,17 +926,106 @@ impl<'a> DirectFileHandle<'a> {
         )
     }
 
+    /// Attach this open handle before any tracked mutation can occur.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn register_tracked<'cache, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, 'cache, D>,
+        cache: &'cache mut [u8],
+    ) -> Result<()> {
+        if self.tracker.poisoned || self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.tracked = Some(mount.register_legacy_direct(
+            self.directory,
+            self.file,
+            self.config,
+            self.flags,
+            self.pos,
+            cache,
+        )?);
+        Ok(())
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn read_tracked<D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        mount.read_append_file(self.tracked.as_mut().ok_or(Error::BadFile)?, out)
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn write_tracked<const N: usize, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        data: &[u8],
+        scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<usize> {
+        mount.write_append_file::<N>(self.tracked.as_mut().ok_or(Error::BadFile)?, data, scratch)
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn truncate_tracked<const N: usize, D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+        size: u32,
+        scratch: &mut super::allocator::RegisteredTraversalScratch<'_>,
+    ) -> Result<()> {
+        mount.truncate_append_file::<N>(self.tracked.as_mut().ok_or(Error::BadFile)?, size, scratch)
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn sync_tracked<D: BlockDevice>(
+        &mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+    ) -> Result<()> {
+        mount.sync_append_file(self.tracked.as_mut().ok_or(Error::BadFile)?)
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub fn close_tracked<D: BlockDevice>(
+        mut self,
+        mount: &mut super::lifecycle::TrackedManaged<'_, '_, '_, D>,
+    ) -> Result<()> {
+        mount.close_append_file(self.tracked.as_mut().ok_or(Error::BadFile)?)
+    }
+
     pub fn tell(&self) -> u32 {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &self.tracked {
+            return file.tell();
+        }
         self.pos
     }
     pub fn size(&self) -> u32 {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &self.tracked {
+            return file.size();
+        }
         self.file.size()
     }
     pub fn rewind(&mut self) {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &mut self.tracked {
+            let _ = file.seek(0, SeekFrom::Start);
+            return;
+        }
         self.pos = 0;
     }
 
     pub fn seek(&mut self, offset: i32, whence: SeekFrom) -> Result<u32> {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if let Some(file) = &mut self.tracked {
+            return file.seek(offset, whence).map_err(|error| {
+                if error == Error::Invalid {
+                    Error::OutOfBounds
+                } else {
+                    error
+                }
+            });
+        }
         let base = match whence {
             SeekFrom::Start => 0,
             SeekFrom::Current => i64::from(self.pos),
@@ -808,6 +1045,10 @@ impl<'a> DirectFileHandle<'a> {
         rcache: &mut Cache<'_>,
         out: &mut [u8],
     ) -> Result<usize> {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
         if self.tracker.poisoned || !self.flags.readable() {
             return Err(Error::Unsupported);
         }
@@ -828,6 +1069,10 @@ impl<'a> DirectFileHandle<'a> {
         seed: u32,
         allocate: impl BlockAllocator<D>,
     ) -> Result<usize> {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
         if self.tracker.poisoned || !self.flags.writable() {
             return Err(Error::Unsupported);
         }
@@ -880,6 +1125,10 @@ impl<'a> DirectFileHandle<'a> {
         seed: u32,
         allocate: impl BlockAllocator<D>,
     ) -> Result<()> {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
         if self.tracker.poisoned || !self.flags.writable() {
             return Err(Error::Unsupported);
         }
@@ -911,6 +1160,10 @@ impl<'a> DirectFileHandle<'a> {
 
     /// Writes are already published; closing releases the serialized borrow.
     pub fn close(self) -> Result<()> {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+        if self.tracked.is_some() {
+            return Err(Error::Unsupported);
+        }
         if self.tracker.poisoned {
             Err(Error::Unsupported)
         } else {
