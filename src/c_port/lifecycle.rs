@@ -880,6 +880,87 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 .is_ok()
     }
 
+    /// Attach an already-open serialized snapshot before any concurrent mutation.
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn register_legacy_snapshot(
+        &mut self,
+        directory: &metadata::Directory,
+        file: super::file::File,
+        config: super::file::FileConfig,
+        cache: &'cache mut [u8],
+    ) -> Result<super::open_files::FileId> {
+        if config != self.managed.config.file
+            || cache.len() != self.managed.config.geometry().cache_size as usize
+        {
+            return Err(Error::Invalid);
+        }
+        let global = self.managed.mounted.global_state;
+        self.with_read(|io, rcache| {
+            let current = metadata::fetch(io, rcache, directory.pair, config.disk_version, &mut 0)?;
+            if current != *directory
+                || super::file::File::open(io, rcache, &current, Some(global), file.id())? != file
+            {
+                return Err(Error::Unsupported);
+            }
+            Ok(())
+        })?;
+        self.registry.register(
+            super::open_files::Identity {
+                pair: directory.pair,
+                id: file.id(),
+            },
+            Cache::new(cache),
+        )
+    }
+
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn register_legacy_direct(
+        &mut self,
+        directory: &metadata::Directory,
+        file: super::file::File,
+        config: super::file::FileConfig,
+        flags: super::file_handle::OpenFlags,
+        position: u32,
+        cache: &'cache mut [u8],
+    ) -> Result<AppendManagedFile<'static, 'static>> {
+        let chain = file.ctz_chain();
+        let mut inline = alloc::vec::Vec::new();
+        if file.is_inline() {
+            let size = file.size() as usize;
+            inline
+                .try_reserve_exact(size)
+                .map_err(|_| Error::NoMemory)?;
+            inline.resize(size, 0);
+            self.with_read(|io, rcache| {
+                if file.read_at(io, rcache, directory, 0, &mut inline)? != size {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            })?;
+        }
+        let id = self.register_legacy_snapshot(directory, file, config, cache)?;
+        if let Err(error) = self.registry.set_chains(id, chain, None) {
+            self.registry.unregister(id)?;
+            return Err(error);
+        }
+        Ok(AppendManagedFile {
+            id,
+            chain,
+            pending_suffix: None,
+            pending_gap: 0,
+            inline,
+            attrs: None,
+            position,
+            max: config.file_max,
+            flags,
+            dirty: false,
+            erred: false,
+            retry_data: false,
+            retry_publish: false,
+            closed: false,
+        })
+    }
+
     pub fn registry_mut(&mut self) -> &mut super::open_files::Registry<'slots, 'cache> {
         &mut self.registry
     }
@@ -1061,16 +1142,16 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
 #[must_use = "close the handle through its mount"]
 pub struct BufferedManagedFile<'data, 'attrs> {
-    id: super::open_files::FileId,
-    buffer: &'data mut [u8],
-    attrs: &'data mut [super::attributes::OpenAttribute<'attrs>],
-    flags: super::file_handle::OpenFlags,
-    max: u32,
-    len: usize,
-    pos: u32,
-    dirty: bool,
-    erred: bool,
-    closed: bool,
+    pub(super) id: super::open_files::FileId,
+    pub(super) buffer: &'data mut [u8],
+    pub(super) attrs: &'data mut [super::attributes::OpenAttribute<'attrs>],
+    pub(super) flags: super::file_handle::OpenFlags,
+    pub(super) max: u32,
+    pub(super) len: usize,
+    pub(super) pos: u32,
+    pub(super) dirty: bool,
+    pub(super) erred: bool,
+    pub(super) closed: bool,
 }
 
 #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
@@ -2233,8 +2314,21 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             Ok(())
         })();
         if let Err(error) = result {
-            let gap_progress = if filling_gap {
-                self.registry.take_append_progress().unwrap_or(0)
+            let progress = self.registry.take_append_progress();
+            let inline_gap_failure = original.is_none()
+                && gap != 0
+                && file.chain.is_none()
+                && matches!(
+                    progress,
+                    Some(super::open_files::AppendProgress::BeforeData)
+                );
+            let gap_progress = if inline_gap_failure {
+                gap.min((self.managed.config.file.inline_max as u32).saturating_sub(old_size))
+            } else if filling_gap {
+                match progress {
+                    Some(super::open_files::AppendProgress::Data(progress)) => progress,
+                    _ => 0,
+                }
             } else {
                 0
             };
@@ -2263,7 +2357,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.chain = original;
                 file.inline = inline;
                 file.dirty = was_dirty;
-                if filling_gap {
+                if filling_gap || inline_gap_failure {
                     file.position = old_size.saturating_add(gap_progress);
                     file.pending_gap = gap_progress;
                 }

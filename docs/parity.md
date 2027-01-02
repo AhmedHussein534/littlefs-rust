@@ -243,8 +243,16 @@ and attribute buffers together; changing a buffer after a successful sync
 does not dirty it again. Close syncs before removing the handle. Metadata
 commits also fix up all open identities, including insertion, removal, split,
 and relocation, and deleted handles do not publish their dirty metadata.
-The older buffered `FileHandle` supports serialized sync/close visibility but
-does not participate in the registry or these concurrent fixups.
+The older buffered `FileHandle` normally requires serialized access. In
+allocation-enabled builds, `register_tracked` can attach an existing handle
+before concurrent mutation; `sync_tracked` and `close_tracked` then resolve
+its current identity through the mount. Stale snapshots are rejected, and
+regular untracked sync is disabled after attachment. `DirectFileHandle` and
+`ReadFileHandle` can also attach before mutation; their tracked operations
+pin CTZ snapshots and use the registered identity. Attached direct writes are
+COW and publish on sync, unlike the legacy write-through methods. All attached
+handles must be explicitly closed through their mount. Unattached handles and
+standalone directory cursors still require external serialization.
 `TrackedManaged::open_buffered_file` additionally supports multiple caller-
 buffered read/write handles. Sync and close resolve current registry identities,
 keep deleted files detached, and atomically publish configured attributes with
@@ -271,8 +279,9 @@ torn programs and a previously renamed, dirty handle are also cross-read by C.
 For tested first- and second-block gap-fill erase failures, C and Rust stop at
 the old EOF or the completed-block boundary respectively. A failed gap-fill
 program also matches C's byte-level cursor in the tested CTZ case; completed
-zeroes are reconstructed before retry. These paths preserve a second open
-snapshot. A partial CTZ overwrite can also
+zeroes are reconstructed before retry. For an inline file, a first erase
+failure during gap filling also matches C's inline-limit cursor. These paths
+preserve a second open snapshot. A partial CTZ overwrite can also
 resume after a completed block: the original suffix remains pinned and is
 reconstructed on the next write, including after interrupted reconstruction.
 A data-device sync error before any metadata publication can be retried by

@@ -277,7 +277,9 @@ fn append_registered_inner<D: BlockDevice>(
     if data.is_empty() {
         return Ok((head, size, 0));
     }
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     registry.set_append_progress(None);
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
     let mut progress = None;
     let result = (|| {
         let mut bad = None;
@@ -293,9 +295,13 @@ fn append_registered_inner<D: BlockDevice>(
             } else {
                 registry.reserve(file, block)?;
             }
+            #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+            {
+                progress = None;
+            }
             let attempt = {
                 let pcache = registry.cache_mut(file)?;
-                (|| {
+                let outcome = (|| {
                     let off = prepare_extension(io, pcache, rcache, head, size, block)?;
                     let count = core::cmp::min(data.len(), geometry.block_size - off);
                     if count == 0 {
@@ -308,16 +314,24 @@ fn append_registered_inner<D: BlockDevice>(
                         )
                         .ok_or(WriteFailure::Source(Error::NoSpace))?;
                     if let Err(error) = io.prog(pcache, rcache, true, block, off, &data[..count]) {
+                        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
                         if error != Error::Corrupt && pcache.block == Some(block) {
                             let end = pcache.off.saturating_add(pcache.size);
-                            progress = Some(end.saturating_sub(off).saturating_sub(1) as u32);
+                            progress = Some(super::open_files::AppendProgress::Data(
+                                end.saturating_sub(off).saturating_sub(1) as u32,
+                            ));
                         }
                         return Err(WriteFailure::Target(error));
                     }
                     io.flush(pcache, rcache, true)
                         .map_err(WriteFailure::Target)?;
                     Ok((block, new_size, count))
-                })()
+                })();
+                #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+                if outcome.is_err() && size == 0 && pcache.block.is_none() {
+                    progress = Some(super::open_files::AppendProgress::BeforeData);
+                }
+                outcome
             };
             match attempt {
                 Ok(value) => return Ok(value),
@@ -334,6 +348,7 @@ fn append_registered_inner<D: BlockDevice>(
         Err(Error::Corrupt)
     })();
     if result.is_err() {
+        #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
         registry.set_append_progress(progress);
         registry.poison();
     }
