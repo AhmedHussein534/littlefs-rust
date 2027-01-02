@@ -277,6 +277,8 @@ fn append_registered_inner<D: BlockDevice>(
     if data.is_empty() {
         return Ok((head, size, 0));
     }
+    registry.set_append_progress(None);
+    let mut progress = None;
     let result = (|| {
         let mut bad = None;
         for _ in 0..geometry.block_count {
@@ -305,8 +307,13 @@ fn append_registered_inner<D: BlockDevice>(
                                 .map_err(|_| WriteFailure::Source(Error::NoSpace))?,
                         )
                         .ok_or(WriteFailure::Source(Error::NoSpace))?;
-                    io.prog(pcache, rcache, true, block, off, &data[..count])
-                        .map_err(WriteFailure::Target)?;
+                    if let Err(error) = io.prog(pcache, rcache, true, block, off, &data[..count]) {
+                        if error != Error::Corrupt && pcache.block == Some(block) {
+                            let end = pcache.off.saturating_add(pcache.size);
+                            progress = Some(end.saturating_sub(off).saturating_sub(1) as u32);
+                        }
+                        return Err(WriteFailure::Target(error));
+                    }
                     io.flush(pcache, rcache, true)
                         .map_err(WriteFailure::Target)?;
                     Ok((block, new_size, count))
@@ -327,6 +334,7 @@ fn append_registered_inner<D: BlockDevice>(
         Err(Error::Corrupt)
     })();
     if result.is_err() {
+        registry.set_append_progress(progress);
         registry.poison();
     }
     result
