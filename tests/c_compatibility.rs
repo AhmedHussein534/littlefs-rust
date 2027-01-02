@@ -4546,10 +4546,13 @@ impl BlockDevice for RetryFault {
         self.device.read(block, off, out)
     }
     fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
-        if self.fail.get() == 2 || self.fail.get() == 8 {
+        if self.fail.get() == 2 || self.fail.get() == 8 || self.fail.get() == 23 {
             self.fail.set(0);
             self.device.prog(block, off, &data[..data.len() / 2])?;
             return Err(Error::Io);
+        }
+        if (20..23).contains(&self.fail.get()) {
+            self.fail.set(self.fail.get() + 1);
         }
         self.device.prog(block, off, data)
     }
@@ -4915,6 +4918,7 @@ fn partial_append_retries_with_pinned_chains_like_c() {
 fn partial_gap_fill_retries_at_c_position() {
     for (size, failure, position, command) in [
         (400, 1, 400, "gap-first-erase-retry"),
+        (400, 20, 511, "gap-program-retry"),
         (400, 4, 512, "gap-erase-retry"),
         (20, 11, 512, "gap-erase-retry"),
     ] {
@@ -5334,6 +5338,87 @@ fn inline_prefix_conversion_failure_can_retry_on_same_handle() {
         mount.close_append_file(&mut file).unwrap();
         let device = mount.try_unmount().ok().unwrap();
         let mut expected = old;
+        expected.extend_from_slice(b"tail");
+        assert_eq!(c_read(device.device.as_bytes()), expected);
+    }
+}
+
+#[test]
+fn inline_gap_program_failure_keeps_prefix_and_progress() {
+    for retry_fault in [0, 1, 2, 4] {
+        let old = vec![0x31; 20];
+        let image = c_write(&c_format(), &old);
+        let fail = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut device = RetryFault {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            fail: fail.clone(),
+        };
+        let options = littlefs_rust::c_port::config::Options {
+            geometry: GEOMETRY,
+            lookahead_size: 8,
+            block_cycles: -1,
+            compact_thresh: 0,
+            name_max: 0,
+            file_max: 0,
+            attr_max: 0,
+            metadata_max: 0,
+            inline_max: 0,
+            disk_version: 0,
+        };
+        let mut read = [0; 128];
+        let mut program = [0; 128];
+        let mut lookahead = [0; 8];
+        let mut files = [const { FileSlot::empty() }; 1];
+        let mut reservations = [const { ReservationSlot::empty() }; 32];
+        let mut mount = lifecycle::mount_managed_writable(
+            &mut device,
+            options,
+            &mut read,
+            &mut program,
+            &mut lookahead,
+            &mut files,
+            &mut reservations,
+            216,
+        )
+        .unwrap();
+        let mut cache = [0; 128];
+        let mut file = mount
+            .open_append_file(b"/record", OpenFlags::RDWR, &mut cache)
+            .unwrap();
+        let mut reserved = [0; 32];
+        let mut bitmap = [0; 8];
+        let mut pairs = [TraversalPair::default(); 32];
+        let mut scratch = RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        };
+        file.seek(1400, SeekFrom::Start).unwrap();
+        fail.set(20);
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, b"target", &mut scratch),
+            Err(Error::Io)
+        );
+        let position = file.tell();
+        assert!(position > old.len() as u32 && position < 512);
+        assert_eq!(file.size(), position);
+        if retry_fault != 0 {
+            fail.set(retry_fault);
+            assert_eq!(
+                mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
+                Err(Error::Io)
+            );
+            assert_eq!(file.tell(), position);
+            assert_eq!(file.size(), position);
+        }
+        assert_eq!(
+            mount.write_append_file::<0>(&mut file, b"tail", &mut scratch),
+            Ok(4)
+        );
+        mount.close_append_file(&mut file).unwrap();
+        let device = mount.try_unmount().ok().unwrap();
+        let mut expected = old;
+        expected.resize(position as usize, 0);
         expected.extend_from_slice(b"tail");
         assert_eq!(c_read(device.device.as_bytes()), expected);
     }

@@ -253,8 +253,10 @@ and advances the cursor to their end; later writes can resume after the same
 bounded check. C and Rust match for an injected second-block erase failure;
 torn programs and a previously renamed, dirty handle are also cross-read by C.
 For tested first- and second-block gap-fill erase failures, C and Rust stop at
-the old EOF or the completed-block boundary respectively, then retry from that
-cursor and preserve a second open snapshot. A partial CTZ overwrite can also
+the old EOF or the completed-block boundary respectively. A failed gap-fill
+program also matches C's byte-level cursor in the tested CTZ case; completed
+zeroes are reconstructed before retry. These paths preserve a second open
+snapshot. A partial CTZ overwrite can also
 resume after a completed block: the original suffix remains pinned and is
 reconstructed on the next write, including after interrupted reconstruction.
 A data-device sync error before any metadata publication can be retried by

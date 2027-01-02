@@ -1686,6 +1686,7 @@ pub struct AppendManagedFile<'data, 'attrs> {
     id: super::open_files::FileId,
     chain: Option<super::open_files::Chain>,
     pending_suffix: Option<super::open_files::Chain>,
+    pending_gap: u32,
     inline: alloc::vec::Vec<u8>,
     attrs: Option<&'data mut [super::attributes::OpenAttribute<'attrs>]>,
     position: u32,
@@ -1703,7 +1704,8 @@ impl AppendManagedFile<'_, '_> {
     pub fn size(&self) -> u32 {
         let size = self
             .chain
-            .map_or(self.inline.len() as u32, |chain| chain.size);
+            .map_or(self.inline.len() as u32, |chain| chain.size)
+            .saturating_add(self.pending_gap);
         self.pending_suffix
             .map_or(size, |chain| size.max(chain.size))
     }
@@ -1887,6 +1889,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             id,
             chain,
             pending_suffix: None,
+            pending_gap: 0,
             inline,
             attrs,
             position: 0,
@@ -1910,7 +1913,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::BadFile);
         }
         self.registry.identity(file.id)?;
-        if !file.flags.readable() || file.pending_suffix.is_some() {
+        if !file.flags.readable() || file.pending_suffix.is_some() || file.pending_gap != 0 {
             return Err(Error::Unsupported);
         }
         let Some(chain) = file.chain else {
@@ -1955,6 +1958,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             let root = self.managed.root();
             let version = self.managed.config.file.disk_version;
             let chain = file.chain;
+            self.registry.set_append_progress(None);
             let (head, size, count) = self.with_write(|io, rcache, _, lookahead, registry| {
                 super::ctz::append_registered_with_lookahead::<N, _>(
                     io,
@@ -2084,6 +2088,39 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             self.recover_append_failure(file)?;
         }
         self.registry.identity(file.id)?;
+        if file.pending_gap != 0 {
+            if file.chain.is_none() && !file.inline.is_empty() {
+                let inline = core::mem::take(&mut file.inline);
+                if let Err(error) = self.append_bytes::<N>(file, &inline, scratch) {
+                    file.inline = inline;
+                    file.retry_data = true;
+                    self.registry.poison();
+                    return Err(error);
+                }
+            }
+            let zeros = [0; 128];
+            while file.pending_gap != 0 {
+                let count = core::cmp::min(file.pending_gap as usize, zeros.len());
+                let before = file.chain.map_or(0, |chain| chain.size);
+                let result = self.append_bytes::<N>(file, &zeros[..count], scratch);
+                let after = file.chain.map_or(0, |chain| chain.size);
+                let completed = after.checked_sub(before).filter(|n| *n <= count as u32);
+                let Some(completed) = completed else {
+                    self.registry.poison();
+                    return Err(Error::Corrupt);
+                };
+                file.pending_gap -= completed;
+                if let Err(error) = result {
+                    file.retry_data = true;
+                    self.registry.poison();
+                    return Err(error);
+                }
+                if completed != count as u32 {
+                    self.registry.poison();
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
         if let Some(source) = file.pending_suffix {
             let block_size = self.managed.mounted.device.config().block_size;
             let mut chunk = alloc::vec::Vec::new();
@@ -2196,6 +2233,11 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             Ok(())
         })();
         if let Err(error) = result {
+            let gap_progress = if filling_gap {
+                self.registry.take_append_progress().unwrap_or(0)
+            } else {
+                0
+            };
             // Completed append blocks are flushed and remain reserved.
             let partial_append = file
                 .chain
@@ -2212,7 +2254,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 || partial_append.is_some()
                 || partial_overwrite.is_some();
             if let Some(chain) = partial_append {
-                file.position = chain.size;
+                file.position = chain.size.saturating_add(gap_progress);
+                file.pending_gap = gap_progress;
             } else if let Some(chain) = partial_overwrite {
                 file.position = core::cmp::min(chain.size, end);
                 file.pending_suffix = original.filter(|source| source.size > chain.size);
@@ -2221,7 +2264,8 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.inline = inline;
                 file.dirty = was_dirty;
                 if filling_gap {
-                    file.position = old_size;
+                    file.position = old_size.saturating_add(gap_progress);
+                    file.pending_gap = gap_progress;
                 }
             }
             self.registry.poison();
@@ -2245,7 +2289,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
             return Err(Error::BadFile);
         }
         self.registry.identity(file.id)?;
-        if file.pending_suffix.is_some() || !file.flags.writable() {
+        if file.pending_suffix.is_some() || file.pending_gap != 0 || !file.flags.writable() {
             return Err(Error::Unsupported);
         }
         if size > file.max {
