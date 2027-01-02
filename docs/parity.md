@@ -386,14 +386,16 @@ create/mkdir/remove/rename, direct file create/remove, split-on-create, and
 explicit split/relocation APIs derive and return these changes automatically; other APIs still require caller-supplied plans. It
 preflights identity overflow and ambiguous pair overlaps. A tracked mount can
 attach caller-owned `DirectorySlot` storage, open directory IDs, and read,
-seek, tell and close them without allocation. Ordered splices, renames, splits
+seek, tell and close them without allocation. `register_directory_cursor` also
+borrows an existing standalone `DirCursor` into a slot; fixups update the
+original object, which becomes accessible again after the mount is released. Ordered splices, renames, splits
 and relocations update registered cursors; their head and current pairs are
 pinned during allocation even after unlink. C comparisons cover concurrent
 cursors across mkdir, rename and removal; another test keeps a cursor open
 across a split and hard-tail relocation. An unlinked-cursor test checks pinning. Detached cursors fail closed on reads requiring their old pair; seek
-can rewind to a still-pinned head. Unregistered standalone `DirCursor`, legacy
-file handles and unflushed inline caches cannot be used concurrently with tracked
-mutations. Arbitrary external writes and full C mlist/error parity remain
+can rewind to a still-pinned head. Unregistered standalone `DirCursor`,
+unregistered legacy file handles and unflushed inline caches cannot be used
+concurrently with tracked mutations. Arbitrary external writes and full C mlist/error parity remain
 unsupported.
 
 ## Running the differential baseline
