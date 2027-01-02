@@ -103,7 +103,12 @@ retries. Direct/silent bad programs, committed-then-corrupt writes and C/Rust
 recovery across cuts are tested with an open handle. Directory removal, empty
 non-head removal, split-parent mkdir and cross-pair or replacement rename
 fallback relocations remain guarded: their in-flight splices, copied sources,
-move state and allocations must be rebound before replay. A same-pair rename
+move state and allocations must be rebound before replay. Empty-directory
+removal also retries wear-due active-append corruption when its parent is the
+co-located tail predecessor and remains linked. An already-durable deletion is
+accepted only after checking the new tail and transferred MOVESTATE share;
+otherwise the parent is relocated and the operation retried. C/Rust cut and
+bad-block tests cover this case, balanced shares and registered open handles. A same-pair rename
 to an unused name now handles wear-due active-append corruption: it applies
 the registered identity fixup if the rename is already durable, or relocates,
 re-resolves and retries when the old entry remains. Direct/silent bad programs,

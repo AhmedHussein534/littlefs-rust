@@ -2080,6 +2080,283 @@ fn wear_due_same_pair_rename_relocates_and_recovers_cuts() {
     }
 }
 
+fn mounted_remove_directory_relocation<D: BlockDevice>(
+    device: &mut D,
+) -> littlefs_rust::Result<()> {
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: 1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 256,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut prog = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 2];
+    let mut reservations = [const { ReservationSlot::empty() }; 8];
+    let mut mount = lifecycle::mount_managed_writable(
+        device,
+        options,
+        &mut read,
+        &mut prog,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        116,
+    )?;
+    let mut cache = [0; 128];
+    let mut data = [0; 128];
+    let mut file = mount.open_buffered_file(
+        b"/dir/record",
+        OpenFlags::RDONLY,
+        &mut data,
+        &mut cache,
+        &mut [],
+    )?;
+    let before = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    mount.remove_path(b"/dir/victim")?;
+    let after = mount
+        .registry_mut()
+        .identities()?
+        .next()
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(before.id, after.id);
+    mount.stat(b"/dir/record")?;
+    assert!(matches!(mount.stat(b"/dir/victim"), Err(Error::NotFound)));
+    let mut reserved = [0; 8];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    mount.close_buffered_file::<4>(
+        &mut file,
+        &mut [0; 128],
+        RegisteredTraversalScratch {
+            reserved: &mut reserved,
+            bitmap: &mut bitmap,
+            pairs: &mut pairs,
+        },
+    )?;
+    assert!(mount.try_unmount().is_ok());
+    Ok(())
+}
+
+fn wear_due_directory_remove_image(balanced: bool) -> (Vec<u8>, u32) {
+    let image = oracle("write-nested", Some("dir/record"), &c_format(), b"nested");
+    let image = oracle("write", Some("dir/second"), &image, b"other");
+    let mut image = oracle("mkdir", Some("dir/victim"), &image, &[]);
+    if balanced {
+        let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let mut read = [0; 128];
+        let mut prog = [0; 128];
+        let mut rc = Cache::new(&mut read);
+        let mut pc = Cache::new(&mut prog);
+        let mut io = BlockIo::new(&mut device, GEOMETRY).unwrap();
+        let ns = Namespace {
+            root: [0, 1],
+            disk_version: FILE_CONFIG.disk_version,
+            global: Some(GlobalState::default()),
+        };
+        let id = identity_for_path(&ns, &mut io, &mut rc, b"dir/record");
+        let parent =
+            metadata::fetch(&mut io, &mut rc, id.pair, FILE_CONFIG.disk_version, &mut 0).unwrap();
+        let child = metadata::fetch(
+            &mut io,
+            &mut rc,
+            parent.tail,
+            FILE_CONFIG.disk_version,
+            &mut 0,
+        )
+        .unwrap();
+        let delta = GlobalState {
+            tag: 0x1000_0000,
+            pair: [7, 8],
+        };
+        for dir in [&parent, &child] {
+            commit_tail_and_state(
+                &mut io,
+                &mut pc,
+                &mut rc,
+                dir,
+                None,
+                None,
+                delta,
+                FILE_CONFIG,
+                0,
+            )
+            .unwrap();
+        }
+        drop(io);
+        image = device.as_bytes().to_vec();
+    }
+    let config = FileConfig {
+        block_cycles: 1,
+        metadata_max: Some(256),
+        ..FILE_CONFIG
+    };
+    for _ in 0..200 {
+        let mut probe = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+        let mut bytes = [0; 128];
+        let mut cache = Cache::new(&mut bytes);
+        let mut io = BlockIo::new(&mut probe, GEOMETRY).unwrap();
+        let ns = Namespace {
+            root: [0, 1],
+            disk_version: config.disk_version,
+            global: Some(GlobalState::default()),
+        };
+        let id = identity_for_path(&ns, &mut io, &mut cache, b"dir/record");
+        let dir =
+            metadata::fetch(&mut io, &mut cache, id.pair, config.disk_version, &mut 0).unwrap();
+        let victim = ns
+            .resolve(&mut io, &mut cache, b"dir/victim", &mut 0)
+            .unwrap();
+        assert_eq!(victim.parent.unwrap().pair, dir.pair);
+        if config.metadata_relocation_due(&dir).unwrap() && dir.erased && dir.offset + 64 <= 256 {
+            return (image, dir.pair[0]);
+        }
+        image = oracle("write", Some("dir/record"), &image, b"nested");
+    }
+    panic!("failed to prepare wear-due directory removal");
+}
+
+#[test]
+fn wear_due_directory_remove_relocates_and_recovers_cuts() {
+    for balanced in [false, true] {
+        let (image, active) = wear_due_directory_remove_image(balanced);
+        for mode in [MetadataFailure::Program, MetadataFailure::SilentProgram] {
+            let mut device = BadMetadataDevice {
+                inner: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                mode,
+                bad: Some(active),
+                failed: false,
+                erases: Vec::new(),
+            };
+            mounted_remove_directory_relocation(&mut device).unwrap();
+            assert!(device.failed);
+            assert_eq!(
+                oracle("exists", Some("dir/victim"), device.inner.as_bytes(), &[]),
+                [0]
+            );
+            assert_eq!(
+                oracle("read", Some("dir/record"), device.inner.as_bytes(), &[]),
+                b"nested"
+            );
+        }
+        struct ProgramThenCorrupt {
+            device: MemoryBlockDevice,
+            active: u32,
+            failed: bool,
+        }
+        impl BlockDevice for ProgramThenCorrupt {
+            fn config(&self) -> Config {
+                self.device.config()
+            }
+            fn read(&self, block: u32, off: usize, out: &mut [u8]) -> littlefs_rust::Result<()> {
+                self.device.read(block, off, out)
+            }
+            fn erase(&mut self, block: u32) -> littlefs_rust::Result<()> {
+                self.device.erase(block)
+            }
+            fn prog(&mut self, block: u32, off: usize, data: &[u8]) -> littlefs_rust::Result<()> {
+                self.device.prog(block, off, data)?;
+                if block == self.active && !self.failed {
+                    let mut data = [0; 128];
+                    let mut cache = Cache::new(&mut data);
+                    let mut io = BlockIo::new(&mut self.device, GEOMETRY)?;
+                    let ns = Namespace {
+                        root: [0, 1],
+                        disk_version: FILE_CONFIG.disk_version,
+                        global: Some(GlobalState::default()),
+                    };
+                    if matches!(
+                        ns.resolve(&mut io, &mut cache, b"dir/victim", &mut 0),
+                        Err(Error::NotFound)
+                    ) {
+                        self.failed = true;
+                        return Err(Error::Corrupt);
+                    }
+                }
+                Ok(())
+            }
+            fn sync(&mut self) -> littlefs_rust::Result<()> {
+                self.device.sync()
+            }
+        }
+        let mut device = ProgramThenCorrupt {
+            device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+            active,
+            failed: false,
+        };
+        mounted_remove_directory_relocation(&mut device).unwrap();
+        assert!(device.failed);
+        assert_eq!(
+            oracle("exists", Some("dir/victim"), device.device.as_bytes(), &[]),
+            [0]
+        );
+        let make = |cut, torn| BadMetadataDevice {
+            inner: RecoveryCut {
+                device: MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap(),
+                cut,
+                operations: 0,
+                torn,
+            },
+            mode: MetadataFailure::SilentProgram,
+            bad: Some(active),
+            failed: false,
+            erases: Vec::new(),
+        };
+        let mut complete = make(None, false);
+        mounted_remove_directory_relocation(&mut complete).unwrap();
+        for torn in [false, true] {
+            for cut in 0..complete.inner.operations {
+                let mut failed = make(Some(cut), torn);
+                assert!(mounted_remove_directory_relocation(&mut failed).is_err());
+                let repaired = oracle(
+                    "mkconsistent",
+                    Some("-"),
+                    failed.inner.device.as_bytes(),
+                    &[],
+                );
+                let exists = oracle("exists", Some("dir/victim"), &repaired, &[]);
+                assert!(exists == [0] || exists == [2], "cut {cut} torn {torn}");
+                assert_eq!(
+                    oracle("read", Some("dir/record"), &repaired, &[]),
+                    b"nested"
+                );
+                admin::mkconsistent(
+                    &mut failed.inner.device,
+                    recovery_options(),
+                    &mut [0; 128],
+                    &mut [0; 128],
+                )
+                .unwrap();
+                let exists = oracle(
+                    "exists",
+                    Some("dir/victim"),
+                    failed.inner.device.as_bytes(),
+                    &[],
+                );
+                assert!(
+                    exists == [0] || exists == [2],
+                    "Rust recovery cut {cut} torn {torn}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn wear_due_file_remove_relocates_and_recovers_cuts() {
     let (image, active) = wear_due_attribute_image();

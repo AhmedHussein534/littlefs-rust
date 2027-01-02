@@ -870,6 +870,104 @@ pub fn remove_automatically<const N: usize, D: BlockDevice>(
                 pair: found.directory.pair,
                 id: found.id,
             };
+            if kind == LFS_TYPE_DIR && !found.directory.split {
+                let (head, _) = parent(&active_ns, io, rcache, path, seed)?;
+                if found.directory.count > 1 || same_pair(head.pair, found.directory.pair) {
+                    let entry = active_ns.resolve(io, rcache, path, seed)?;
+                    let child_pair = active_ns.entry_pair(io, rcache, &entry)?;
+                    let child = active_ns.fetch(io, rcache, child_pair, seed)?;
+                    if child.count != 0 || child.split {
+                        return Err(Error::NotEmpty);
+                    }
+                    if same_pair(found.directory.tail, child.pair) {
+                        if child.pair.iter().any(|b| found.directory.pair.contains(b))
+                            || child
+                                .tail
+                                .iter()
+                                .any(|b| child.pair.contains(b) || found.directory.pair.contains(b))
+                        {
+                            return Err(Error::Unsupported);
+                        }
+                        let mut share = GlobalState::default();
+                        metadata::xor_global_state(io, rcache, &child, &mut share)?;
+                        let mut expected_share = GlobalState::default();
+                        metadata::xor_global_state(
+                            io,
+                            rcache,
+                            &found.directory,
+                            &mut expected_share,
+                        )?;
+                        expected_share.xor(share);
+                        let (attempt, _) = registry.metadata_reported_transaction(|_| {
+                            let mut needs_relocation = false;
+                            let result = file::commit_tail_and_state_signalling(
+                                io,
+                                pcache,
+                                rcache,
+                                &found.directory,
+                                Some((child.tail, false)),
+                                Some(found.id),
+                                share,
+                                config,
+                                *seed,
+                                true,
+                                &mut needs_relocation,
+                            );
+                            if needs_relocation {
+                                Ok((None, OptionalRemove(None)))
+                            } else {
+                                Ok((Some(result?), OptionalRemove(Some(change))))
+                            }
+                        })?;
+                        if let Some(directory) = attempt {
+                            return Ok(directory);
+                        }
+                        let after = tracked_lookup(&active_ns, io, rcache, path, config, *seed)?;
+                        if after.entry_type.is_none() {
+                            let fresh = metadata::fetch(
+                                io,
+                                rcache,
+                                found.directory.pair,
+                                config.disk_version,
+                                seed,
+                            )?;
+                            let mut actual_share = GlobalState::default();
+                            metadata::xor_global_state(io, rcache, &fresh, &mut actual_share)?;
+                            if fresh.split
+                                || !same_pair(fresh.tail, child.tail)
+                                || actual_share != expected_share
+                            {
+                                return Err(Error::Corrupt);
+                            }
+                            return registry.metadata_transaction(&[change], |_| Ok(fresh));
+                        }
+                        if after.entry_type != Some(LFS_TYPE_DIR)
+                            || !same_pair(after.directory.pair, found.directory.pair)
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                        let entry = active_ns.resolve(io, rcache, path, seed)?;
+                        if !same_pair(active_ns.entry_pair(io, rcache, &entry)?, child_pair) {
+                            return Err(Error::Corrupt);
+                        }
+                        let (_, _, root) =
+                            super::allocator::compact_directory_discovering_with_root::<N, D>(
+                                io,
+                                pcache,
+                                rcache,
+                                &after.directory,
+                                active_ns.global.unwrap(),
+                                config,
+                                *seed,
+                                lookahead,
+                                registry,
+                                scratch,
+                            )?;
+                        active_ns.root = root.pair;
+                        continue;
+                    }
+                }
+            }
             return super::allocator::remove_path_registered::<N, D>(
                 &active_ns, io, pcache, rcache, path, config, seed, lookahead, registry, scratch,
                 change,
