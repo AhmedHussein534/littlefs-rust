@@ -913,6 +913,54 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         )
     }
 
+    #[cfg(any(feature = "std", not(feature = "no-alloc"), test))]
+    pub(super) fn register_legacy_direct(
+        &mut self,
+        directory: &metadata::Directory,
+        file: super::file::File,
+        config: super::file::FileConfig,
+        flags: super::file_handle::OpenFlags,
+        position: u32,
+        cache: &'cache mut [u8],
+    ) -> Result<AppendManagedFile<'static, 'static>> {
+        let chain = file.ctz_chain();
+        let mut inline = alloc::vec::Vec::new();
+        if file.is_inline() {
+            let size = file.size() as usize;
+            inline
+                .try_reserve_exact(size)
+                .map_err(|_| Error::NoMemory)?;
+            inline.resize(size, 0);
+            self.with_read(|io, rcache| {
+                if file.read_at(io, rcache, directory, 0, &mut inline)? != size {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            })?;
+        }
+        let id = self.register_legacy_snapshot(directory, file, config, cache)?;
+        if let Err(error) = self.registry.set_chains(id, chain, None) {
+            self.registry.unregister(id)?;
+            return Err(error);
+        }
+        Ok(AppendManagedFile {
+            id,
+            chain,
+            pending_suffix: None,
+            pending_gap: 0,
+            inline,
+            attrs: None,
+            position,
+            max: config.file_max,
+            flags,
+            dirty: false,
+            erred: false,
+            retry_data: false,
+            retry_publish: false,
+            closed: false,
+        })
+    }
+
     pub fn registry_mut(&mut self) -> &mut super::open_files::Registry<'slots, 'cache> {
         &mut self.registry
     }

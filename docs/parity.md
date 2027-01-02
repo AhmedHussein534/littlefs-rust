@@ -237,8 +237,12 @@ The older buffered `FileHandle` normally requires serialized access. In
 allocation-enabled builds, `register_tracked` can attach an existing handle
 before concurrent mutation; `sync_tracked` and `close_tracked` then resolve
 its current identity through the mount. Stale snapshots are rejected, and
-regular untracked sync is disabled after attachment. Direct and legacy
-read-only handles remain serialized and do not receive concurrent fixups.
+regular untracked sync is disabled after attachment. `DirectFileHandle` and
+`ReadFileHandle` can also attach before mutation; their tracked operations
+pin CTZ snapshots and use the registered identity. Attached direct writes are
+COW and publish on sync, unlike the legacy write-through methods. All attached
+handles must be explicitly closed through their mount. Unattached handles and
+standalone directory cursors still require external serialization.
 `TrackedManaged::open_buffered_file` additionally supports multiple caller-
 buffered read/write handles. Sync and close resolve current registry identities,
 keep deleted files detached, and atomically publish configured attributes with

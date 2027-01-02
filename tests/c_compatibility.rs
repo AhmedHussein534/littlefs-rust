@@ -20,7 +20,9 @@ use littlefs_rust::{
             relocate_child_in_parent_tail, relocate_child_with_predecessor, relocate_hard_tail,
             split_directory,
         },
-        file_handle::{DirectFileHandle, FileHandle, HandleTracker, OpenFlags, SeekFrom},
+        file_handle::{
+            DirectFileHandle, FileHandle, HandleTracker, OpenFlags, ReadFileHandle, SeekFrom,
+        },
         lifecycle::{self, Limits, Options},
         metadata::{self, GlobalState},
         mutation,
@@ -300,6 +302,141 @@ fn legacy_buffered_handles_follow_tracked_rename_and_remove() {
             },
         )
         .unwrap();
+    let device = mounted.try_unmount().ok().unwrap();
+    assert_eq!(
+        oracle("read", Some("omega"), device.as_bytes(), &[]),
+        b"new!!"
+    );
+}
+
+#[test]
+fn legacy_direct_handles_follow_tracked_rename_and_remove() {
+    let image = oracle("write", Some("alpha"), &c_format(), b"first");
+    let original = vec![0x34; 400];
+    let image = oracle("write", Some("zulu"), &image, &original);
+    let mut device = MemoryBlockDevice::from_bytes(CONFIG, &image).unwrap();
+    let options = littlefs_rust::c_port::config::Options {
+        geometry: GEOMETRY,
+        lookahead_size: 8,
+        block_cycles: -1,
+        compact_thresh: 0,
+        name_max: 0,
+        file_max: 0,
+        attr_max: 0,
+        metadata_max: 0,
+        inline_max: 0,
+        disk_version: 0,
+    };
+    let mut read = [0; 128];
+    let mut program = [0; 128];
+    let mut lookahead = [0; 8];
+    let mut slots = [const { FileSlot::empty() }; 3];
+    let mut reservations = [const { ReservationSlot::empty() }; 16];
+    let mut mounted = lifecycle::mount_managed_writable(
+        &mut device,
+        options,
+        &mut read,
+        &mut program,
+        &mut lookahead,
+        &mut slots,
+        &mut reservations,
+        115,
+    )
+    .unwrap();
+    let root = mounted.managed().root();
+    let config = mounted.managed().config().file;
+    let global = mounted.managed().global_state();
+    let mut first_dir = root;
+    let mut second_dir = root;
+    let reader_dir = root;
+    let reader_tracker = HandleTracker::new();
+    let mut first_tracker = HandleTracker::new();
+    let mut second_tracker = HandleTracker::new();
+    let mut first = mounted
+        .with_write(|io, rcache, pcache, _, _| {
+            DirectFileHandle::open(
+                &mut first_tracker,
+                io,
+                pcache,
+                rcache,
+                &mut first_dir,
+                global,
+                b"alpha",
+                OpenFlags::RDWR,
+                &mut [0; 128],
+                config,
+                0,
+                || Err(Error::NoSpace),
+            )
+        })
+        .unwrap();
+    let mut second = mounted
+        .with_write(|io, rcache, pcache, _, _| {
+            DirectFileHandle::open(
+                &mut second_tracker,
+                io,
+                pcache,
+                rcache,
+                &mut second_dir,
+                global,
+                b"zulu",
+                OpenFlags::RDWR,
+                &mut [0; 128],
+                config,
+                0,
+                || Err(Error::NoSpace),
+            )
+        })
+        .unwrap();
+    let mut reader = mounted
+        .with_read(|io, rcache| {
+            ReadFileHandle::open(
+                &reader_tracker,
+                io,
+                rcache,
+                &reader_dir,
+                global,
+                b"zulu",
+                config,
+            )
+        })
+        .unwrap();
+    let mut first_cache = [0; 128];
+    let mut second_cache = [0; 128];
+    let mut reader_cache = [0; 128];
+    first
+        .register_tracked(&mut mounted, &mut first_cache)
+        .unwrap();
+    second
+        .register_tracked(&mut mounted, &mut second_cache)
+        .unwrap();
+    reader
+        .register_tracked(&mut mounted, &mut reader_cache)
+        .unwrap();
+    mounted.rename_path(b"/alpha", b"/omega").unwrap();
+    mounted.remove_path(b"/zulu").unwrap();
+    let mut snapshot = [0; 400];
+    assert_eq!(second.read_tracked(&mut mounted, &mut snapshot), Ok(400));
+    assert_eq!(snapshot.as_slice(), original);
+    snapshot.fill(0);
+    assert_eq!(reader.read_tracked(&mut mounted, &mut snapshot), Ok(400));
+    assert_eq!(snapshot.as_slice(), original);
+    let mut reserved = [0; 16];
+    let mut bitmap = [0; 8];
+    let mut pairs = [TraversalPair::default(); 32];
+    let mut scratch = RegisteredTraversalScratch {
+        reserved: &mut reserved,
+        bitmap: &mut bitmap,
+        pairs: &mut pairs,
+    };
+    assert_eq!(
+        first.write_tracked::<4, _>(&mut mounted, b"new!!", &mut scratch),
+        Ok(5)
+    );
+    assert_eq!(first.tell(), 5);
+    first.close_tracked(&mut mounted).unwrap();
+    second.close_tracked(&mut mounted).unwrap();
+    reader.close_tracked(&mut mounted).unwrap();
     let device = mounted.try_unmount().ok().unwrap();
     assert_eq!(
         oracle("read", Some("omega"), device.as_bytes(), &[]),
