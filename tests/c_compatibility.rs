@@ -5111,6 +5111,8 @@ fn partial_gap_fill_retries_at_c_position() {
     for (size, failure, position, command) in [
         (400, 1, 400, "gap-first-erase-retry"),
         (20, 1, 64, "gap-inline-first-erase-retry"),
+        (0, 1, 64, "gap-inline-empty-retry"),
+        (20, 1, 20, "gap-inline-disabled-retry"),
         (400, 20, 511, "gap-program-retry"),
         (400, 4, 512, "gap-erase-retry"),
         (20, 11, 512, "gap-erase-retry"),
@@ -5132,7 +5134,11 @@ fn partial_gap_fill_retries_at_c_position() {
             file_max: 0,
             attr_max: 0,
             metadata_max: 0,
-            inline_max: 0,
+            inline_max: if command == "gap-inline-disabled-retry" {
+                littlefs_rust::c_port::config::DISABLED
+            } else {
+                0
+            },
             disk_version: 0,
         };
         let mut read = [0; 128];

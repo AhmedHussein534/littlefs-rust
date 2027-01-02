@@ -2234,20 +2234,20 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
         })();
         if let Err(error) = result {
             let progress = self.registry.take_append_progress();
-            let gap_progress = if filling_gap {
-                match progress {
-                    Some(super::open_files::AppendProgress::Data(progress)) => progress,
-                    _ => 0,
-                }
-            } else if original.is_none()
+            let inline_gap_failure = original.is_none()
                 && gap != 0
                 && file.chain.is_none()
                 && matches!(
                     progress,
                     Some(super::open_files::AppendProgress::BeforeData)
-                )
-            {
+                );
+            let gap_progress = if inline_gap_failure {
                 gap.min((self.managed.config.file.inline_max as u32).saturating_sub(old_size))
+            } else if filling_gap {
+                match progress {
+                    Some(super::open_files::AppendProgress::Data(progress)) => progress,
+                    _ => 0,
+                }
             } else {
                 0
             };
@@ -2276,7 +2276,7 @@ impl<'device, 'slots, 'cache, D: BlockDevice> TrackedManaged<'device, 'slots, 'c
                 file.chain = original;
                 file.inline = inline;
                 file.dirty = was_dirty;
-                if filling_gap || gap_progress != 0 {
+                if filling_gap || inline_gap_failure {
                     file.position = old_size.saturating_add(gap_progress);
                     file.pending_gap = gap_progress;
                 }
